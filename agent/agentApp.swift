@@ -2,17 +2,20 @@
 //  agentApp.swift
 //  agent
 //
-//  Created by apple on 17/12/26.
-//
 
-import SwiftUI
+import Foundation
 import SwiftData
+import SwiftUI
 
 @main
 struct agentApp: App {
+    @State private var runtime = AgentRuntime()
+
     var sharedModelContainer: ModelContainer = {
         let schema = Schema([
-            Item.self,
+            AgentThread.self,
+            AgentMessage.self,
+            ToolExecutionEvent.self,
         ])
         let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
 
@@ -24,9 +27,19 @@ struct agentApp: App {
     }()
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: "main-agent-window") {
             ContentView()
+                .environment(runtime)
         }
         .modelContainer(sharedModelContainer)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1120, height: 760)
+
+        MenuBarExtra("Agent", systemImage: "apple.logo") {
+            MenuBarQuickAgentView()
+                .environment(runtime)
+                .modelContainer(sharedModelContainer)
+        }
+        .menuBarExtraStyle(.window)
     }
 }
