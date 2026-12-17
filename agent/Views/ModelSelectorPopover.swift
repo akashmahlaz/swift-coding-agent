@@ -11,6 +11,8 @@ private struct ModelSelectorGroup: Identifiable {
     let id: String
     let title: String
     let providerKind: ProviderKind?
+    let logoAssetName: String?
+    let fallbackSymbol: String
     let models: [SelectableModel]
 }
 
@@ -51,6 +53,8 @@ struct ModelSelectorButton: View {
                 id: "favorites",
                 title: "Favorites",
                 providerKind: nil,
+                logoAssetName: nil,
+                fallbackSymbol: "star.fill",
                 models: starred
             ))
         }
@@ -64,6 +68,8 @@ struct ModelSelectorButton: View {
             id: "apple",
             title: "Apple",
             providerKind: .appleOnDevice,
+            logoAssetName: nil,
+            fallbackSymbol: "apple.logo",
             models: appleModels
         ))
 
@@ -75,6 +81,8 @@ struct ModelSelectorButton: View {
                 id: "provider.\(provider.id.uuidString)",
                 title: provider.name.isEmpty ? provider.kind.displayName : provider.name,
                 providerKind: provider.kind,
+                logoAssetName: provider.resolvedLogoAssetName,
+                fallbackSymbol: provider.isLocalEndpoint ? "desktopcomputer" : "cpu",
                 models: models
             ))
         }
@@ -87,7 +95,12 @@ struct ModelSelectorButton: View {
             isPopoverPresented.toggle()
         } label: {
             HStack(spacing: 6) {
-                ProviderLogoView(kind: activeModel.providerKind, size: 13.5)
+                ProviderLogoView(
+                    kind: activeModel.providerKind,
+                    logoAssetName: activeModel.logoAssetName,
+                    fallbackSymbol: activeModel.fallbackSymbol,
+                    size: 13.5
+                )
 
                 Text(activeModel.title)
                     .font(.system(size: 13, weight: .medium))
@@ -150,6 +163,8 @@ private struct ModelSelectorPopoverContent: View {
                 id: group.id,
                 title: group.title,
                 providerKind: group.providerKind,
+                logoAssetName: group.logoAssetName,
+                fallbackSymbol: group.fallbackSymbol,
                 models: filtered
             )
         }
@@ -207,7 +222,12 @@ private struct ModelSelectorPopoverContent: View {
                                 // Clean section header
                                 HStack(spacing: 6) {
                                     if let kind = group.providerKind {
-                                        ProviderLogoView(kind: kind, size: 11.5)
+                                        ProviderLogoView(
+                                            kind: kind,
+                                            logoAssetName: group.logoAssetName,
+                                            fallbackSymbol: group.fallbackSymbol,
+                                            size: 11.5
+                                        )
                                     } else {
                                         Image(systemName: "star.fill")
                                             .font(.system(size: 10))

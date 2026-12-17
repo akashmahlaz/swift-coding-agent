@@ -356,155 +356,281 @@ private struct SettingsSegmentedControl<Option: Identifiable & Hashable>: View {
     }
 }
 
-// MARK: - Providers Settings Pane (Flat Rows + Progressive Disclosure Drill-In)
+// MARK: - Providers Settings Pane (Searchable 200+ Provider Directory + Progressive Disclosure)
 
 private enum ProviderRoute: Hashable {
-    case cloud(ProviderKind)
-    case custom(UUID)
+    case provider(UUID)
 }
 
 private struct ProvidersSettingsPane: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \CustomProvider.createdAt, order: .forward) private var providers: [CustomProvider]
 
+    @State private var catalogStore = ProviderCatalogStore.shared
     @State private var activeRoute: ProviderRoute?
     @State private var showingAddCustomSheet: Bool = false
+    @State private var searchQuery: String = ""
+    @State private var selectedCategory: ProviderCategory? = nil
+    @Namespace private var categoryGlassNamespace
 
-    private var customOnlyProviders: [CustomProvider] {
-        providers.filter { $0.kind == .custom }
-    }
-
-    var body: some View {
-        if let route = activeRoute {
-            switch route {
-            case .cloud(let kind):
-                if let target = providers.first(where: { $0.kind == kind }) {
-                    ProviderDetailPane(
-                        provider: target,
-                        onBack: { activeRoute = nil },
-                        onDelete: nil
-                    )
-                } else {
-                    Color.clear.onAppear { activeRoute = nil }
-                }
-            case .custom(let id):
-                if let target = providers.first(where: { $0.id == id }) {
-                    ProviderDetailPane(
-                        provider: target,
-                        onBack: { activeRoute = nil },
-                        onDelete: {
-                            KeychainService.delete(for: target.keychainAccount)
-                            modelContext.delete(target)
-                            try? modelContext.save()
-                            activeRoute = nil
-                        }
-                    )
-                } else {
-                    Color.clear.onAppear { activeRoute = nil }
-                }
+    private var connectedProviders: [CustomProvider] {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let active = providers.filter { provider in
+            if provider.kind.requiresAPIKey {
+                return provider.hasStoredAPIKey
             }
-        } else {
-            providersOverview
+            return !provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard !trimmed.isEmpty else { return active }
+        return active.filter {
+            $0.name.localizedCaseInsensitiveContains(trimmed) ||
+            $0.baseURL.localizedCaseInsensitiveContains(trimmed) ||
+            $0.kind.displayName.localizedCaseInsensitiveContains(trimmed) ||
+            $0.catalogID.localizedCaseInsensitiveContains(trimmed)
         }
     }
 
-    private var providersOverview: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                // Section 1: Cloud Providers (Anthropic, Google, OpenAI)
-                VStack(alignment: .leading, spacing: 0) {
-                    SettingsSectionHeader(title: "Cloud providers")
+    private var filteredCatalog: [ProviderCatalogEntry] {
+        catalogStore.entries.filter { entry in
+            if let selectedCategory, entry.category != selectedCategory {
+                return false
+            }
+            return entry.matches(query: searchQuery)
+        }
+    }
 
-                    ForEach(Array(ProviderKind.configurableCloudKinds.enumerated()), id: \.element.id) { index, kind in
-                        let existing = providers.first(where: { $0.kind == kind })
-                        CloudProviderFlatRow(
-                            kind: kind,
-                            provider: existing,
-                            onConfigure: {
-                                _ = ensureCloudProvider(kind: kind)
-                                activeRoute = .cloud(kind)
-                            },
-                            onToggleEnabled: { newValue in
-                                if let existing {
-                                    existing.isEnabled = newValue
-                                    try? modelContext.save()
-                                }
-                            }
+    var body: some View {
+        Group {
+            if let route = activeRoute {
+                switch route {
+                case .provider(let id):
+                    if let target = providers.first(where: { $0.id == id }) {
+                        ProviderDetailPane(
+                            provider: target,
+                            onBack: { activeRoute = nil },
+                            onDelete: target.kind == .custom ? {
+                                KeychainService.delete(for: target.keychainAccount)
+                                modelContext.delete(target)
+                                try? modelContext.save()
+                                activeRoute = nil
+                            } : nil
                         )
+                    } else {
+                        Color.clear.onAppear { activeRoute = nil }
+                    }
+                }
+            } else {
+                providersDirectory
+            }
+        }
+        .task {
+            await catalogStore.syncIfNeeded()
+        }
+    }
 
-                        if index < ProviderKind.configurableCloudKinds.count - 1 {
-                            Divider().opacity(0.45)
+    private var providersDirectory: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            // Sticky Liquid Glass Search + Category Filter Bar
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+
+                        TextField(
+                            "Search \(catalogStore.entries.count) providers (Claude, OpenRouter, DeepSeek, Ollama…)",
+                            text: $searchQuery
+                        )
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+
+                        if catalogStore.isSyncing {
+                            ProgressView()
+                                .controlSize(.mini)
                         }
+
+                        if !searchQuery.isEmpty {
+                            Button {
+                                searchQuery = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 12.5))
+                                    .symbolRenderingMode(.hierarchical)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 34)
+                    .glassEffect(.regular.interactive(), in: Capsule())
+
+                    SettingsActionPillButton(title: "Custom URL") {
+                        showingAddCustomSheet = true
                     }
                 }
 
-                // Section 2: Local & Custom Endpoints
-                VStack(alignment: .leading, spacing: 0) {
-                    SettingsSectionHeader(
-                        title: "Local & custom endpoints",
-                        trailing: AnyView(
-                            SettingsActionPillButton(title: "Add provider") {
-                                showingAddCustomSheet = true
+                // Category filter chips
+                ScrollView(.horizontal, showsIndicators: false) {
+                    GlassEffectContainer(spacing: 6) {
+                        HStack(spacing: 6) {
+                            categoryChip(title: "All (\(catalogStore.entries.count))", category: nil)
+                            ForEach(ProviderCategory.allCases) { category in
+                                categoryChip(title: category.shortTitle, category: category)
                             }
-                        )
-                    )
-
-                    if customOnlyProviders.isEmpty {
-                        HStack(alignment: .center, spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text("No custom endpoints connected")
-                                    .font(.system(size: 13.5, weight: .medium))
-                                    .foregroundStyle(.primary)
-                                Text("Connect Ollama, LM Studio, MLX Server, OpenRouter, or any OpenAI-compatible API.")
-                                    .font(.system(size: 12.5))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
                         }
-                        .padding(.vertical, 14)
-                    } else {
-                        ForEach(Array(customOnlyProviders.enumerated()), id: \.element.id) { index, provider in
-                            CustomEndpointFlatRow(
+                        .padding(.vertical, 2)
+                    }
+                }
+            }
+            .padding(.horizontal, 28)
+            .padding(.top, 18)
+            .padding(.bottom, 12)
+
+            Divider().opacity(0.45)
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    // Section 1: Connected providers (if any)
+                    if !connectedProviders.isEmpty && selectedCategory == nil {
+                        SettingsSectionHeader(
+                            title: "Connected",
+                            trailing: AnyView(
+                                SettingsInlineBadge(text: "\(connectedProviders.count)")
+                            )
+                        )
+                        .padding(.top, 18)
+
+                        ForEach(Array(connectedProviders.enumerated()), id: \.element.id) { index, provider in
+                            ConnectedProviderFlatRow(
                                 provider: provider,
                                 onManage: {
-                                    activeRoute = .custom(provider.id)
+                                    activeRoute = .provider(provider.id)
                                 },
                                 onToggleEnabled: { newValue in
                                     provider.isEnabled = newValue
                                     try? modelContext.save()
                                 }
                             )
+                            if index < connectedProviders.count - 1 {
+                                Divider().opacity(0.4)
+                            }
+                        }
 
-                            if index < customOnlyProviders.count - 1 {
-                                Divider().opacity(0.45)
+                        Spacer().frame(height: 22)
+                    }
+
+                    // Section 2: Full searchable provider directory
+                    SettingsSectionHeader(
+                        title: selectedCategory?.title ?? "All providers",
+                        trailing: AnyView(
+                            HStack(spacing: 6) {
+                                if catalogStore.hasSyncedRemote {
+                                    SettingsInlineBadge(text: "Live registry")
+                                }
+                                SettingsInlineBadge(text: "\(filteredCatalog.count)")
+                            }
+                        )
+                    )
+                    .padding(.top, connectedProviders.isEmpty || selectedCategory != nil ? 18 : 0)
+
+                    if filteredCatalog.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 20))
+                                .foregroundStyle(.tertiary)
+                            Text("No providers matching \"\(searchQuery)\"")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            SettingsActionPillButton(title: "Add custom OpenAI-compatible URL") {
+                                showingAddCustomSheet = true
+                            }
+                            .padding(.top, 4)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 36)
+                    } else {
+                        ForEach(Array(filteredCatalog.enumerated()), id: \.element.id) { index, entry in
+                            let matchedProvider = findExistingProvider(for: entry)
+                            CatalogProviderFlatRow(
+                                entry: entry,
+                                existingProvider: matchedProvider,
+                                onAction: {
+                                    let target = ensureProvider(for: entry)
+                                    activeRoute = .provider(target.id)
+                                }
+                            )
+
+                            if index < filteredCatalog.count - 1 {
+                                Divider().opacity(0.4)
                             }
                         }
                     }
                 }
+                .padding(.horizontal, 28)
+                .padding(.bottom, 24)
             }
-            .padding(.horizontal, 28)
-            .padding(.vertical, 22)
+            .scrollEdgeEffectStyle(.soft, for: .vertical)
         }
-        .scrollEdgeEffectStyle(.soft, for: .vertical)
         .sheet(isPresented: $showingAddCustomSheet) {
             AddCustomProviderSheet { created in
                 modelContext.insert(created)
                 try? modelContext.save()
-                activeRoute = .custom(created.id)
+                activeRoute = .provider(created.id)
             }
         }
     }
 
-    private func ensureCloudProvider(kind: ProviderKind) -> CustomProvider {
-        if let existing = providers.first(where: { $0.kind == kind }) {
+    private func categoryChip(title: String, category: ProviderCategory?) -> some View {
+        let isSelected = selectedCategory == category
+        return Button {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                selectedCategory = category
+            }
+        } label: {
+            Text(title)
+                .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? .primary : .secondary)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .contentShape(Capsule())
+                .glassEffect(isSelected ? .regular.interactive() : .identity, in: Capsule())
+                .glassEffectID(isSelected ? "active-category" : "cat-\(category?.id ?? "all")", in: categoryGlassNamespace)
+        }
+        .buttonStyle(.plain)
+        .background(
+            Capsule()
+                .fill(isSelected ? Color.clear : Color.primary.opacity(0.05))
+        )
+    }
+
+    private func findExistingProvider(for entry: ProviderCatalogEntry) -> CustomProvider? {
+        if entry.kind != .custom {
+            return providers.first(where: { $0.kind == entry.kind })
+        }
+        return providers.first(where: {
+            $0.catalogID == entry.id ||
+            $0.name.caseInsensitiveCompare(entry.name) == .orderedSame ||
+            (!entry.baseURL.isEmpty && $0.baseURL.caseInsensitiveCompare(entry.baseURL) == .orderedSame)
+        })
+    }
+
+    private func ensureProvider(for entry: ProviderCatalogEntry) -> CustomProvider {
+        if let existing = findExistingProvider(for: entry) {
+            if existing.catalogID.isEmpty {
+                existing.catalogID = entry.id
+                try? modelContext.save()
+            }
             return existing
         }
         let created = CustomProvider(
-            name: kind.displayName,
-            kind: kind,
-            baseURL: kind.defaultBaseURL,
-            modelIdentifier: kind.defaultModelID,
-            isEnabled: true
+            name: entry.name,
+            kind: entry.kind,
+            baseURL: entry.baseURL,
+            modelIdentifier: entry.defaultModel,
+            isEnabled: true,
+            catalogID: entry.id
         )
         modelContext.insert(created)
         try? modelContext.save()
@@ -512,100 +638,39 @@ private struct ProvidersSettingsPane: View {
     }
 }
 
-private struct CloudProviderFlatRow: View {
-    let kind: ProviderKind
-    let provider: CustomProvider?
-    let onConfigure: () -> Void
-    let onToggleEnabled: (Bool) -> Void
-
-    private var hasKey: Bool {
-        provider?.hasStoredAPIKey ?? false
-    }
-
-    private var activeModelsCount: Int {
-        provider?.effectiveActiveModelIDs.count ?? 0
-    }
-
-    private var subtitleText: String {
-        if hasKey, let provider {
-            let models = provider.effectiveActiveModelIDs
-            if models.isEmpty {
-                return "Connected · No models enabled"
-            }
-            let preview = models.prefix(2).joined(separator: ", ")
-            return models.count > 2 ? "\(preview) +\(models.count - 2) more" : preview
-        }
-        return kind.vendorSubtitle
-    }
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 14) {
-            ProviderLogoView(kind: kind, size: 19)
-                .frame(width: 24, height: 24)
-
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Text(kind.displayName)
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(.primary)
-
-                    if hasKey {
-                        SettingsInlineBadge(text: activeModelsCount == 1 ? "1 model" : "\(activeModelsCount) models")
-                    }
-                }
-
-                Text(subtitleText)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            Spacer(minLength: 16)
-
-            if hasKey, let provider {
-                SettingsActionPillButton(title: "Manage", action: onConfigure)
-
-                Toggle("", isOn: Binding(
-                    get: { provider.isEnabled },
-                    set: { onToggleEnabled($0) }
-                ))
-                .labelsHidden()
-                .toggleStyle(.switch)
-                .controlSize(.small)
-            } else {
-                SettingsActionPillButton(title: "Connect", action: onConfigure)
-            }
-        }
-        .padding(.vertical, 14)
-    }
-}
-
-private struct CustomEndpointFlatRow: View {
+private struct ConnectedProviderFlatRow: View {
     let provider: CustomProvider
     let onManage: () -> Void
     let onToggleEnabled: (Bool) -> Void
 
+    private var activeModelsCount: Int {
+        provider.effectiveActiveModelIDs.count
+    }
+
     private var subtitleText: String {
         let models = provider.effectiveActiveModelIDs
         if models.isEmpty {
-            return provider.baseURL
+            return provider.baseURL.isEmpty ? provider.kind.vendorSubtitle : provider.baseURL
         }
-        return "\(models.prefix(2).joined(separator: ", ")) · \(provider.baseURL)"
+        let preview = models.prefix(2).joined(separator: ", ")
+        return models.count > 2 ? "\(preview) +\(models.count - 2) more" : preview
     }
 
     var body: some View {
         HStack(alignment: .center, spacing: 14) {
-            ProviderLogoView(kind: .custom, size: 18)
+            ProviderLogoView(provider: provider, size: 19)
                 .frame(width: 24, height: 24)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text(provider.name.isEmpty ? "Custom Endpoint" : provider.name)
+                    Text(provider.name.isEmpty ? provider.kind.displayName : provider.name)
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundStyle(.primary)
 
                     if provider.isLocalEndpoint {
-                        SettingsInlineBadge(text: "Local only")
+                        SettingsInlineBadge(text: "Local")
+                    } else if activeModelsCount > 0 {
+                        SettingsInlineBadge(text: activeModelsCount == 1 ? "1 model" : "\(activeModelsCount) models")
                     }
                 }
 
@@ -627,7 +692,53 @@ private struct CustomEndpointFlatRow: View {
             .toggleStyle(.switch)
             .controlSize(.small)
         }
-        .padding(.vertical, 14)
+        .padding(.vertical, 12)
+    }
+}
+
+private struct CatalogProviderFlatRow: View {
+    let entry: ProviderCatalogEntry
+    let existingProvider: CustomProvider?
+    let onAction: () -> Void
+
+    private var isConnected: Bool {
+        guard let existingProvider else { return false }
+        if existingProvider.kind.requiresAPIKey {
+            return existingProvider.hasStoredAPIKey
+        }
+        return existingProvider.isReadyForUse
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 14) {
+            ProviderLogoView(entry: entry, size: 19)
+                .frame(width: 24, height: 24)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 7) {
+                    Text(entry.name)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    if isConnected {
+                        SettingsInlineBadge(text: "Connected")
+                    } else if entry.isLocal {
+                        SettingsInlineBadge(text: "Local")
+                    }
+                }
+
+                Text(entry.subtitle)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 16)
+
+            SettingsActionPillButton(title: isConnected ? "Manage" : "Connect", action: onAction)
+        }
+        .padding(.vertical, 11)
     }
 }
 
@@ -685,7 +796,7 @@ private struct ProviderDetailPane: View {
                     .glassEffect(.regular.interactive(), in: Capsule())
 
                     HStack(spacing: 12) {
-                        ProviderLogoView(kind: provider.kind, size: 22)
+                        ProviderLogoView(provider: provider, size: 22)
 
                         VStack(alignment: .leading, spacing: 2) {
                             Text(provider.name.isEmpty ? provider.kind.displayName : provider.name)

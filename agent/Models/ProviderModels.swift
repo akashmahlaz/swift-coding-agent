@@ -262,6 +262,8 @@ struct SelectableModel: Identifiable, Hashable, Sendable {
     let isConfigured: Bool
     let isStarred: Bool
     let customProviderID: UUID?
+    var logoAssetName: String? = nil
+    var fallbackSymbol: String = "cpu"
 
     static var builtInAppleModels: [SelectableModel] {
         [
@@ -327,6 +329,7 @@ struct SelectableModel: Identifiable, Hashable, Sendable {
 @Model
 final class CustomProvider {
     var id: UUID = UUID()
+    var catalogID: String = ""
     var name: String = ""
     var kindRawValue: String = ProviderKind.custom.rawValue
     var baseURL: String = ""
@@ -461,10 +464,25 @@ final class CustomProvider {
         return !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && hasModel
     }
 
+    var resolvedLogoAssetName: String? {
+        if !catalogID.isEmpty, let asset = ProviderCatalog.logoAsset(for: catalogID, name: name) {
+            return asset
+        }
+        switch kind {
+        case .anthropic: return "LogoClaude"
+        case .googleGemini: return "LogoGemini"
+        case .openAI: return "LogoOpenAI"
+        default:
+            return ProviderCatalog.logoAsset(for: name.lowercased(), name: name)
+        }
+    }
+
     var activeSelectableModels: [SelectableModel] {
         guard isReadyForUse else { return [] }
         let displayProvider = name.isEmpty ? kind.displayName : name
         let starredSet = Set(starredModels)
+        let logoAsset = resolvedLogoAssetName
+        let fallback = isLocalEndpoint ? "desktopcomputer" : "cpu"
         return effectiveActiveModelIDs.map { modelID in
             SelectableModel(
                 id: "custom.\(id.uuidString)::\(modelID)",
@@ -474,7 +492,9 @@ final class CustomProvider {
                 tierBadge: nil,
                 isConfigured: true,
                 isStarred: starredSet.contains(modelID),
-                customProviderID: id
+                customProviderID: id,
+                logoAssetName: logoAsset,
+                fallbackSymbol: fallback
             )
         }
     }
@@ -484,9 +504,11 @@ final class CustomProvider {
         kind: ProviderKind = .custom,
         baseURL: String = "",
         modelIdentifier: String = "",
-        isEnabled: Bool = true
+        isEnabled: Bool = true,
+        catalogID: String = ""
     ) {
         self.id = UUID()
+        self.catalogID = catalogID
         self.name = name
         self.kindRawValue = kind.rawValue
         self.baseURL = baseURL.isEmpty ? kind.defaultBaseURL : baseURL
