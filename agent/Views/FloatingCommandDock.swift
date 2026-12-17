@@ -8,149 +8,165 @@ import SwiftUI
 
 struct FloatingCommandDock: View {
     @Binding var draftText: String
-    @Binding var selectedProfile: AgentProfileKind
+    @Binding var selectedModelID: String
     let runtime: AgentRuntime
+    var isHeroCentered: Bool = false
     let onSend: () -> Void
     let onStop: () -> Void
 
-    @Namespace private var dockNamespace
+    @Environment(\.colorScheme) private var colorScheme
     @FocusState private var isComposerFocused: Bool
+    @State private var isHoveringAction: Bool = false
+
+    private var hasText: Bool {
+        !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private var canSend: Bool {
-        !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !runtime.isGenerating
+        hasText && !runtime.isGenerating
     }
 
     var body: some View {
-        GlassEffectContainer(spacing: 16) {
-            VStack(spacing: 10) {
-                if let approval = runtime.pendingApproval {
-                    approvalGlassBar(approval)
-                        .glassEffectID("dock-primary", in: dockNamespace)
-                        .glassEffectTransition(.matchedGeometry)
-                } else if runtime.isGenerating {
-                    streamingGlassBar
-                        .glassEffectID("dock-primary", in: dockNamespace)
-                        .glassEffectTransition(.matchedGeometry)
-                } else {
-                    composerGlassBar
-                        .glassEffectID("dock-primary", in: dockNamespace)
-                        .glassEffectTransition(.matchedGeometry)
-                }
+        VStack(spacing: 10) {
+            if let approval = runtime.pendingApproval {
+                approvalBar(approval)
             }
-            .animation(.spring(response: 0.34, dampingFraction: 0.84), value: runtime.isGenerating)
-            .animation(.spring(response: 0.34, dampingFraction: 0.84), value: runtime.pendingApproval?.id)
+
+            composerCard
         }
-        .frame(maxWidth: 740)
+        .frame(maxWidth: isHeroCentered ? 680 : 720)
         .padding(.horizontal, 28)
-        .padding(.bottom, 22)
+        .padding(.bottom, isHeroCentered ? 0 : 20)
     }
 
-    // MARK: - Compose Bar
+    // MARK: - Native macOS 27 Liquid Glass Composer (Rock-Solid While Streaming)
 
-    private var composerGlassBar: some View {
+    private var composerCard: some View {
         VStack(alignment: .leading, spacing: 12) {
-            TextField("Message…", text: $draftText, axis: .vertical)
+            TextField("Ask anything…", text: $draftText, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: 15, weight: .regular))
+                .lineSpacing(3.5)
                 .lineLimit(1...6)
                 .focused($isComposerFocused)
                 .onSubmit {
                     if canSend { onSend() }
                 }
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 4)
                 .padding(.top, 2)
 
-            HStack(spacing: 10) {
-                Menu {
-                    ForEach(AgentProfileKind.allCases) { profile in
-                        Button {
-                            selectedProfile = profile
-                        } label: {
-                            Label(profile.title, systemImage: profile.systemImage)
-                        }
-                    }
-                } label: {
+            HStack(alignment: .center, spacing: 8) {
+                if runtime.isGenerating {
                     HStack(spacing: 6) {
-                        Image(systemName: selectedProfile.systemImage)
-                            .font(.system(size: 12.5, weight: .medium))
-                        Text(selectedProfile.title)
-                            .font(.system(size: 13, weight: .medium))
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Responding…")
+                            .font(.system(size: 12, weight: .regular))
                             .foregroundStyle(.secondary)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
+                    .padding(.leading, 4)
+                    .transition(.opacity)
                 }
-                .menuStyle(.button)
-                .buttonStyle(.glass)
-                .buttonBorderShape(.capsule)
-                .accessibilityLabel("Switch model")
 
-                Spacer()
+                Spacer(minLength: 8)
 
-                Button(action: onSend) {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 32, height: 32)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.glassProminent)
-                .buttonBorderShape(.circle)
-                .clipShape(Circle())
-                .disabled(!canSend)
-                .keyboardShortcut(.return, modifiers: [.command])
-                .accessibilityLabel("Send message")
+                ModelSelectorButton(selectedModelID: $selectedModelID)
+
+                actionButton
             }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-    }
-
-    // MARK: - Streaming Bar
-
-    private var streamingGlassBar: some View {
-        HStack(spacing: 12) {
-            ProgressView()
-                .controlSize(.small)
-
-            Text(runtime.activeStatusText.isEmpty ? "Generating…" : runtime.activeStatusText)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(.primary)
-
-            Spacer()
-
-            Button(action: onStop) {
-                Image(systemName: "stop.fill")
-                    .font(.system(size: 12, weight: .semibold))
-                    .frame(width: 30, height: 30)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.glass)
-            .buttonBorderShape(.circle)
-            .clipShape(Circle())
-            .tint(.red)
-            .accessibilityLabel("Stop generating")
         }
         .padding(.horizontal, 18)
-        .padding(.vertical, 10)
-        .glassEffect(.regular.interactive(), in: Capsule())
+        .padding(.top, 15)
+        .padding(.bottom, 12)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(colorScheme == .dark ? 0.16 : 0.45),
+                            Color.white.opacity(colorScheme == .dark ? 0.04 : 0.12)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    ),
+                    lineWidth: 0.6
+                )
+                .allowsHitTesting(false)
+        )
+        .shadow(
+            color: Color.black.opacity(colorScheme == .dark ? (isHeroCentered ? 0.42 : 0.28) : (isHeroCentered ? 0.08 : 0.05)),
+            radius: isHeroCentered ? 28 : 14,
+            x: 0,
+            y: isHeroCentered ? 10 : 4
+        )
+        .animation(.easeInOut(duration: 0.16), value: runtime.isGenerating)
+        .onAppear {
+            if isHeroCentered {
+                isComposerFocused = true
+            }
+        }
+    }
+
+    // MARK: - Interactive Liquid Glass Send / Stop Orb
+
+    @ViewBuilder
+    private var actionButton: some View {
+        if runtime.isGenerating {
+            Button(action: onStop) {
+                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
+                    .fill(Color.primary)
+                    .frame(width: 10, height: 10)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: Circle())
+            .onHover { isHoveringAction = $0 }
+            .accessibilityLabel("Stop generating")
+            .help("Stop generating")
+        } else if canSend {
+            Button(action: onSend) {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.tint(.accentColor).interactive(), in: Circle())
+            .onHover { isHoveringAction = $0 }
+            .keyboardShortcut(.return, modifiers: [.command])
+            .accessibilityLabel("Send message")
+            .help("Send (⌘Return)")
+        } else {
+            Button(action: {}) {
+                Image(systemName: "arrow.up")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.secondary.opacity(0.5))
+                    .frame(width: 32, height: 32)
+                    .background(Circle().fill(Color.primary.opacity(0.07)))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .disabled(true)
+            .accessibilityLabel("Send message")
+        }
     }
 
     // MARK: - Approval Bar
 
-    private func approvalGlassBar(_ approval: PendingToolApproval) -> some View {
+    private func approvalBar(_ approval: PendingToolApproval) -> some View {
         HStack(spacing: 12) {
             Image(systemName: "hand.raised.fill")
-                .font(.system(size: 15))
+                .font(.system(size: 14))
                 .foregroundStyle(.orange)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("Allow \(approval.toolName)?")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                 Text(approval.detail)
-                    .font(.system(size: 12.5))
+                    .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -161,16 +177,16 @@ struct FloatingCommandDock: View {
                 approval.resolve(false)
             }
             .buttonStyle(.glass)
-            .buttonBorderShape(.capsule)
+            .controlSize(.small)
 
             Button("Allow") {
                 approval.resolve(true)
             }
             .buttonStyle(.glassProminent)
-            .buttonBorderShape(.capsule)
+            .controlSize(.small)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12)
-        .glassEffect(.regular.tint(.orange.opacity(0.14)).interactive(), in: Capsule())
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }

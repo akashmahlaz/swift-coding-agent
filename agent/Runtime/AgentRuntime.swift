@@ -6,9 +6,10 @@
 import Foundation
 import FoundationModels
 import Observation
+import Security
 import SwiftData
 
-// MARK: - Pending Approval (kept for future opt-in tools)
+// MARK: - Pending Approval
 
 struct PendingToolApproval: Identifiable {
     let id = UUID()
@@ -17,7 +18,7 @@ struct PendingToolApproval: Identifiable {
     let resolve: @MainActor (Bool) -> Void
 }
 
-// MARK: - Direct Foundation Models Runtime (Zero System Prompt)
+// MARK: - Unified macOS 27 FoundationModels Agent Runtime (Zero System Prompt)
 
 @Observable
 final class AgentRuntime {
@@ -26,21 +27,50 @@ final class AgentRuntime {
     var pendingApproval: PendingToolApproval?
     var lastErrorMessage: String?
 
-    private var activeTask: Task<Void, Never>?
-    private var sessionsByThread: [UUID: LanguageModelSession] = [:]
+    // Centered Settings Modal Sheet state
+    var isSettingsPresented: Bool = false
+    var settingsSelectedTab: String = "providers"
 
-    var modelAvailabilityLabel: String {
+    private var activeTask: Task<Void, Never>?
+    private var sessionsByKey: [String: LanguageModelSession] = [:]
+
+    func openSettings(tab: String = "providers") {
+        settingsSelectedTab = tab
+        isSettingsPresented = true
+    }
+
+    /// Checks the app's own code signature for `com.apple.developer.private-cloud-compute`
+    /// BEFORE ever touching `PrivateCloudComputeLanguageModel()`, preventing ModelManagerError 1046.
+    static let hasPrivateCloudEntitlement: Bool = {
+        var code: SecCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let secCode = code else {
+            return false
+        }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(secCode, [], &staticCode) == errSecSuccess, let sCode = staticCode else {
+            return false
+        }
+        var info: CFDictionary?
+        guard SecCodeCopySigningInformation(sCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let dict = info as? [String: Any],
+              let entitlements = dict[kSecCodeInfoEntitlementsDict as String] as? [String: Any] else {
+            return false
+        }
+        return (entitlements["com.apple.developer.private-cloud-compute"] as? Bool) == true
+    }()
+
+    var onDeviceAvailabilityLabel: String {
         switch SystemLanguageModel.default.availability {
         case .available:
-            return "Apple Intelligence Ready"
+            return "Ready"
         case .unavailable(.deviceNotEligible):
             return "Device Not Eligible"
         case .unavailable(.appleIntelligenceNotEnabled):
             return "Enable Apple Intelligence"
         case .unavailable(.modelNotReady):
-            return "Model Downloading"
+            return "Downloading"
         case .unavailable:
-            return "On-Device Unavailable"
+            return "Unavailable"
         }
     }
 
@@ -49,6 +79,14 @@ final class AgentRuntime {
             return true
         }
         return false
+    }
+
+    var privateCloudStatusLabel: String {
+        Self.hasPrivateCloudEntitlement ? "Entitled" : "Needs Apple PCC Entitlement"
+    }
+
+    var modelAvailabilityLabel: String {
+        isOnDeviceModelAvailable ? "Apple Intelligence Ready" : onDeviceAvailabilityLabel
     }
 
     func stopGenerating() {
@@ -63,7 +101,8 @@ final class AgentRuntime {
     }
 
     func resetSession(for threadID: UUID) {
-        sessionsByThread.removeValue(forKey: threadID)
+        let prefix = "\(threadID.uuidString)::"
+        sessionsByKey = sessionsByKey.filter { !$0.key.hasPrefix(prefix) }
     }
 
     func send(
@@ -83,15 +122,20 @@ final class AgentRuntime {
             thread.title = String(cleanTitle) + (trimmed.count > 44 ? "…" : "")
         }
 
+        // Capture prior turns BEFORE appending the new message so mid-conversation model
+        // switches inherit full FoundationModels Transcript continuity.
+        let priorTranscript = buildTranscript(from: thread.sortedMessages)
+
         let userMessage = AgentMessage(role: .user, content: trimmed, thread: thread)
         thread.messages.append(userMessage)
         thread.updatedAt = Date()
 
+        let selectedModelID = thread.selectedModelID
         let assistantMessage = AgentMessage(
             role: .assistant,
             content: "",
             isStreaming: true,
-            profileName: thread.profile.title,
+            profileName: selectedModelID,
             thread: thread
         )
         thread.messages.append(assistantMessage)
@@ -101,6 +145,7 @@ final class AgentRuntime {
 
         let startTime = Date()
         let threadID = thread.id
+        let resolvedCustom = resolveCustomProvider(for: selectedModelID, in: modelContext)
 
         activeTask = Task { [weak self] in
             guard let self else { return }
@@ -113,13 +158,56 @@ final class AgentRuntime {
                 try? modelContext.save()
             }
 
-            guard self.isOnDeviceModelAvailable else {
-                assistantMessage.content = "Apple Foundation Model is currently unavailable (\(self.modelAvailabilityLabel)). Enable Apple Intelligence in System Settings to send prompts directly."
-                return
-            }
-
             do {
-                let session = self.session(for: threadID)
+                let session: LanguageModelSession
+
+                if selectedModelID == "apple.private_cloud" {
+                    guard Self.hasPrivateCloudEntitlement else {
+                        assistantMessage.content = "Apple Private Cloud Compute requires the `com.apple.developer.private-cloud-compute` entitlement from Apple. Switch to On-Device or connect a provider in Settings → Providers."
+                        return
+                    }
+                    let pcc = PrivateCloudComputeLanguageModel()
+                    guard pcc.isAvailable else {
+                        assistantMessage.content = "Apple Private Cloud Compute is currently unavailable on this Mac."
+                        return
+                    }
+                    session = self.unifiedSession(
+                        for: threadID,
+                        modelID: selectedModelID,
+                        transcript: priorTranscript
+                    ) {
+                        LanguageModelSession(model: pcc, transcript: priorTranscript)
+                    }
+                } else if selectedModelID.hasPrefix("custom."), let resolved = resolvedCustom {
+                    let externalModel = ExternalLanguageModel(
+                        kind: resolved.provider.kind,
+                        providerName: resolved.provider.name,
+                        baseURL: resolved.provider.baseURL,
+                        modelID: resolved.modelID,
+                        keychainAccount: resolved.provider.keychainAccount
+                    )
+                    session = self.unifiedSession(
+                        for: threadID,
+                        modelID: selectedModelID,
+                        transcript: priorTranscript
+                    ) {
+                        LanguageModelSession(model: externalModel, transcript: priorTranscript)
+                    }
+                } else {
+                    guard self.isOnDeviceModelAvailable else {
+                        assistantMessage.content = "Apple On-Device Foundation Model is unavailable (\(self.onDeviceAvailabilityLabel))."
+                        return
+                    }
+                    session = self.unifiedSession(
+                        for: threadID,
+                        modelID: "apple.on_device",
+                        transcript: priorTranscript
+                    ) {
+                        LanguageModelSession(model: SystemLanguageModel.default, transcript: priorTranscript)
+                    }
+                }
+
+                // Single unified macOS 27 LanguageModelSession streaming path for ALL providers
                 let stream = session.streamResponse(to: trimmed)
                 for try await partial in stream {
                     if Task.isCancelled { break }
@@ -136,13 +224,54 @@ final class AgentRuntime {
         }
     }
 
-    /// Creates a clean LanguageModelSession with zero system prompt and zero tools.
-    private func session(for threadID: UUID) -> LanguageModelSession {
-        if let existing = sessionsByThread[threadID] {
+    private func unifiedSession(
+        for threadID: UUID,
+        modelID: String,
+        transcript: Transcript,
+        makeSession: () -> LanguageModelSession
+    ) -> LanguageModelSession {
+        let key = "\(threadID.uuidString)::\(modelID)"
+        if let existing = sessionsByKey[key] {
             return existing
         }
-        let newSession = LanguageModelSession(model: .default)
-        sessionsByThread[threadID] = newSession
-        return newSession
+        let created = makeSession()
+        sessionsByKey[key] = created
+        return created
+    }
+
+    private func buildTranscript(from messages: [AgentMessage]) -> Transcript {
+        let entries: [Transcript.Entry] = messages.compactMap { msg in
+            guard !msg.content.isEmpty else { return nil }
+            let segment = Transcript.Segment.text(.init(content: msg.content))
+            switch msg.role {
+            case .user:
+                return .prompt(.init(segments: [segment]))
+            case .assistant:
+                return .response(.init(assetIDs: [], segments: [segment]))
+            case .system:
+                return nil
+            }
+        }
+        return Transcript(entries: entries)
+    }
+
+    private func resolveCustomProvider(
+        for selectedModelID: String,
+        in modelContext: ModelContext
+    ) -> (provider: CustomProvider, modelID: String)? {
+        guard selectedModelID.hasPrefix("custom.") else { return nil }
+        let remainder = String(selectedModelID.dropFirst(7))
+        let parts = remainder.components(separatedBy: "::")
+        guard let uuidPart = parts.first, let targetID = UUID(uuidString: uuidPart) else { return nil }
+
+        let descriptor = FetchDescriptor<CustomProvider>()
+        guard let all = try? modelContext.fetch(descriptor),
+              let provider = all.first(where: { $0.id == targetID }) else {
+            return nil
+        }
+
+        let explicitModel = parts.count > 1 ? parts[1] : provider.modelIdentifier
+        let finalModel = explicitModel.isEmpty ? provider.modelIdentifier : explicitModel
+        return (provider, finalModel)
     }
 }

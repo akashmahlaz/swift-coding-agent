@@ -16,13 +16,29 @@ struct agentApp: App {
             AgentThread.self,
             AgentMessage.self,
             ToolExecutionEvent.self,
+            CustomProvider.self,
         ])
         let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
 
         do {
             return try ModelContainer(for: schema, configurations: [modelConfiguration])
         } catch {
-            fatalError("Could not create ModelContainer: \(error)")
+            // Dev schema changed — remove stale local store and recreate cleanly
+            let storeURL = modelConfiguration.url
+            let fm = FileManager.default
+            for suffix in ["", "-shm", "-wal"] {
+                let target = URL(fileURLWithPath: storeURL.path + suffix)
+                try? fm.removeItem(at: target)
+            }
+            if let recreated = try? ModelContainer(for: schema, configurations: [modelConfiguration]) {
+                return recreated
+            }
+            let fallback = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+            do {
+                return try ModelContainer(for: schema, configurations: [fallback])
+            } catch {
+                fatalError("Could not create ModelContainer: \(error)")
+            }
         }
     }()
 
@@ -34,6 +50,14 @@ struct agentApp: App {
         .modelContainer(sharedModelContainer)
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1120, height: 760)
+        .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings…") {
+                    runtime.openSettings(tab: "general")
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+        }
 
         MenuBarExtra("Agent", systemImage: "apple.logo") {
             MenuBarQuickAgentView()

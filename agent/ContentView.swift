@@ -11,13 +11,81 @@ struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(AgentRuntime.self) private var runtime
     @Query(sort: \AgentThread.updatedAt, order: .reverse) private var threads: [AgentThread]
+    @Query(sort: \CustomProvider.createdAt, order: .forward) private var customProviders: [CustomProvider]
 
+    @AppStorage("appAppearanceMode") private var appearanceRaw: String = AppAppearanceMode.system.rawValue
+    @AppStorage("defaultNewThreadModelID") private var defaultModelID: String = "apple.on_device"
+    @AppStorage("appTypographyStyle") private var typographyRaw: String = AppTypographyStyle.studio.rawValue
+
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
     @State private var selectedThread: AgentThread?
     @State private var searchText: String = ""
     @State private var draftText: String = ""
 
+    private var preferredScheme: ColorScheme? {
+        switch AppAppearanceMode(rawValue: appearanceRaw) ?? .system {
+        case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    private var typographyStyle: AppTypographyStyle {
+        AppTypographyStyle(rawValue: typographyRaw) ?? .studio
+    }
+
+    private var heroFont: Font {
+        switch typographyStyle {
+        case .studio:
+            return .system(size: 31, weight: .medium, design: .default)
+        case .editorial:
+            return .system(size: 34, weight: .regular, design: .serif)
+        case .rounded:
+            return .system(size: 31, weight: .medium, design: .rounded)
+        }
+    }
+
+    private var heroTracking: CGFloat {
+        switch typographyStyle {
+        case .studio: return -0.65
+        case .editorial: return -0.35
+        case .rounded: return -0.45
+        }
+    }
+
+    private var userFirstName: String {
+        let full = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = full.split(separator: " ").first, !first.isEmpty else {
+            return ""
+        }
+        return String(first)
+    }
+
+    private var heroGreeting: String {
+        if userFirstName.isEmpty {
+            return "What’s on your mind?"
+        }
+        return "Hi \(userFirstName), what’s on your mind?"
+    }
+
+    private func activeProviderKind(for thread: AgentThread) -> ProviderKind {
+        let id = thread.selectedModelID
+        if id == "apple.private_cloud" { return .applePrivateCloud }
+        if id.hasPrefix("custom.") {
+            let uuidPart = String(id.dropFirst(7)).components(separatedBy: "::").first ?? ""
+            if let uuid = UUID(uuidString: uuidPart),
+               let provider = customProviders.first(where: { $0.id == uuid }) {
+                return provider.kind
+            }
+            return .custom
+        }
+        return .appleOnDevice
+    }
+
     var body: some View {
-        NavigationSplitView {
+        @Bindable var bindableRuntime = runtime
+
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             ThreadSidebarView(
                 threads: threads,
                 selectedThread: $selectedThread,
@@ -25,59 +93,121 @@ struct ContentView: View {
                 onNewThread: createNewThread,
                 onDeleteThread: deleteThread
             )
+            .toolbar(removing: .sidebarToggle)
         } detail: {
-            if let thread = activeThread {
-                ZStack(alignment: .bottom) {
-                    ConversationCanvasView(
-                        thread: thread,
-                        runtime: runtime,
-                        onStarterPrompt: { starter in
-                            runtime.send(prompt: starter, in: thread, modelContext: modelContext)
-                        }
-                    )
+            ZStack(alignment: .topLeading) {
+                if let thread = activeThread {
+                    let isEmpty = thread.sortedMessages.isEmpty
 
-                    FloatingCommandDock(
-                        draftText: $draftText,
-                        selectedProfile: Binding(
-                            get: { thread.profile },
-                            set: { newValue in
-                                thread.profile = newValue
-                                runtime.resetSession(for: thread.id)
-                            }
-                        ),
-                        runtime: runtime,
-                        onSend: {
-                            let text = draftText
-                            draftText = ""
-                            runtime.send(prompt: text, in: thread, modelContext: modelContext)
-                        },
-                        onStop: {
-                            runtime.stopGenerating()
+                    ZStack {
+                        // Living provider-aware obsidian/alabaster studio canvas + reactive aura
+                        AmbientAuraView(
+                            providerKind: activeProviderKind(for: thread),
+                            isCompact: !isEmpty,
+                            isActive: !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || runtime.isGenerating
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .ignoresSafeArea()
+
+                        if !isEmpty {
+                            ConversationCanvasView(
+                                thread: thread,
+                                runtime: runtime
+                            )
+                            .transition(.opacity)
                         }
-                    )
+
+                        // Seamless centered hero -> bottom dock transition
+                        VStack(spacing: 0) {
+                            Spacer(minLength: isEmpty ? 0 : 12)
+
+                            if isEmpty {
+                                Text(heroGreeting)
+                                    .font(heroFont)
+                                    .tracking(heroTracking)
+                                    .foregroundStyle(.primary.opacity(0.92))
+                                    .multilineTextAlignment(.center)
+                                    .padding(.bottom, 26)
+                                    .transition(.opacity.combined(with: .move(edge: .top)))
+                            }
+
+                            FloatingCommandDock(
+                                draftText: $draftText,
+                                selectedModelID: Binding(
+                                    get: { thread.selectedModelID },
+                                    set: { newModelID in
+                                        thread.selectedModelID = newModelID
+                                        if newModelID == "apple.private_cloud" {
+                                            thread.profile = .privateCloud
+                                        } else {
+                                            thread.profile = .onDevice
+                                        }
+                                        runtime.resetSession(for: thread.id)
+                                    }
+                                ),
+                                runtime: runtime,
+                                isHeroCentered: isEmpty,
+                                onSend: {
+                                    let text = draftText
+                                    draftText = ""
+                                    runtime.send(prompt: text, in: thread, modelContext: modelContext)
+                                },
+                                onStop: {
+                                    runtime.stopGenerating()
+                                }
+                            )
+
+                            if isEmpty {
+                                Spacer(minLength: 0)
+                            }
+                        }
+                        .animation(.spring(response: 0.5, dampingFraction: 0.86), value: isEmpty)
+                    }
+                } else {
+                    Color.clear
                 }
-                .navigationTitle("")
-            } else {
-                ContentUnavailableView {
-                    Label("Start a Conversation", systemImage: "apple.logo")
-                } description: {
-                    Text("Create a thread to work with your native macOS 27 AI agent.")
-                } actions: {
-                    Button("New Conversation", action: createNewThread)
-                        .buttonStyle(.glassProminent)
-                        .buttonBorderShape(.capsule)
+
+                // Floating top-left Liquid Glass controls (no titlebar header or divider)
+                GlassEffectContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button(action: toggleSidebar) {
+                            Image(systemName: "sidebar.leading")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .frame(width: 30, height: 30)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(), in: Circle())
+                        .help(columnVisibility == .detailOnly ? "Show Sidebar" : "Hide Sidebar")
+                        .keyboardShortcut("s", modifiers: [.command, .control])
+
+                        Button(action: createNewThread) {
+                            Image(systemName: "square.and.pencil")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .frame(width: 30, height: 30)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(), in: Circle())
+                        .help("New Conversation (⌘N)")
+                        .keyboardShortcut("n", modifiers: [.command])
+                    }
                 }
-                .navigationTitle("")
+                .padding(.top, 12)
+                .padding(.leading, columnVisibility == .detailOnly ? 78 : 14)
+                .animation(.snappy(duration: 0.22), value: columnVisibility)
             }
+            .ignoresSafeArea(.container, edges: .top)
+            .navigationTitle("")
+            .toolbar(removing: .title)
+            .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         }
-        .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button(action: createNewThread) {
-                    Label("New Conversation", systemImage: "square.and.pencil")
-                }
-                .keyboardShortcut("n", modifiers: [.command])
-            }
+        .sheet(isPresented: $bindableRuntime.isSettingsPresented) {
+            SettingsView()
+                .environment(runtime)
+                .modelContainer(modelContext.container)
         }
+        .preferredColorScheme(preferredScheme)
         .onAppear {
             ensureInitialThread()
         }
@@ -90,6 +220,12 @@ struct ContentView: View {
 
     private var activeThread: AgentThread? {
         selectedThread ?? threads.first
+    }
+
+    private func toggleSidebar() {
+        withAnimation(.snappy(duration: 0.22)) {
+            columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
+        }
     }
 
     private func ensureInitialThread() {
@@ -105,6 +241,7 @@ struct ContentView: View {
     private func createNewThread() {
         withAnimation(.snappy) {
             let newThread = AgentThread()
+            newThread.selectedModelID = defaultModelID
             modelContext.insert(newThread)
             selectedThread = newThread
         }
@@ -124,5 +261,5 @@ struct ContentView: View {
 #Preview {
     ContentView()
         .environment(AgentRuntime())
-        .modelContainer(for: [AgentThread.self, AgentMessage.self, ToolExecutionEvent.self], inMemory: true)
+        .modelContainer(for: [AgentThread.self, AgentMessage.self, ToolExecutionEvent.self, CustomProvider.self], inMemory: true)
 }

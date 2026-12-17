@@ -3,248 +3,222 @@
 //  agent
 //
 
+import AppKit
 import Foundation
 import SwiftUI
 
 struct ConversationCanvasView: View {
     let thread: AgentThread
     let runtime: AgentRuntime
-    let onStarterPrompt: (String) -> Void
 
-    private let starterPrompts: [(title: String, subtitle: String, icon: String, prompt: String)] = [
-        (
-            "Test Raw Reasoning",
-            "See unmodified Foundation Model reasoning",
-            "brain.head.profile",
-            "Explain the trade-offs between actors and locks in Swift 6 concurrency."
-        ),
-        (
-            "Liquid Glass Architecture",
-            "Ask directly about macOS 27 UI design",
-            "square.stack.3d.up",
-            "Design a concise 3-layer macOS 27 Liquid Glass UI architecture for a developer productivity app."
-        ),
-        (
-            "Code Generation",
-            "Direct Swift output with zero wrapper prompt",
-            "chevron.left.forwardslash.chevron.right",
-            "Write a clean Swift async LRU cache actor with a maximum capacity."
-        ),
-        (
-            "Summarize & Structure",
-            "Check default tone and formatting behavior",
-            "text.alignleft",
-            "Compare Core AI, MLX, and Foundation Models on Apple Silicon in 5 bullet points."
-        )
-    ]
+    @State private var scrollPosition = ScrollPosition(edge: .bottom)
+    @State private var isPinnedToBottom: Bool = true
+    @State private var isScrollable: Bool = false
 
     var body: some View {
-        ScrollViewReader { proxy in
+        ZStack(alignment: .bottom) {
             ScrollView {
-                if thread.sortedMessages.isEmpty {
-                    emptyStateView
-                        .frame(maxWidth: 740)
-                        .padding(.horizontal, 36)
-                        .padding(.top, 84)
-                        .padding(.bottom, 160)
-                        .frame(maxWidth: .infinity)
-                } else {
-                    LazyVStack(alignment: .leading, spacing: 26) {
-                        ForEach(thread.sortedMessages) { message in
-                            MessageRowView(message: message)
-                                .id(message.id)
-                        }
-
-                        Color.clear
-                            .frame(height: 1)
-                            .id("bottom-anchor")
+                LazyVStack(alignment: .leading, spacing: 28) {
+                    ForEach(thread.sortedMessages) { message in
+                        MessageRowView(message: message)
+                            .id(message.id)
                     }
-                    .frame(maxWidth: 740, alignment: .leading)
-                    .padding(.horizontal, 36)
-                    .padding(.top, 28)
-                    .padding(.bottom, 168)
-                    .frame(maxWidth: .infinity)
                 }
+                .frame(maxWidth: 680, alignment: .leading)
+                .padding(.horizontal, 36)
+                .padding(.top, 60)
+                .padding(.bottom, 176)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollPosition($scrollPosition)
+            .scrollEdgeEffectStyle(.soft, for: .vertical)
+            .onScrollGeometryChange(for: ScrollBottomState.self) { geo in
+                let scrollable = geo.contentSize.height > geo.containerSize.height + 24
+                let maxY = max(0, geo.contentSize.height - geo.containerSize.height + geo.contentInsets.bottom)
+                let distanceFromBottom = maxY - geo.contentOffset.y
+                return ScrollBottomState(
+                    isNearBottom: !scrollable || distanceFromBottom <= 56,
+                    isScrollable: scrollable
+                )
+            } action: { _, newState in
+                isPinnedToBottom = newState.isNearBottom
+                isScrollable = newState.isScrollable
+            }
+            .onChange(of: thread.id) { _, _ in
+                isPinnedToBottom = true
+                scrollPosition.scrollTo(edge: .bottom)
             }
             .onChange(of: thread.messages.count) { _, _ in
-                scrollToBottom(proxy)
+                isPinnedToBottom = true
+                withAnimation(.easeOut(duration: 0.22)) {
+                    scrollPosition.scrollTo(edge: .bottom)
+                }
             }
             .onChange(of: thread.sortedMessages.last?.content) { _, _ in
-                scrollToBottom(proxy)
-            }
-        }
-    }
-
-    private func scrollToBottom(_ proxy: ScrollViewProxy) {
-        withAnimation(.easeOut(duration: 0.2)) {
-            proxy.scrollTo("bottom-anchor", anchor: .bottom)
-        }
-    }
-
-    private var emptyStateView: some View {
-        VStack(alignment: .leading, spacing: 28) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: thread.profile.systemImage)
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(.primary)
-                    Text(thread.profile.title)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(.quaternary.opacity(0.5), in: Capsule())
-
-                Text("What should we build next?")
-                    .font(.system(size: 30, weight: .semibold))
-                    .foregroundStyle(.primary)
-
-                Text(thread.profile.subtitle)
-                    .font(.system(size: 15, weight: .regular))
-                    .foregroundStyle(.secondary)
+                guard isPinnedToBottom else { return }
+                scrollPosition.scrollTo(edge: .bottom)
             }
 
-            LazyVGrid(
-                columns: [
-                    GridItem(.flexible(), spacing: 14),
-                    GridItem(.flexible(), spacing: 14)
-                ],
-                spacing: 14
-            ) {
-                ForEach(starterPrompts, id: \.title) { starter in
-                    Button {
-                        onStarterPrompt(starter.prompt)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Image(systemName: starter.icon)
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(.tint)
-
-                            Text(starter.title)
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(.primary)
-
-                            Text(starter.subtitle)
-                                .font(.system(size: 13.5, weight: .regular))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 100, alignment: .topLeading)
-                        .padding(18)
-                        .background(.quaternary.opacity(0.32), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .strokeBorder(.separator.opacity(0.4), lineWidth: 0.75)
-                        )
+            if isScrollable && !isPinnedToBottom && !thread.sortedMessages.isEmpty {
+                Button {
+                    isPinnedToBottom = true
+                    withAnimation(.snappy(duration: 0.25)) {
+                        scrollPosition.scrollTo(edge: .bottom)
                     }
-                    .buttonStyle(.plain)
+                } label: {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: Circle())
+                .padding(.bottom, 128)
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
+                .accessibilityLabel("Scroll to bottom")
+                .help("Jump to latest message")
             }
         }
+        .animation(.snappy(duration: 0.2), value: isPinnedToBottom)
     }
+}
+
+private nonisolated struct ScrollBottomState: Equatable, Sendable {
+    let isNearBottom: Bool
+    let isScrollable: Bool
 }
 
 private struct MessageRowView: View {
     let message: AgentMessage
+
+    @Environment(\.colorScheme) private var colorScheme
+    @AppStorage("responseTextScale") private var textScaleRaw: String = ResponseTextScale.standard.rawValue
+    @AppStorage("appTypographyStyle") private var typographyRaw: String = AppTypographyStyle.studio.rawValue
+
+    @State private var isHovered: Bool = false
+    @State private var copied: Bool = false
+    @State private var isExpanded: Bool = false
+
+    private var bodyFontSize: CGFloat {
+        (ResponseTextScale(rawValue: textScaleRaw) ?? .standard).bodyFontSize
+    }
+
+    private var typographyStyle: AppTypographyStyle {
+        AppTypographyStyle(rawValue: typographyRaw) ?? .studio
+    }
+
+    private var userTextDesign: Font.Design {
+        typographyStyle == .editorial ? .serif : .default
+    }
+
+    private var isLongUserPrompt: Bool {
+        message.content.count > 260 || message.content.components(separatedBy: .newlines).count > 5
+    }
 
     var body: some View {
         switch message.role {
         case .user:
             HStack {
                 Spacer(minLength: 96)
-                Text(message.content)
-                    .font(.system(size: 15, weight: .regular))
-                    .lineSpacing(5)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 12)
-                    .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+
+                HStack(alignment: .top, spacing: 10) {
+                    Text(message.content)
+                        .font(.system(size: bodyFontSize, weight: .regular, design: userTextDesign))
+                        .tracking(typographyStyle == .editorial ? 0.0 : -0.14)
+                        .lineSpacing(5.5)
+                        .foregroundStyle(.primary.opacity(0.92))
+                        .lineLimit(isLongUserPrompt && !isExpanded ? 5 : nil)
+                        .textSelection(.enabled)
+
+                    if isLongUserPrompt {
+                        Button {
+                            withAnimation(.snappy(duration: 0.22)) {
+                                isExpanded.toggle()
+                            }
+                        } label: {
+                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 1)
+                        .help(isExpanded ? "Collapse prompt" : "Expand prompt")
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 13)
+                .background(
+                    Color.primary.opacity(colorScheme == .dark ? 0.085 : 0.048),
+                    in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.04), lineWidth: 0.5)
+                )
             }
 
         case .assistant, .system:
             VStack(alignment: .leading, spacing: 10) {
-                if !message.sortedToolEvents.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(message.sortedToolEvents) { event in
-                            ToolEventBadge(event: event)
-                        }
-                    }
-                }
-
                 if message.content.isEmpty && message.isStreaming {
                     HStack(spacing: 8) {
                         ProgressView()
                             .controlSize(.small)
                         Text("Thinking…")
-                            .font(.system(size: 15, weight: .regular))
+                            .font(.system(size: bodyFontSize, weight: .regular, design: userTextDesign))
                             .foregroundStyle(.secondary)
                     }
                 } else {
-                    MarkdownTextView(text: message.content)
+                    RichMarkdownView(text: message.content)
+
+                    if !message.isStreaming && !message.content.isEmpty {
+                        HStack(spacing: 8) {
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(message.content, forType: .string)
+                                withAnimation(.snappy) { copied = true }
+                                Task { @MainActor in
+                                    try? await Task.sleep(for: .seconds(1.5))
+                                    withAnimation(.snappy) { copied = false }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                        .font(.system(size: 11, weight: .medium))
+                                    if copied {
+                                        Text("Copied")
+                                            .font(.system(size: 11, weight: .medium))
+                                    }
+                                }
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                                .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Copy response")
+
+                            if let ms = message.latencyMs {
+                                Text(String(format: "%.1fs", Double(ms) / 1000.0))
+                                    .font(.system(size: 11).monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.trailing, 6)
+                            }
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 2)
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                        .opacity(isHovered || copied ? 1 : 0)
+                        .animation(.easeInOut(duration: 0.16), value: isHovered)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-}
-
-private struct ToolEventBadge: View {
-    let event: ToolExecutionEvent
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: event.status.systemImage)
-                .font(.caption)
-                .foregroundStyle(statusColor)
-
-            Text(event.toolName)
-                .font(.system(size: 12.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(.primary)
-
-            Text(event.summary)
-                .font(.system(size: 12.5))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-
-            Spacer(minLength: 8)
-
-            Text(event.status.label)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(statusColor)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 7)
-        .background(.quaternary.opacity(0.35), in: Capsule())
-    }
-
-    private var statusColor: Color {
-        switch event.status {
-        case .running: return .accentColor
-        case .awaitingApproval: return .orange
-        case .completed: return .green
-        case .denied: return .red
-        }
-    }
-}
-
-private struct MarkdownTextView: View {
-    let text: String
-
-    var body: some View {
-        if let attributed = try? AttributedString(
-            markdown: text,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            Text(attributed)
-                .font(.system(size: 15, weight: .regular))
-                .lineSpacing(5.5)
-                .textSelection(.enabled)
-        } else {
-            Text(text)
-                .font(.system(size: 15, weight: .regular))
-                .lineSpacing(5.5)
-                .textSelection(.enabled)
+            .onHover { hovering in
+                isHovered = hovering
+            }
         }
     }
 }

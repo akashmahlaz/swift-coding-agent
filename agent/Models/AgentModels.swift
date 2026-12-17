@@ -67,15 +67,16 @@ enum ToolExecutionStatus: String, Codable, Sendable {
 
 @Model
 final class AgentThread {
-    var id: UUID
-    var title: String
-    var createdAt: Date
-    var updatedAt: Date
-    var isPinned: Bool
-    var profileRawValue: String
+    var id: UUID = UUID()
+    var title: String = "New Conversation"
+    var createdAt: Date = Date()
+    var updatedAt: Date = Date()
+    var isPinned: Bool = false
+    var profileRawValue: String = AgentProfileKind.onDevice.rawValue
+    var selectedModelID: String = "apple.on_device"
 
     @Relationship(deleteRule: .cascade, inverse: \AgentMessage.thread)
-    var messages: [AgentMessage]
+    var messages: [AgentMessage] = []
 
     var profile: AgentProfileKind {
         get { AgentProfileKind(rawValue: profileRawValue) ?? .onDevice }
@@ -89,6 +90,7 @@ final class AgentThread {
     init(
         title: String = "New Conversation",
         profile: AgentProfileKind = .onDevice,
+        selectedModelID: String = "apple.on_device",
         isPinned: Bool = false
     ) {
         self.id = UUID()
@@ -97,6 +99,7 @@ final class AgentThread {
         self.updatedAt = Date()
         self.isPinned = isPinned
         self.profileRawValue = profile.rawValue
+        self.selectedModelID = selectedModelID
         self.messages = []
     }
 }

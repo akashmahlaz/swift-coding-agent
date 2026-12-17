@@ -15,6 +15,10 @@ struct MenuBarQuickAgentView: View {
 
     @State private var quickPrompt: String = ""
 
+    private var canSend: Bool {
+        !quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !runtime.isGenerating
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -27,19 +31,30 @@ struct MenuBarQuickAgentView: View {
             }
 
             HStack(spacing: 8) {
-                TextField("Quick prompt…", text: $quickPrompt)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit(runQuickPrompt)
+                HStack(spacing: 6) {
+                    TextField("Quick prompt…", text: $quickPrompt)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                        .onSubmit(runQuickPrompt)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 34)
+                .glassEffect(.regular.interactive(), in: Capsule())
 
                 Button(action: runQuickPrompt) {
                     Image(systemName: "arrow.up")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(canSend ? .white : .secondary)
+                        .frame(width: 32, height: 32)
+                        .contentShape(Circle())
                 }
-                .buttonStyle(.glassProminent)
-                .disabled(quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || runtime.isGenerating)
+                .buttonStyle(.plain)
+                .glassEffect(canSend ? .regular.tint(.accentColor).interactive() : .regular, in: Circle())
+                .disabled(!canSend)
             }
 
             if let latest = threads.first {
-                Divider()
+                Divider().opacity(0.45)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Latest Thread")
                         .font(.caption2)
@@ -56,7 +71,7 @@ struct MenuBarQuickAgentView: View {
                 }
             }
 
-            Divider()
+            Divider().opacity(0.45)
 
             HStack {
                 Button("Open Main Window") {
@@ -75,7 +90,7 @@ struct MenuBarQuickAgentView: View {
             }
         }
         .padding(14)
-        .frame(width: 320)
+        .frame(width: 332)
     }
 
     private func runQuickPrompt() {

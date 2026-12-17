@@ -1,0 +1,334 @@
+//
+//  ProviderClient.swift
+//  agent
+//
+
+import Foundation
+
+nonisolated struct ChatTurn: Sendable {
+    let role: String // "user" or "assistant"
+    let content: String
+}
+
+nonisolated struct ProviderConnectionResult: Sendable {
+    let isConnected: Bool
+    let message: String
+    let models: [String]
+}
+
+nonisolated enum ProviderClientError: LocalizedError {
+    case invalidURL
+    case missingAPIKey(String)
+    case httpError(Int, String)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidURL:
+            return "Invalid provider Base URL."
+        case .missingAPIKey(let name):
+            return "Missing API key for \(name). Add it in Settings → Providers."
+        case .httpError(let code, let detail):
+            return "HTTP \(code): \(detail)"
+        }
+    }
+}
+
+nonisolated enum ProviderClient {
+
+    // MARK: - Live Connection Test & Model Discovery
+
+    static func testAndFetchModels(
+        kind: ProviderKind,
+        baseURL: String,
+        apiKey: String?
+    ) async -> ProviderConnectionResult {
+        let cleanBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !cleanBase.isEmpty else {
+            return ProviderConnectionResult(isConnected: false, message: "Enter a Base URL first.", models: [])
+        }
+
+        let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if kind.requiresAPIKey && trimmedKey.isEmpty {
+            return ProviderConnectionResult(isConnected: false, message: "Enter an API key first.", models: [])
+        }
+
+        do {
+            switch kind {
+            case .anthropic:
+                guard let url = URL(string: "\(cleanBase)/models") else { throw ProviderClientError.invalidURL }
+                var req = URLRequest(url: url)
+                req.httpMethod = "GET"
+                req.setValue(trimmedKey, forHTTPHeaderField: "x-api-key")
+                req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+                let (data, response) = try await URLSession.shared.data(for: req)
+                try validateHTTP(response: response, data: data)
+                let ids = parseOpenAIOrAnthropicModels(from: data)
+                return ProviderConnectionResult(
+                    isConnected: true,
+                    message: ids.isEmpty ? "Connected to Anthropic." : "Connected · \(ids.count) models found",
+                    models: ids
+                )
+
+            case .googleGemini:
+                guard var components = URLComponents(string: "\(cleanBase)/models") else {
+                    throw ProviderClientError.invalidURL
+                }
+                components.queryItems = [URLQueryItem(name: "key", value: trimmedKey)]
+                guard let url = components.url else { throw ProviderClientError.invalidURL }
+                var req = URLRequest(url: url)
+                req.httpMethod = "GET"
+                let (data, response) = try await URLSession.shared.data(for: req)
+                try validateHTTP(response: response, data: data)
+                let ids = parseGeminiModels(from: data)
+                return ProviderConnectionResult(
+                    isConnected: true,
+                    message: ids.isEmpty ? "Connected to Gemini." : "Connected · \(ids.count) models found",
+                    models: ids
+                )
+
+            case .openAI, .custom:
+                guard let url = URL(string: "\(cleanBase)/models") else { throw ProviderClientError.invalidURL }
+                var req = URLRequest(url: url)
+                req.httpMethod = "GET"
+                if !trimmedKey.isEmpty {
+                    req.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
+                }
+                let (data, response) = try await URLSession.shared.data(for: req)
+                try validateHTTP(response: response, data: data)
+                let ids = parseOpenAIOrAnthropicModels(from: data)
+                return ProviderConnectionResult(
+                    isConnected: true,
+                    message: ids.isEmpty ? "Connected." : "Connected · \(ids.count) models found",
+                    models: ids
+                )
+
+            case .appleOnDevice, .applePrivateCloud:
+                return ProviderConnectionResult(isConnected: true, message: "Built-in Apple Intelligence", models: [])
+            }
+        } catch {
+            return ProviderConnectionResult(isConnected: false, message: error.localizedDescription, models: [])
+        }
+    }
+
+    // MARK: - Direct Streaming (Zero System Prompt)
+
+    static func stream(
+        kind: ProviderKind,
+        providerName: String,
+        baseURL: String,
+        modelID: String,
+        apiKey: String?,
+        history: [ChatTurn]
+    ) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    let cleanBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+                    if kind.requiresAPIKey && trimmedKey.isEmpty {
+                        throw ProviderClientError.missingAPIKey(providerName)
+                    }
+
+                    switch kind {
+                    case .anthropic:
+                        try await streamAnthropic(baseURL: cleanBase, modelID: modelID, apiKey: trimmedKey, history: history, continuation: continuation)
+                    case .googleGemini:
+                        try await streamGemini(baseURL: cleanBase, modelID: modelID, apiKey: trimmedKey, history: history, continuation: continuation)
+                    case .openAI, .custom:
+                        try await streamOpenAICompatible(baseURL: cleanBase, modelID: modelID, apiKey: trimmedKey, history: history, continuation: continuation)
+                    case .appleOnDevice, .applePrivateCloud:
+                        break
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    // MARK: - Anthropic SSE
+
+    private static func streamAnthropic(
+        baseURL: String,
+        modelID: String,
+        apiKey: String,
+        history: [ChatTurn],
+        continuation: AsyncThrowingStream<String, Error>.Continuation
+    ) async throws {
+        guard let url = URL(string: "\(baseURL)/messages") else { throw ProviderClientError.invalidURL }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+
+        let messagesPayload = history.map { ["role": $0.role, "content": $0.content] }
+        let body: [String: Any] = [
+            "model": modelID,
+            "max_tokens": 4096,
+            "stream": true,
+            "messages": messagesPayload
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        try await validateStreamHTTP(response: response, bytes: bytes)
+
+        for try await line in bytes.lines {
+            if Task.isCancelled { break }
+            guard line.hasPrefix("data: ") else { continue }
+            let jsonStr = String(line.dropFirst(6))
+            guard let data = jsonStr.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = obj["type"] as? String else { continue }
+
+            if type == "content_block_delta",
+               let delta = obj["delta"] as? [String: Any],
+               let text = delta["text"] as? String {
+                continuation.yield(text)
+            }
+        }
+    }
+
+    // MARK: - Google Gemini SSE
+
+    private static func streamGemini(
+        baseURL: String,
+        modelID: String,
+        apiKey: String,
+        history: [ChatTurn],
+        continuation: AsyncThrowingStream<String, Error>.Continuation
+    ) async throws {
+        let normalizedModel = modelID.hasPrefix("models/") ? String(modelID.dropFirst(7)) : modelID
+        guard var components = URLComponents(string: "\(baseURL)/models/\(normalizedModel):streamGenerateContent") else {
+            throw ProviderClientError.invalidURL
+        }
+        components.queryItems = [
+            URLQueryItem(name: "alt", value: "sse"),
+            URLQueryItem(name: "key", value: apiKey)
+        ]
+        guard let url = components.url else { throw ProviderClientError.invalidURL }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        let contents = history.map { turn -> [String: Any] in
+            [
+                "role": turn.role == "assistant" ? "model" : "user",
+                "parts": [["text": turn.content]]
+            ]
+        }
+        let body: [String: Any] = ["contents": contents]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        try await validateStreamHTTP(response: response, bytes: bytes)
+
+        for try await line in bytes.lines {
+            if Task.isCancelled { break }
+            guard line.hasPrefix("data: ") else { continue }
+            let jsonStr = String(line.dropFirst(6))
+            guard let data = jsonStr.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let candidates = obj["candidates"] as? [[String: Any]],
+                  let content = candidates.first?["content"] as? [String: Any],
+                  let parts = content["parts"] as? [[String: Any]] else { continue }
+
+            for part in parts {
+                if let text = part["text"] as? String {
+                    continuation.yield(text)
+                }
+            }
+        }
+    }
+
+    // MARK: - OpenAI & Custom OpenAI-Compatible SSE
+
+    private static func streamOpenAICompatible(
+        baseURL: String,
+        modelID: String,
+        apiKey: String,
+        history: [ChatTurn],
+        continuation: AsyncThrowingStream<String, Error>.Continuation
+    ) async throws {
+        guard let url = URL(string: "\(baseURL)/chat/completions") else { throw ProviderClientError.invalidURL }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !apiKey.isEmpty {
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+
+        let messagesPayload = history.map { ["role": $0.role, "content": $0.content] }
+        let body: [String: Any] = [
+            "model": modelID,
+            "stream": true,
+            "messages": messagesPayload
+        ]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        try await validateStreamHTTP(response: response, bytes: bytes)
+
+        for try await line in bytes.lines {
+            if Task.isCancelled { break }
+            guard line.hasPrefix("data: ") else { continue }
+            let jsonStr = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+            if jsonStr == "[DONE]" { break }
+
+            guard let data = jsonStr.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let choices = obj["choices"] as? [[String: Any]],
+                  let delta = choices.first?["delta"] as? [String: Any],
+                  let content = delta["content"] as? String else { continue }
+
+            continuation.yield(content)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private static func validateHTTP(response: URLResponse, data: Data) throws {
+        guard let http = response as? HTTPURLResponse else { return }
+        guard (200...299).contains(http.statusCode) else {
+            let bodyText = String(data: data, encoding: .utf8) ?? "Request failed"
+            throw ProviderClientError.httpError(http.statusCode, String(bodyText.prefix(240)))
+        }
+    }
+
+    private static func validateStreamHTTP(response: URLResponse, bytes: URLSession.AsyncBytes) async throws {
+        guard let http = response as? HTTPURLResponse else { return }
+        guard (200...299).contains(http.statusCode) else {
+            var collected = ""
+            for try await line in bytes.lines {
+                collected += line
+                if collected.count > 240 { break }
+            }
+            throw ProviderClientError.httpError(http.statusCode, collected.isEmpty ? "Request failed" : collected)
+        }
+    }
+
+    private static func parseOpenAIOrAnthropicModels(from data: Data) -> [String] {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = obj["data"] as? [[String: Any]] else { return [] }
+        return list.compactMap { $0["id"] as? String }.sorted()
+    }
+
+    private static func parseGeminiModels(from data: Data) -> [String] {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = obj["models"] as? [[String: Any]] else { return [] }
+        return list.compactMap { entry -> String? in
+            guard let name = entry["name"] as? String else { return nil }
+            let methods = entry["supportedGenerationMethods"] as? [String] ?? []
+            guard methods.isEmpty || methods.contains("generateContent") else { return nil }
+            return name.hasPrefix("models/") ? String(name.dropFirst(7)) : name
+        }.sorted()
+    }
+}

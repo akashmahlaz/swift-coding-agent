@@ -14,6 +14,9 @@ struct ThreadSidebarView: View {
     let onNewThread: () -> Void
     let onDeleteThread: (AgentThread) -> Void
 
+    @Environment(AgentRuntime.self) private var runtime
+    @State private var isHoveringSettings: Bool = false
+
     private var filteredThreads: [AgentThread] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return threads }
@@ -32,40 +35,109 @@ struct ThreadSidebarView: View {
     }
 
     var body: some View {
-        List(selection: $selectedThread) {
-            if !pinnedThreads.isEmpty {
-                Section("Pinned") {
-                    ForEach(pinnedThreads) { thread in
-                        ThreadSidebarRow(thread: thread)
-                            .tag(thread)
-                            .contextMenu { threadContextMenu(for: thread) }
+        VStack(spacing: 0) {
+            // Substantial, clean sidebar search bar
+            sidebarSearchField
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 6)
+
+            List(selection: $selectedThread) {
+                if !pinnedThreads.isEmpty {
+                    Section("Pinned") {
+                        ForEach(pinnedThreads) { thread in
+                            ThreadSidebarRow(thread: thread)
+                                .tag(thread)
+                                .contextMenu { threadContextMenu(for: thread) }
+                        }
+                    }
+                }
+
+                Section(pinnedThreads.isEmpty ? "Conversations" : "Recent") {
+                    if recentThreads.isEmpty && pinnedThreads.isEmpty {
+                        ContentUnavailableView {
+                            Label("No Conversations", systemImage: "bubble.left.and.text.bubble.right")
+                        } description: {
+                            Text("Start a new conversation to begin.")
+                        } actions: {
+                            Button("New Conversation", action: onNewThread)
+                                .buttonStyle(.glass)
+                        }
+                        .listRowSeparator(.hidden)
+                    } else {
+                        ForEach(recentThreads) { thread in
+                            ThreadSidebarRow(thread: thread)
+                                .tag(thread)
+                                .contextMenu { threadContextMenu(for: thread) }
+                        }
                     }
                 }
             }
+            .listStyle(.sidebar)
+            .scrollContentBackground(.hidden)
+            .scrollEdgeEffectStyle(.soft, for: .vertical)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            sidebarSettingsFooter
+        }
+        .navigationSplitViewColumnWidth(min: 224, ideal: 256, max: 320)
+    }
 
-            Section(pinnedThreads.isEmpty ? "Conversations" : "Recent") {
-                if recentThreads.isEmpty && pinnedThreads.isEmpty {
-                    ContentUnavailableView {
-                        Label("No Conversations", systemImage: "bubble.left.and.text.bubble.right")
-                    } description: {
-                        Text("Start a new thread to work with your macOS 27 agent.")
-                    } actions: {
-                        Button("New Conversation", action: onNewThread)
-                            .buttonStyle(.glass)
-                    }
-                    .listRowSeparator(.hidden)
-                } else {
-                    ForEach(recentThreads) { thread in
-                        ThreadSidebarRow(thread: thread)
-                            .tag(thread)
-                            .contextMenu { threadContextMenu(for: thread) }
-                    }
+    private var sidebarSearchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(.secondary)
+
+            TextField("Search", text: $searchText)
+                .textFieldStyle(.plain)
+                .font(.system(size: 13.5))
+
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12.5))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.secondary)
                 }
+                .buttonStyle(.plain)
             }
         }
-        .listStyle(.sidebar)
-        .searchable(text: $searchText, placement: .sidebar, prompt: "Search threads")
-        .navigationSplitViewColumnWidth(min: 220, ideal: 256, max: 320)
+        .padding(.horizontal, 13)
+        .frame(height: 36)
+        .glassEffect(.regular.interactive(), in: Capsule())
+    }
+
+    private var sidebarSettingsFooter: some View {
+        Button {
+            runtime.openSettings(tab: "general")
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18)
+
+                Text("Settings")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(.primary)
+
+                Spacer()
+
+                Text("⌘,")
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 36)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: Capsule())
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
     }
 
     @ViewBuilder
@@ -95,26 +167,25 @@ private struct ThreadSidebarRow: View {
     let thread: AgentThread
 
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: thread.profile.systemImage)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.tint)
-                .frame(width: 20)
-
-            VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 2.5) {
+            HStack(spacing: 5) {
                 Text(thread.title)
-                    .font(.body)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
 
-                HStack(spacing: 6) {
-                    Text(thread.profile.title)
-                    Text("·")
-                    Text(thread.updatedAt, format: .relative(presentation: .named))
+                if thread.isPinned {
+                    Spacer(minLength: 4)
+                    Image(systemName: "pin.fill")
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundStyle(.tertiary)
                 }
-                .font(.caption)
+            }
+
+            Text(thread.updatedAt, format: .relative(presentation: .named))
+                .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-            }
         }
         .padding(.vertical, 3)
     }
