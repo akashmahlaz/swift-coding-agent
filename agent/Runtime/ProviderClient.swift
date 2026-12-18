@@ -726,9 +726,7 @@ nonisolated enum ProviderClient {
                         ] as [String: Any]
                     },
                 ]
-                if !turn.content.isEmpty {
-                    msg["content"] = turn.content
-                }
+                msg["content"] = turn.content.isEmpty ? NSNull() : turn.content
                 return msg
             }
             if turn.images.isEmpty {

@@ -68,6 +68,16 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         let config = model.executorConfiguration
         let apiKey = config.keychainAccount.flatMap { KeychainService.read(for: $0) }
         let history = Self.extractChatTurns(from: request.transcript)
+
+        // Guard against infinite tool-call loops (e.g. tool-routing-only models like scaledown/toolcall-fast
+        // that cannot emit plain text and keep re-invoking the same tool after receiving its output).
+        if let loopFallback = Self.detectRepeatedToolLoop(in: request.transcript, modelID: config.modelID) {
+            await channel.send(
+                .response(action: .appendText(loopFallback, tokenCount: max(1, loopFallback.count / 4)))
+            )
+            return
+        }
+
         let toolCallingMode: ProviderToolCallingMode = {
             switch request.generationOptions.toolCallingMode?.kind {
             case .required: return .required
@@ -225,5 +235,45 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         }
 
         return (textParts.joined(separator: "\n"), images)
+    }
+
+    /// Detects when a model is stuck repeating the exact same tool call in the current turn
+    /// (for example, tool-choice-only router models that cannot produce a final text response).
+    private static func detectRepeatedToolLoop(in transcript: Transcript, modelID: String) -> String? {
+        let entries = Array(transcript)
+        let lastPromptIndex = entries.lastIndex { entry in
+            if case .prompt = entry { return true }
+            return false
+        } ?? 0
+
+        var callSignatures: [String] = []
+        var latestToolOutput: String?
+
+        for entry in entries[lastPromptIndex...] {
+            switch entry {
+            case .toolCalls(let calls):
+                for call in calls {
+                    callSignatures.append("\(call.toolName)::\(call.arguments.jsonString)")
+                }
+            case .toolOutput(let output):
+                let (text, _) = extractContent(from: output.segments)
+                if !text.isEmpty {
+                    latestToolOutput = text
+                }
+            default:
+                break
+            }
+        }
+
+        let repeatedSameCall = callSignatures.count >= 2
+            && callSignatures[callSignatures.count - 1] == callSignatures[callSignatures.count - 2]
+        let exceededTurnCap = callSignatures.count >= 8
+
+        guard repeatedSameCall || exceededTurnCap else { return nil }
+
+        if let output = latestToolOutput {
+            return "\(output)\n\n*(Stopped repeated tool loop — `\(modelID)` kept re-calling the same tool instead of writing a final reply.)*"
+        }
+        return "Stopped repeated tool-call loop — `\(modelID)` kept calling the same tool without returning a final answer."
     }
 }
