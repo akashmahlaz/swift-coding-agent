@@ -471,8 +471,8 @@ nonisolated enum ProviderClient {
 
         for try await line in bytes.lines {
             if Task.isCancelled { break }
-            guard line.hasPrefix("data: ") else { continue }
-            let jsonStr = String(line.dropFirst(6))
+            guard line.hasPrefix("data:") else { continue }
+            let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
             guard let data = jsonStr.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let type = obj["type"] as? String else { continue }
@@ -517,6 +517,8 @@ nonisolated enum ProviderClient {
                    !emittedArgsForBlockIndex.contains(index) {
                     continuation.yield(.toolCall(id: active.id, name: active.name, argumentsDelta: "{}"))
                 }
+            } else if type == "message_stop" {
+                break
             }
         }
     }
@@ -646,8 +648,8 @@ nonisolated enum ProviderClient {
 
         for try await line in bytes.lines {
             if Task.isCancelled { break }
-            guard line.hasPrefix("data: ") else { continue }
-            let jsonStr = String(line.dropFirst(6))
+            guard line.hasPrefix("data:") else { continue }
+            let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
             guard let data = jsonStr.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
 
@@ -805,8 +807,8 @@ nonisolated enum ProviderClient {
 
         for try await line in bytes.lines {
             if Task.isCancelled { break }
-            guard line.hasPrefix("data: ") else { continue }
-            let jsonStr = String(line.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("data:") else { continue }
+            let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
             if jsonStr == "[DONE]" { break }
 
             guard let data = jsonStr.data(using: .utf8),

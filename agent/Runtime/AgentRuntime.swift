@@ -8,7 +8,6 @@ import CoreGraphics
 import Foundation
 import FoundationModels
 import Observation
-import QuartzCore
 import Security
 import SwiftData
 
@@ -31,7 +30,7 @@ final class AgentRuntime {
     var pendingApproval: PendingToolApproval?
     var lastErrorMessage: String?
 
-    /// In-memory 60fps smoothed streaming state (zero SwiftData JSON encode/decode per token).
+    /// In-memory live streaming state (zero SwiftData JSON encode/decode per token).
     var streamingMessageID: UUID? = nil
     var streamingTrace: ExecutionTrace? = nil
     var streamingDisplayText: String = ""
@@ -61,15 +60,11 @@ final class AgentRuntime {
     }
 
     private var activeTask: Task<Void, Never>?
-    private var displayLinkDriver: DisplayLinkDriver?
-    private var smootherDrainContinuation: CheckedContinuation<Void, Never>?
     private var liveSessions: [UUID: LiveThreadSession] = [:]
     private var activeAssistantMessage: AgentMessage?
     private var activeToolEventsByCallID: [String: ToolExecutionEvent] = [:]
     private var activeToolStartDates: [String: Date] = [:]
     private var activeTrace: ExecutionTrace?
-    private var displayedCharCounts: [String: Int] = [:]
-    private var streamFinishedReceiving: Bool = false
     private var reasoningStartedAt: Date?
     private var reasoningStartDates: [String: Date] = [:]
     private var finalizedReasoningIDs: Set<String> = []
@@ -171,7 +166,6 @@ final class AgentRuntime {
     func stopGenerating() {
         activeTask?.cancel()
         activeTask = nil
-        stopSmootherLoop()
         isGenerating = false
         activeStatusText = ""
         ExecutionTraceBus.shared.setObserver(nil)
@@ -349,125 +343,17 @@ final class AgentRuntime {
         msg.executionTrace = trace
     }
 
-    /// Native display-refresh-synced adaptive smoother (`CADisplayLink`, 60Hz/120Hz ProMotion).
-    /// Smooths bursty SSE chunks in-memory with zero SwiftData JSON thrashing per token.
-    private func startSmootherLoop() {
-        stopSmootherLoop()
-        let driver = DisplayLinkDriver { [weak self] in
-            guard let self else { return }
-            let caughtUp = self.advanceSmootherFrame()
-            if caughtUp && self.streamFinishedReceiving {
-                self.stopSmootherLoop()
-            }
-        }
-        if driver.start() {
-            displayLinkDriver = driver
-        }
-    }
-
-    private func stopSmootherLoop() {
-        displayLinkDriver?.stop()
-        displayLinkDriver = nil
-        if let continuation = smootherDrainContinuation {
-            smootherDrainContinuation = nil
-            continuation.resume()
-        }
-    }
-
-    private func awaitSmootherDrain() async {
-        guard displayLinkDriver != nil else {
-            while !advanceSmootherFrame() {}
-            return
-        }
-        if advanceSmootherFrame() {
-            stopSmootherLoop()
-            return
-        }
-        await withCheckedContinuation { continuation in
-            smootherDrainContinuation = continuation
-        }
-    }
-
-    /// Advances displayed reasoning & response characters by one 60fps adaptive batch.
-    /// Returns `true` when every part in `activeTrace.orderedParts` has been fully revealed.
-    private func advanceSmootherFrame() -> Bool {
-        guard let rawTrace = self.activeTrace else { return true }
-        var visibleTrace = rawTrace
-        var visibleParts: [OrderedStreamPart] = []
-        var allCaughtUp = true
-        var drainingTextOrReasoning = false
-
-        for part in rawTrace.orderedParts {
-            switch part {
-            case .tool:
-                visibleParts.append(part)
-
-            case .reasoning(let id, let fullText, let durationMs):
-                if drainingTextOrReasoning {
-                    allCaughtUp = false
-                    continue
-                }
-                let key = part.id
-                let total = fullText.count
-                let current = self.displayedCharCounts[key] ?? 0
-                if current < total {
-                    let batch = Self.adaptiveBatchSize(remaining: total - current, finishing: self.streamFinishedReceiving)
-                    let next = min(total, current + batch)
-                    self.displayedCharCounts[key] = next
-                    visibleParts.append(.reasoning(id: id, text: String(fullText.prefix(next)), durationMs: durationMs))
-                    if next < total {
-                        allCaughtUp = false
-                        drainingTextOrReasoning = true
-                    }
-                } else {
-                    visibleParts.append(part)
-                }
-
-            case .text(let id, let fullText):
-                if drainingTextOrReasoning {
-                    allCaughtUp = false
-                    continue
-                }
-                let key = part.id
-                let total = fullText.count
-                let current = self.displayedCharCounts[key] ?? 0
-                if current < total {
-                    let batch = Self.adaptiveBatchSize(remaining: total - current, finishing: self.streamFinishedReceiving)
-                    let next = min(total, current + batch)
-                    self.displayedCharCounts[key] = next
-                    visibleParts.append(.text(id: id, text: String(fullText.prefix(next))))
-                    if next < total {
-                        allCaughtUp = false
-                        drainingTextOrReasoning = true
-                    }
-                } else {
-                    visibleParts.append(part)
-                }
-            }
-        }
-
-        visibleTrace.orderedParts = visibleParts
-        let visibleText = visibleParts.compactMap { part -> String? in
+    /// Pushes the latest in-memory trace and response text directly to `@Observable` UI state
+    /// with zero artificial typewriter delay and zero `CADisplayLink` deadlock risk.
+    private func publishLiveTrace(_ trace: ExecutionTrace) {
+        self.streamingTrace = trace
+        let liveText = trace.orderedParts.compactMap { part -> String? in
             if case .text(_, let t) = part { return t }
             return nil
         }.joined(separator: "\n\n")
-
-        self.streamingTrace = visibleTrace
-        self.streamingDisplayText = visibleText
-        return allCaughtUp
-    }
-
-    private static func adaptiveBatchSize(remaining: Int, finishing: Bool) -> Int {
-        if finishing {
-            if remaining > 200 { return max(20, Int(ceil(Double(remaining) / 3.0))) }
-            if remaining > 50 { return max(12, Int(ceil(Double(remaining) / 2.0))) }
-            return max(6, remaining)
+        if !liveText.isEmpty {
+            self.streamingDisplayText = liveText
         }
-        // Match MUVX TypewriterBuffer adaptive curve so streaming feels crisp & responsive
-        if remaining > 200 { return Int(ceil(Double(remaining) / 5.0)) }
-        if remaining > 50 { return Int(ceil(Double(remaining) / 3.0)) }
-        if remaining > 24 { return 5 }
-        return 3
     }
 
     private func handleTraceBusEvent(_ event: ExecutionTraceBusEvent) {
@@ -497,6 +383,7 @@ final class AgentRuntime {
             }
         }
         activeTrace = trace
+        publishLiveTrace(trace)
         persistActiveTrace()
     }
 
@@ -533,8 +420,6 @@ final class AgentRuntime {
         activeAssistantMessage = assistantMessage
         activeToolEventsByCallID = [:]
         activeToolStartDates = [:]
-        displayedCharCounts = [:]
-        streamFinishedReceiving = false
         reasoningStartedAt = nil
         reasoningStartDates = [:]
         finalizedReasoningIDs = []
@@ -562,7 +447,6 @@ final class AgentRuntime {
         streamingMessageID = assistantMessage.id
         streamingTrace = initialTrace
         streamingDisplayText = ""
-        startSmootherLoop()
 
         ExecutionTraceBus.shared.setObserver { [weak self] busEvent in
             Task { @MainActor [weak self] in
@@ -588,7 +472,6 @@ final class AgentRuntime {
         activeTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.stopSmootherLoop()
                 let totalMs = max(1, Int((Date().timeIntervalSince(startTime) * 1000).rounded()))
                 if var finalTrace = self.activeTrace {
                     finalTrace.totalDurationMs = totalMs
@@ -612,8 +495,6 @@ final class AgentRuntime {
                 self.streamingMessageID = nil
                 self.streamingTrace = nil
                 self.streamingDisplayText = ""
-                self.displayedCharCounts = [:]
-                self.streamFinishedReceiving = false
                 self.reasoningStartedAt = nil
                 self.reasoningStartDates = [:]
                 self.finalizedReasoningIDs = []
@@ -786,12 +667,9 @@ final class AgentRuntime {
                         }
                         trace.usage = usage
                         self.activeTrace = trace
+                        self.publishLiveTrace(trace)
                     }
                 }
-
-                // Let the display-synced smoother finish gliding any remaining buffered burst cleanly
-                self.streamFinishedReceiving = true
-                await self.awaitSmootherDrain()
             } catch is CancellationError {
                 if assistantMessage.content.isEmpty {
                     assistantMessage.content = "Generation stopped."
@@ -988,6 +866,7 @@ final class AgentRuntime {
                         }
                         trace.upsertTool(step)
                         self.activeTrace = trace
+                        self.publishLiveTrace(trace)
                         self.persistActiveTrace()
                     }
 
@@ -1007,6 +886,7 @@ final class AgentRuntime {
                         }
                         trace.phaseLabel = "Streaming…"
                         self.activeTrace = trace
+                        self.publishLiveTrace(trace)
                         self.persistActiveTrace()
                     }
                     if self.isGenerating {
@@ -1130,35 +1010,4 @@ final class AgentRuntime {
     }
 }
 
-// MARK: - Native Display-Refresh-Synced CADisplayLink Driver (60Hz / 120Hz ProMotion)
 
-@MainActor
-private final class DisplayLinkDriver: NSObject {
-    private var displayLink: CADisplayLink?
-    private let onFrame: @MainActor () -> Void
-
-    init(onFrame: @escaping @MainActor () -> Void) {
-        self.onFrame = onFrame
-        super.init()
-    }
-
-    @discardableResult
-    func start() -> Bool {
-        stop()
-        let link = NSApp.keyWindow?.displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
-            ?? NSScreen.main?.displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
-        guard let link else { return false }
-        link.add(to: .main, forMode: .common)
-        self.displayLink = link
-        return true
-    }
-
-    func stop() {
-        displayLink?.invalidate()
-        displayLink = nil
-    }
-
-    @objc private func handleDisplayLink(_ sender: CADisplayLink) {
-        onFrame()
-    }
-}

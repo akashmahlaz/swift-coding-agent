@@ -38,6 +38,9 @@ struct ThreadSidebarView: View {
         filteredThreads.filter { !$0.isPinned }
     }
 
+    // PERMANENT UI RULE (NEVER VIOLATE):
+    // NEVER add a header bar or toolbar inside the sidebar.
+    // The sidebar open/close toggle belongs OUTSIDE the sidebar (top-left of the chat canvas).
     var body: some View {
         List(selection: $selectedThread) {
             if !pinnedThreads.isEmpty {

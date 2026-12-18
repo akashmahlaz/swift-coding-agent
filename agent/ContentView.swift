@@ -25,6 +25,7 @@ struct ContentView: View {
     @State private var searchText: String = ""
     @State private var draftText: String = ""
     @State private var draftAttachments: [DraftAttachment] = []
+    @State private var sidebarToggleCount: Int = 0
     @State private var newChatBounceCount: Int = 0
     @State private var handledNewThreadRequestCount: Int = 0
 
@@ -126,6 +127,10 @@ struct ContentView: View {
     }
 
     var body: some View {
+        // PERMANENT UI RULE (NEVER VIOLATE):
+        // 1. NEVER add a titlebar/toolbar header bar to the sidebar or agent chat canvas.
+        // 2. NEVER add `.toolbar { ToolbarItem(...) }` or remove `.toolbar(removing: .sidebarToggle)`.
+        // 3. Keep the sidebar open/close toggle OUTSIDE the sidebar (top-left of the detail canvas).
         NavigationSplitView(columnVisibility: $columnVisibility) {
             ThreadSidebarView(
                 threads: threads,
@@ -135,8 +140,9 @@ struct ContentView: View {
                 onDeleteThread: deleteThread,
                 onExportThread: beginMarkdownExport
             )
+            .toolbar(removing: .sidebarToggle)
         } detail: {
-            ZStack {
+            ZStack(alignment: .topLeading) {
                 if let thread = activeThread {
                     let isEmpty = thread.sortedMessages.isEmpty
 
@@ -197,20 +203,48 @@ struct ContentView: View {
                 } else {
                     Color.clear
                 }
+
+                // PERMANENT UI RULE (NEVER VIOLATE):
+                // Sidebar toggle + New Conversation live OUTSIDE the sidebar as floating native
+                // Liquid Glass controls with ZERO titlebar header band on either sidebar or chat.
+                GlassEffectContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button {
+                            sidebarToggleCount += 1
+                            withAnimation(.snappy(duration: 0.25)) {
+                                columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
+                            }
+                        } label: {
+                            Image(systemName: "sidebar.left")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .symbolEffect(.bounce, value: sidebarToggleCount)
+                                .frame(width: 28, height: 28)
+                        }
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.circle)
+                        .help(columnVisibility == .detailOnly ? "Show Sidebar" : "Hide Sidebar")
+                        .accessibilityLabel(columnVisibility == .detailOnly ? "Show Sidebar" : "Hide Sidebar")
+
+                        Button(action: createNewThread) {
+                            Image(systemName: "square.and.pencil")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .symbolEffect(.bounce, value: newChatBounceCount)
+                                .frame(width: 28, height: 28)
+                        }
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.circle)
+                        .help("New Conversation (⌘N)")
+                        .accessibilityLabel("New Conversation")
+                    }
+                }
+                .padding(.top, 12)
+                .padding(.leading, columnVisibility == .detailOnly ? 78 : 14)
+                .animation(.snappy(duration: 0.25), value: columnVisibility)
             }
             .animation(.spring(response: 0.45, dampingFraction: 0.88), value: activeThread?.sortedMessages.isEmpty ?? true)
             .navigationTitle("")
             .toolbar(removing: .title)
             .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
-            .toolbar {
-                ToolbarItem(placement: .navigation) {
-                    Button(action: createNewThread) {
-                        Label("New Conversation", systemImage: "square.and.pencil")
-                            .symbolEffect(.bounce, value: newChatBounceCount)
-                    }
-                    .help("New Conversation (⌘N)")
-                }
-            }
         }
         .preferredColorScheme(preferredScheme)
         .fileExporter(

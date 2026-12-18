@@ -59,6 +59,7 @@ struct agentApp: App {
                 }
         }
         .modelContainer(sharedModelContainer)
+        // PERMANENT UI RULE: Keep hiddenTitleBar with zero window toolbar header on sidebar & chat.
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1120, height: 760)
         .commands {
