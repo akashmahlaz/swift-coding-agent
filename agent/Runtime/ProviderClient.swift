@@ -5,9 +5,21 @@
 
 import Foundation
 
+nonisolated struct ChatImagePayload: Sendable {
+    let mimeType: String
+    let base64: String
+}
+
 nonisolated struct ChatTurn: Sendable {
     let role: String // "user" or "assistant"
     let content: String
+    let images: [ChatImagePayload]
+
+    init(role: String, content: String, images: [ChatImagePayload] = []) {
+        self.role = role
+        self.content = content
+        self.images = images
+    }
 }
 
 nonisolated struct ProviderConnectionResult: Sendable {
@@ -110,7 +122,7 @@ nonisolated enum ProviderClient {
         }
     }
 
-    // MARK: - Direct Streaming (Zero System Prompt)
+    // MARK: - Direct Streaming (Zero System Prompt, Multimodal Vision Ready)
 
     static func stream(
         kind: ProviderKind,
@@ -152,7 +164,7 @@ nonisolated enum ProviderClient {
         }
     }
 
-    // MARK: - Anthropic SSE
+    // MARK: - Anthropic SSE (Text + Vision)
 
     private static func streamAnthropic(
         baseURL: String,
@@ -168,7 +180,26 @@ nonisolated enum ProviderClient {
         req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
 
-        let messagesPayload = history.map { ["role": $0.role, "content": $0.content] }
+        let messagesPayload: [[String: Any]] = history.map { turn in
+            if turn.images.isEmpty {
+                return ["role": turn.role, "content": turn.content]
+            }
+            var blocks: [[String: Any]] = turn.images.map { img in
+                [
+                    "type": "image",
+                    "source": [
+                        "type": "base64",
+                        "media_type": img.mimeType,
+                        "data": img.base64
+                    ]
+                ]
+            }
+            if !turn.content.isEmpty {
+                blocks.append(["type": "text", "text": turn.content])
+            }
+            return ["role": turn.role, "content": blocks]
+        }
+
         let body: [String: Any] = [
             "model": modelID,
             "max_tokens": 4096,
@@ -196,7 +227,7 @@ nonisolated enum ProviderClient {
         }
     }
 
-    // MARK: - Google Gemini SSE
+    // MARK: - Google Gemini SSE (Text + Vision)
 
     private static func streamGemini(
         baseURL: String,
@@ -219,12 +250,24 @@ nonisolated enum ProviderClient {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let contents = history.map { turn -> [String: Any] in
-            [
+        let contents: [[String: Any]] = history.map { turn in
+            var parts: [[String: Any]] = turn.images.map { img in
+                [
+                    "inlineData": [
+                        "mimeType": img.mimeType,
+                        "data": img.base64
+                    ]
+                ]
+            }
+            if !turn.content.isEmpty {
+                parts.append(["text": turn.content])
+            }
+            return [
                 "role": turn.role == "assistant" ? "model" : "user",
-                "parts": [["text": turn.content]]
+                "parts": parts
             ]
         }
+
         let body: [String: Any] = ["contents": contents]
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
@@ -249,7 +292,7 @@ nonisolated enum ProviderClient {
         }
     }
 
-    // MARK: - OpenAI & Custom OpenAI-Compatible SSE
+    // MARK: - OpenAI & Custom OpenAI-Compatible SSE (Text + Vision)
 
     private static func streamOpenAICompatible(
         baseURL: String,
@@ -266,7 +309,23 @@ nonisolated enum ProviderClient {
             req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
 
-        let messagesPayload = history.map { ["role": $0.role, "content": $0.content] }
+        let messagesPayload: [[String: Any]] = history.map { turn in
+            if turn.images.isEmpty {
+                return ["role": turn.role, "content": turn.content]
+            }
+            var parts: [[String: Any]] = []
+            if !turn.content.isEmpty {
+                parts.append(["type": "text", "text": turn.content])
+            }
+            for img in turn.images {
+                parts.append([
+                    "type": "image_url",
+                    "image_url": ["url": "data:\(img.mimeType);base64,\(img.base64)"]
+                ])
+            }
+            return ["role": turn.role, "content": parts]
+        }
+
         let body: [String: Any] = [
             "model": modelID,
             "stream": true,

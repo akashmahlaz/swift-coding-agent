@@ -3,8 +3,12 @@
 //  agent
 //
 
+import AppKit
+import CoreGraphics
 import Foundation
+import ImageIO
 import SwiftData
+import UniformTypeIdentifiers
 
 enum AgentProfileKind: String, CaseIterable, Identifiable, Codable, Sendable {
     case onDevice = "on_device"
@@ -65,6 +69,141 @@ enum ToolExecutionStatus: String, Codable, Sendable {
     }
 }
 
+// MARK: - Multimodal Image Attachments
+
+nonisolated struct StoredAttachment: Identifiable, Codable, Hashable, Sendable {
+    let id: UUID
+    let filename: String
+    let mimeType: String
+    let imageData: Data
+
+    init(id: UUID = UUID(), filename: String, mimeType: String = "image/jpeg", imageData: Data) {
+        self.id = id
+        self.filename = filename
+        self.mimeType = mimeType
+        self.imageData = imageData
+    }
+
+    var cgImage: CGImage? {
+        ImageAttachmentCodec.decodeCGImage(from: imageData)
+    }
+
+    var nsImage: NSImage? {
+        NSImage(data: imageData)
+    }
+}
+
+nonisolated struct DraftAttachment: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let filename: String
+    let mimeType: String
+    let imageData: Data
+
+    init(id: UUID = UUID(), filename: String, mimeType: String = "image/jpeg", imageData: Data) {
+        self.id = id
+        self.filename = filename
+        self.mimeType = mimeType
+        self.imageData = imageData
+    }
+
+    var cgImage: CGImage? {
+        ImageAttachmentCodec.decodeCGImage(from: imageData)
+    }
+
+    var nsImage: NSImage? {
+        NSImage(data: imageData)
+    }
+
+    func toStored() -> StoredAttachment {
+        StoredAttachment(id: id, filename: filename, mimeType: mimeType, imageData: imageData)
+    }
+}
+
+/// CoreGraphics + ImageIO image normalizer for FoundationModels `Attachment` & vision APIs.
+nonisolated enum ImageAttachmentCodec {
+    static let maxDimension: CGFloat = 1568
+
+    static func decodeCGImage(from data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(source, 0, nil)
+    }
+
+    static func encodeJPEG(_ cgImage: CGImage, quality: CGFloat = 0.86) -> Data? {
+        let resized = downscaleIfNeeded(cgImage, maxDimension: maxDimension)
+        let mutableData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(
+            mutableData,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: quality
+        ]
+        CGImageDestinationAddImage(dest, resized, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return mutableData as Data
+    }
+
+    static func makeDraftAttachment(from url: URL) -> DraftAttachment? {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+        }
+        guard let rawData = try? Data(contentsOf: url),
+              let cgImage = decodeCGImage(from: rawData),
+              let normalized = encodeJPEG(cgImage) else {
+            return nil
+        }
+        let name = url.lastPathComponent.isEmpty ? "Image.jpg" : url.lastPathComponent
+        return DraftAttachment(filename: name, mimeType: "image/jpeg", imageData: normalized)
+    }
+
+    static func makeDraftAttachment(from nsImage: NSImage, filename: String = "Pasted Image.jpg") -> DraftAttachment? {
+        guard let tiff = nsImage.tiffRepresentation,
+              let cgImage = decodeCGImage(from: tiff),
+              let normalized = encodeJPEG(cgImage) else {
+            return nil
+        }
+        return DraftAttachment(filename: filename, mimeType: "image/jpeg", imageData: normalized)
+    }
+
+    static func makeDraftAttachment(from data: Data, filename: String = "Image.jpg") -> DraftAttachment? {
+        guard let cgImage = decodeCGImage(from: data),
+              let normalized = encodeJPEG(cgImage) else {
+            return nil
+        }
+        return DraftAttachment(filename: filename, mimeType: "image/jpeg", imageData: normalized)
+    }
+
+    private static func downscaleIfNeeded(_ image: CGImage, maxDimension: CGFloat) -> CGImage {
+        let width = CGFloat(image.width)
+        let height = CGFloat(image.height)
+        let longest = max(width, height)
+        guard longest > maxDimension, longest > 0 else { return image }
+
+        let scale = maxDimension / longest
+        let newWidth = max(1, Int((width * scale).rounded()))
+        let newHeight = max(1, Int((height * scale).rounded()))
+
+        guard let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                  data: nil,
+                  width: newWidth,
+                  height: newHeight,
+                  bitsPerComponent: 8,
+                  bytesPerRow: 0,
+                  space: colorSpace,
+                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return image
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: newWidth, height: newHeight))
+        return ctx.makeImage() ?? image
+    }
+}
+
 @Model
 final class AgentThread {
     var id: UUID = UUID()
@@ -114,6 +253,9 @@ final class AgentMessage {
     var latencyMs: Int?
     var profileName: String?
 
+    @Attribute(.externalStorage)
+    var attachmentsData: Data = Data()
+
     var thread: AgentThread?
 
     @Relationship(deleteRule: .cascade, inverse: \ToolExecutionEvent.message)
@@ -124,6 +266,16 @@ final class AgentMessage {
         set { roleRawValue = newValue.rawValue }
     }
 
+    var attachments: [StoredAttachment] {
+        get {
+            guard !attachmentsData.isEmpty else { return [] }
+            return (try? JSONDecoder().decode([StoredAttachment].self, from: attachmentsData)) ?? []
+        }
+        set {
+            attachmentsData = (try? JSONEncoder().encode(newValue)) ?? Data()
+        }
+    }
+
     var sortedToolEvents: [ToolExecutionEvent] {
         toolEvents.sorted { $0.createdAt < $1.createdAt }
     }
@@ -131,6 +283,7 @@ final class AgentMessage {
     init(
         role: MessageRole,
         content: String,
+        attachments: [StoredAttachment] = [],
         isStreaming: Bool = false,
         profileName: String? = nil,
         thread: AgentThread? = nil
@@ -142,6 +295,7 @@ final class AgentMessage {
         self.isStreaming = isStreaming
         self.latencyMs = nil
         self.profileName = profileName
+        self.attachmentsData = (try? JSONEncoder().encode(attachments)) ?? Data()
         self.thread = thread
         self.toolEvents = []
     }

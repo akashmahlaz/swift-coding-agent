@@ -239,6 +239,7 @@ struct SettingsView: View {
             HStack(spacing: 10) {
                 Image(systemName: pane.systemImage)
                     .font(.system(size: 13.5, weight: .regular))
+                    .symbolRenderingMode(.hierarchical)
                     .foregroundStyle(isSelected ? .primary : .secondary)
                     .frame(width: 18)
 
@@ -882,10 +883,11 @@ private struct ProviderDetailPane: View {
                             .font(.system(size: 12.5, design: .monospaced))
 
                             Button {
-                                revealKey.toggle()
+                                withAnimation(.snappy(duration: 0.18)) { revealKey.toggle() }
                             } label: {
                                 Image(systemName: revealKey ? "eye.slash" : "eye")
                                     .font(.system(size: 12))
+                                    .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
@@ -1034,11 +1036,15 @@ private struct ProviderDetailPane: View {
                         ForEach(Array(allKnownModels.enumerated()), id: \.element) { index, modelID in
                             HStack(spacing: 12) {
                                 Button {
-                                    provider.toggleStar(for: modelID)
-                                    try? modelContext.save()
+                                    withAnimation(.snappy(duration: 0.2)) {
+                                        provider.toggleStar(for: modelID)
+                                        try? modelContext.save()
+                                    }
                                 } label: {
                                     Image(systemName: provider.isModelStarred(modelID) ? "star.fill" : "star")
                                         .font(.system(size: 12.5))
+                                        .symbolRenderingMode(.hierarchical)
+                                        .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
                                         .foregroundStyle(provider.isModelStarred(modelID) ? Color.orange : Color.secondary.opacity(0.45))
                                 }
                                 .buttonStyle(.plain)

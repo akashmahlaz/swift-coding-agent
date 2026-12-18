@@ -21,6 +21,9 @@ struct ContentView: View {
     @State private var selectedThread: AgentThread?
     @State private var searchText: String = ""
     @State private var draftText: String = ""
+    @State private var draftAttachments: [DraftAttachment] = []
+    @State private var sidebarToggleCount: Int = 0
+    @State private var newChatBounceCount: Int = 0
 
     private var preferredScheme: ColorScheme? {
         switch AppAppearanceMode(rawValue: appearanceRaw) ?? .system {
@@ -104,7 +107,7 @@ struct ContentView: View {
                         AmbientAuraView(
                             providerKind: activeProviderKind(for: thread),
                             isCompact: !isEmpty,
-                            isActive: !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || runtime.isGenerating
+                            isActive: !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftAttachments.isEmpty || runtime.isGenerating
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .ignoresSafeArea()
@@ -133,6 +136,7 @@ struct ContentView: View {
 
                             FloatingCommandDock(
                                 draftText: $draftText,
+                                attachments: $draftAttachments,
                                 selectedModelID: Binding(
                                     get: { thread.selectedModelID },
                                     set: { newModelID in
@@ -149,8 +153,15 @@ struct ContentView: View {
                                 isHeroCentered: isEmpty,
                                 onSend: {
                                     let text = draftText
+                                    let attached = draftAttachments
                                     draftText = ""
-                                    runtime.send(prompt: text, in: thread, modelContext: modelContext)
+                                    draftAttachments = []
+                                    runtime.send(
+                                        prompt: text,
+                                        attachments: attached,
+                                        in: thread,
+                                        modelContext: modelContext
+                                    )
                                 },
                                 onStop: {
                                     runtime.stopGenerating()
@@ -173,6 +184,7 @@ struct ContentView: View {
                         Button(action: toggleSidebar) {
                             Image(systemName: "sidebar.leading")
                                 .font(.system(size: 13.5, weight: .medium))
+                                .symbolEffect(.bounce, value: sidebarToggleCount)
                                 .frame(width: 30, height: 30)
                                 .contentShape(Circle())
                         }
@@ -184,6 +196,7 @@ struct ContentView: View {
                         Button(action: createNewThread) {
                             Image(systemName: "square.and.pencil")
                                 .font(.system(size: 13.5, weight: .medium))
+                                .symbolEffect(.bounce, value: newChatBounceCount)
                                 .frame(width: 30, height: 30)
                                 .contentShape(Circle())
                         }
@@ -223,6 +236,7 @@ struct ContentView: View {
     }
 
     private func toggleSidebar() {
+        sidebarToggleCount += 1
         withAnimation(.snappy(duration: 0.22)) {
             columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
         }
@@ -239,6 +253,7 @@ struct ContentView: View {
     }
 
     private func createNewThread() {
+        newChatBounceCount += 1
         withAnimation(.snappy) {
             let newThread = AgentThread()
             newThread.selectedModelID = defaultModelID

@@ -3,6 +3,7 @@
 //  agent
 //
 
+import CoreGraphics
 import Foundation
 import FoundationModels
 import Observation
@@ -18,7 +19,7 @@ struct PendingToolApproval: Identifiable {
     let resolve: @MainActor (Bool) -> Void
 }
 
-// MARK: - Unified macOS 27 FoundationModels Agent Runtime (Zero System Prompt)
+// MARK: - Unified macOS 27 FoundationModels Agent Runtime (Zero System Prompt, Multimodal Ready)
 
 @Observable
 final class AgentRuntime {
@@ -81,6 +82,10 @@ final class AgentRuntime {
         return false
     }
 
+    var isOnDeviceVisionSupported: Bool {
+        SystemLanguageModel.default.capabilities.contains(.vision)
+    }
+
     var privateCloudStatusLabel: String {
         Self.hasPrivateCloudEntitlement ? "Entitled" : "Needs Apple PCC Entitlement"
     }
@@ -107,26 +112,37 @@ final class AgentRuntime {
 
     func send(
         prompt: String,
+        attachments: [DraftAttachment] = [],
         in thread: AgentThread,
         modelContext: ModelContext
     ) {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isGenerating else { return }
+        guard (!trimmed.isEmpty || !attachments.isEmpty), !isGenerating else { return }
 
         lastErrorMessage = nil
 
         if thread.messages.isEmpty || thread.title == "New Conversation" {
-            let cleanTitle = trimmed
-                .replacingOccurrences(of: "\n", with: " ")
-                .prefix(44)
-            thread.title = String(cleanTitle) + (trimmed.count > 44 ? "…" : "")
+            if !trimmed.isEmpty {
+                let cleanTitle = trimmed
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .prefix(44)
+                thread.title = String(cleanTitle) + (trimmed.count > 44 ? "…" : "")
+            } else if let first = attachments.first {
+                thread.title = first.filename
+            }
         }
 
         // Capture prior turns BEFORE appending the new message so mid-conversation model
-        // switches inherit full FoundationModels Transcript continuity.
+        // switches inherit full multimodal FoundationModels Transcript continuity.
         let priorTranscript = buildTranscript(from: thread.sortedMessages)
 
-        let userMessage = AgentMessage(role: .user, content: trimmed, thread: thread)
+        let storedAttachments = attachments.map { $0.toStored() }
+        let userMessage = AgentMessage(
+            role: .user,
+            content: trimmed,
+            attachments: storedAttachments,
+            thread: thread
+        )
         thread.messages.append(userMessage)
         thread.updatedAt = Date()
 
@@ -141,11 +157,15 @@ final class AgentRuntime {
         thread.messages.append(assistantMessage)
 
         isGenerating = true
-        activeStatusText = "Streaming…"
+        activeStatusText = attachments.isEmpty ? "Streaming…" : "Analyzing image…"
 
         let startTime = Date()
         let threadID = thread.id
         let resolvedCustom = resolveCustomProvider(for: selectedModelID, in: modelContext)
+        let imagePayloads: [(label: String, cgImage: CGImage)] = attachments.compactMap { att in
+            guard let cg = att.cgImage else { return nil }
+            return (att.filename, cg)
+        }
 
         activeTask = Task { [weak self] in
             guard let self else { return }
@@ -198,6 +218,10 @@ final class AgentRuntime {
                         assistantMessage.content = "Apple On-Device Foundation Model is unavailable (\(self.onDeviceAvailabilityLabel))."
                         return
                     }
+                    if !imagePayloads.isEmpty && !self.isOnDeviceVisionSupported {
+                        assistantMessage.content = "This Mac’s On-Device Apple Foundation Model doesn’t report vision support. Switch to a vision-capable provider (Claude, Gemini, GPT-4o, OpenRouter, or a local vision model) in the model selector to analyze images."
+                        return
+                    }
                     session = self.unifiedSession(
                         for: threadID,
                         modelID: "apple.on_device",
@@ -207,8 +231,22 @@ final class AgentRuntime {
                     }
                 }
 
-                // Single unified macOS 27 LanguageModelSession streaming path for ALL providers
-                let stream = session.streamResponse(to: trimmed)
+                // Single unified macOS 27 LanguageModelSession streaming path (Text + Multimodal Attachment)
+                let stream: LanguageModelSession.ResponseStream<String>
+                if imagePayloads.isEmpty {
+                    stream = session.streamResponse(to: trimmed)
+                } else {
+                    stream = session.streamResponse {
+                        if !trimmed.isEmpty {
+                            trimmed
+                        }
+                        for item in imagePayloads {
+                            Attachment(item.cgImage)
+                                .label(item.label)
+                        }
+                    }
+                }
+
                 for try await partial in stream {
                     if Task.isCancelled { break }
                     assistantMessage.content = partial.content
@@ -241,13 +279,28 @@ final class AgentRuntime {
 
     private func buildTranscript(from messages: [AgentMessage]) -> Transcript {
         let entries: [Transcript.Entry] = messages.compactMap { msg in
-            guard !msg.content.isEmpty else { return nil }
-            let segment = Transcript.Segment.text(.init(content: msg.content))
+            var segments: [Transcript.Segment] = []
+            if !msg.content.isEmpty {
+                segments.append(.text(.init(content: msg.content)))
+            }
+            for att in msg.attachments {
+                if let cgImage = att.cgImage {
+                    segments.append(
+                        .attachment(
+                            .init(
+                                content: .image(.init(cgImage)),
+                                label: att.filename
+                            )
+                        )
+                    )
+                }
+            }
+            guard !segments.isEmpty else { return nil }
             switch msg.role {
             case .user:
-                return .prompt(.init(segments: [segment]))
+                return .prompt(.init(segments: segments))
             case .assistant:
-                return .response(.init(assetIDs: [], segments: [segment]))
+                return .response(.init(assetIDs: [], segments: segments))
             case .system:
                 return nil
             }

@@ -7,10 +7,10 @@ import Foundation
 import FoundationModels
 
 /// Native macOS 27 `FoundationModels.LanguageModel` conformance for all external & local providers
-/// (Claude, Gemini, OpenAI, Ollama, LM Studio, MLX Server, OpenRouter, and custom OpenAI-compatible APIs).
+/// (Claude, Gemini, OpenAI, Ollama, LM Studio, MLX Server, OpenRouter, and 200+ OpenAI-compatible APIs).
 ///
-/// Allows every provider in the app to run inside Apple's single unified `LanguageModelSession`,
-/// preserving `Transcript` continuity across mid-conversation model switches.
+/// Declares `.vision` capability so Apple's unified `LanguageModelSession` routes `Attachment`
+/// image segments directly into `ExternalLanguageModelExecutor` alongside full `Transcript` continuity.
 nonisolated struct ExternalLanguageModel: LanguageModel {
     typealias Executor = ExternalLanguageModelExecutor
 
@@ -24,7 +24,7 @@ nonisolated struct ExternalLanguageModel: LanguageModel {
         modelID: String,
         keychainAccount: String?
     ) {
-        self.capabilities = LanguageModelCapabilities([])
+        self.capabilities = LanguageModelCapabilities([.vision])
         self.executorConfiguration = ExternalLanguageModelExecutor.Configuration(
             kind: kind,
             providerName: providerName,
@@ -36,7 +36,7 @@ nonisolated struct ExternalLanguageModel: LanguageModel {
 }
 
 /// Native macOS 27 `FoundationModels.LanguageModelExecutor` that bridges `LanguageModelSession`
-/// requests and transcripts to `ProviderClient` SSE streaming.
+/// requests, multimodal `Attachment` segments, and transcripts to `ProviderClient` SSE streaming.
 nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
     struct Configuration: Hashable, Sendable {
         let kind: ProviderKind
@@ -87,14 +87,14 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         for entry in transcript {
             switch entry {
             case .prompt(let prompt):
-                let text = extractText(from: prompt.segments)
-                if !text.isEmpty {
-                    turns.append(ChatTurn(role: "user", content: text))
+                let (text, images) = extractContent(from: prompt.segments)
+                if !text.isEmpty || !images.isEmpty {
+                    turns.append(ChatTurn(role: "user", content: text, images: images))
                 }
             case .response(let response):
-                let text = extractText(from: response.segments)
-                if !text.isEmpty {
-                    turns.append(ChatTurn(role: "assistant", content: text))
+                let (text, images) = extractContent(from: response.segments)
+                if !text.isEmpty || !images.isEmpty {
+                    turns.append(ChatTurn(role: "assistant", content: text, images: images))
                 }
             case .instructions, .toolCalls, .toolOutput, .reasoning, .data:
                 continue
@@ -105,16 +105,37 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         return turns
     }
 
-    private static func extractText(from segments: [Transcript.Segment]) -> String {
-        segments.compactMap { segment -> String? in
+    private static func extractContent(from segments: [Transcript.Segment]) -> (String, [ChatImagePayload]) {
+        var textParts: [String] = []
+        var images: [ChatImagePayload] = []
+
+        for segment in segments {
             switch segment {
             case .text(let textSegment):
-                return textSegment.content
-            case .structure, .attachment:
-                return nil
+                textParts.append(textSegment.content)
+            case .attachment(let attachmentSegment):
+                switch attachmentSegment.content {
+                case .image(let imageAttachment):
+                    if let jpeg = ImageAttachmentCodec.encodeJPEG(imageAttachment.cgImage) {
+                        images.append(
+                            ChatImagePayload(
+                                mimeType: "image/jpeg",
+                                base64: jpeg.base64EncodedString()
+                            )
+                        )
+                    }
+                case .data:
+                    continue
+                @unknown default:
+                    continue
+                }
+            case .structure:
+                continue
             @unknown default:
-                return nil
+                continue
             }
-        }.joined(separator: "\n")
+        }
+
+        return (textParts.joined(separator: "\n"), images)
     }
 }

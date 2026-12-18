@@ -14,14 +14,20 @@ struct ConversationCanvasView: View {
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @State private var isPinnedToBottom: Bool = true
     @State private var isScrollable: Bool = false
+    @State private var previewAttachment: StoredAttachment?
 
     var body: some View {
         ZStack(alignment: .bottom) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 28) {
                     ForEach(thread.sortedMessages) { message in
-                        MessageRowView(message: message)
-                            .id(message.id)
+                        MessageRowView(
+                            message: message,
+                            onPreviewAttachment: { att in
+                                previewAttachment = att
+                            }
+                        )
+                        .id(message.id)
                     }
                 }
                 .frame(maxWidth: 680, alignment: .leading)
@@ -81,6 +87,9 @@ struct ConversationCanvasView: View {
             }
         }
         .animation(.snappy(duration: 0.2), value: isPinnedToBottom)
+        .sheet(item: $previewAttachment) { attachment in
+            AttachmentPreviewSheet(attachment: attachment)
+        }
     }
 }
 
@@ -89,8 +98,60 @@ private nonisolated struct ScrollBottomState: Equatable, Sendable {
     let isScrollable: Bool
 }
 
+// MARK: - Attachment Quick Preview Lightbox
+
+private struct AttachmentPreviewSheet: View {
+    let attachment: StoredAttachment
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                HStack(spacing: 8) {
+                    Image(systemName: "photo")
+                        .font(.system(size: 13, weight: .medium))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.secondary)
+                    Text(attachment.filename)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 26)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: Circle())
+                .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+
+            if let nsImage = attachment.nsImage {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: 720, maxHeight: 540)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 18)
+            }
+        }
+        .frame(minWidth: 420, minHeight: 320)
+    }
+}
+
 private struct MessageRowView: View {
     let message: AgentMessage
+    let onPreviewAttachment: (StoredAttachment) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("responseTextScale") private var textScaleRaw: String = ResponseTextScale.standard.rawValue
@@ -119,53 +180,67 @@ private struct MessageRowView: View {
     var body: some View {
         switch message.role {
         case .user:
+            let attachedImages = message.attachments
             HStack {
                 Spacer(minLength: 96)
 
-                HStack(alignment: .top, spacing: 10) {
-                    Text(message.content)
-                        .font(.system(size: bodyFontSize, weight: .regular, design: userTextDesign))
-                        .tracking(typographyStyle == .editorial ? 0.0 : -0.14)
-                        .lineSpacing(5.5)
-                        .foregroundStyle(.primary.opacity(0.92))
-                        .lineLimit(isLongUserPrompt && !isExpanded ? 5 : nil)
-                        .textSelection(.enabled)
+                VStack(alignment: .trailing, spacing: 8) {
+                    if !attachedImages.isEmpty {
+                        userAttachmentsGrid(attachedImages)
+                    }
 
-                    if isLongUserPrompt {
-                        Button {
-                            withAnimation(.snappy(duration: 0.22)) {
-                                isExpanded.toggle()
+                    if !message.content.isEmpty {
+                        HStack(alignment: .top, spacing: 10) {
+                            Text(message.content)
+                                .font(.system(size: bodyFontSize, weight: .regular, design: userTextDesign))
+                                .tracking(typographyStyle == .editorial ? 0.0 : -0.14)
+                                .lineSpacing(5.5)
+                                .foregroundStyle(.primary.opacity(0.92))
+                                .lineLimit(isLongUserPrompt && !isExpanded ? 5 : nil)
+                                .textSelection(.enabled)
+
+                            if isLongUserPrompt {
+                                Button {
+                                    withAnimation(.snappy(duration: 0.22)) {
+                                        isExpanded.toggle()
+                                    }
+                                } label: {
+                                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                        .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
+                                        .frame(width: 22, height: 22)
+                                        .contentShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.top, 1)
+                                .help(isExpanded ? "Collapse prompt" : "Expand prompt")
                             }
-                        } label: {
-                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 22, height: 22)
-                                .contentShape(Circle())
                         }
-                        .buttonStyle(.plain)
-                        .padding(.top, 1)
-                        .help(isExpanded ? "Collapse prompt" : "Expand prompt")
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 13)
+                        .background(
+                            Color.primary.opacity(colorScheme == .dark ? 0.085 : 0.048),
+                            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.04), lineWidth: 0.5)
+                        )
                     }
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 13)
-                .background(
-                    Color.primary.opacity(colorScheme == .dark ? 0.085 : 0.048),
-                    in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.04), lineWidth: 0.5)
-                )
             }
 
         case .assistant, .system:
             VStack(alignment: .leading, spacing: 10) {
                 if message.content.isEmpty && message.isStreaming {
                     HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 14, weight: .medium))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(Color.accentColor)
+                            .symbolEffect(.breathe.pulse.byLayer, isActive: true)
+
                         Text("Thinking…")
                             .font(.system(size: bodyFontSize, weight: .regular, design: userTextDesign))
                             .foregroundStyle(.secondary)
@@ -187,6 +262,7 @@ private struct MessageRowView: View {
                                 HStack(spacing: 4) {
                                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
                                         .font(.system(size: 11, weight: .medium))
+                                        .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
                                     if copied {
                                         Text("Copied")
                                             .font(.system(size: 11, weight: .medium))
@@ -218,6 +294,49 @@ private struct MessageRowView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .onHover { hovering in
                 isHovered = hovering
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func userAttachmentsGrid(_ items: [StoredAttachment]) -> some View {
+        if items.count == 1, let first = items.first, let nsImage = first.nsImage {
+            Button {
+                onPreviewAttachment(first)
+            } label: {
+                Image(nsImage: nsImage)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(maxWidth: 240, maxHeight: 220)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.6)
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("Click to preview \(first.filename)")
+        } else {
+            HStack(spacing: 8) {
+                ForEach(items) { item in
+                    if let nsImage = item.nsImage {
+                        Button {
+                            onPreviewAttachment(item)
+                        } label: {
+                            Image(nsImage: nsImage)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: 108, height: 108)
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.6)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click to preview \(item.filename)")
+                    }
+                }
             }
         }
     }

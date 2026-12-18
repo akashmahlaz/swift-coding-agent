@@ -3,11 +3,14 @@
 //  agent
 //
 
+import AppKit
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct FloatingCommandDock: View {
     @Binding var draftText: String
+    @Binding var attachments: [DraftAttachment]
     @Binding var selectedModelID: String
     let runtime: AgentRuntime
     var isHeroCentered: Bool = false
@@ -16,14 +19,16 @@ struct FloatingCommandDock: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @FocusState private var isComposerFocused: Bool
-    @State private var isHoveringAction: Bool = false
+    @State private var isDropTargeted: Bool = false
+    @State private var attachBounceCount: Int = 0
+    @State private var hoveredAttachmentID: UUID?
 
-    private var hasText: Bool {
-        !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    private var hasContent: Bool {
+        !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
     }
 
     private var canSend: Bool {
-        hasText && !runtime.isGenerating
+        hasContent && !runtime.isGenerating
     }
 
     var body: some View {
@@ -39,32 +44,59 @@ struct FloatingCommandDock: View {
         .padding(.bottom, isHeroCentered ? 0 : 20)
     }
 
-    // MARK: - Native macOS 27 Liquid Glass Composer (Rock-Solid While Streaming)
+    // MARK: - Native macOS 27 Liquid Glass Composer (Multimodal + Rock-Solid While Streaming)
 
     private var composerCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            TextField("Ask anything…", text: $draftText, axis: .vertical)
-                .textFieldStyle(.plain)
-                .font(.system(size: 15, weight: .regular))
-                .lineSpacing(3.5)
-                .lineLimit(1...6)
-                .focused($isComposerFocused)
-                .onSubmit {
-                    if canSend { onSend() }
-                }
-                .padding(.horizontal, 4)
-                .padding(.top, 2)
+        VStack(alignment: .leading, spacing: 10) {
+            if !attachments.isEmpty {
+                attachmentTray
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+
+            TextField(
+                attachments.isEmpty ? "Ask anything…" : "Ask about these images…",
+                text: $draftText,
+                axis: .vertical
+            )
+            .textFieldStyle(.plain)
+            .font(.system(size: 15, weight: .regular))
+            .lineSpacing(3.5)
+            .lineLimit(1...6)
+            .focused($isComposerFocused)
+            .onSubmit {
+                if canSend { onSend() }
+            }
+            .padding(.horizontal, 4)
+            .padding(.top, 2)
 
             HStack(alignment: .center, spacing: 8) {
+                attachMenuButton
+
                 if runtime.isGenerating {
                     HStack(spacing: 6) {
-                        ProgressView()
-                            .controlSize(.mini)
-                        Text("Responding…")
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 12, weight: .medium))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(Color.accentColor)
+                            .symbolEffect(.breathe.pulse.byLayer, isActive: runtime.isGenerating)
+
+                        Text(runtime.activeStatusText.isEmpty ? "Responding…" : runtime.activeStatusText)
                             .font(.system(size: 12, weight: .regular))
                             .foregroundStyle(.secondary)
                     }
-                    .padding(.leading, 4)
+                    .padding(.leading, 2)
+                    .transition(.opacity)
+                } else if isDropTargeted {
+                    HStack(spacing: 5) {
+                        Image(systemName: "photo.badge.plus")
+                            .font(.system(size: 12, weight: .medium))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(Color.accentColor)
+                        Text("Drop images to attach")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    .padding(.leading, 2)
                     .transition(.opacity)
                 }
 
@@ -75,32 +107,43 @@ struct FloatingCommandDock: View {
                 actionButton
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 15)
+        .padding(.horizontal, 16)
+        .padding(.top, attachments.isEmpty ? 15 : 13)
         .padding(.bottom, 12)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 26, style: .continuous)
                 .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            Color.white.opacity(colorScheme == .dark ? 0.16 : 0.45),
-                            Color.white.opacity(colorScheme == .dark ? 0.04 : 0.12)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.6
+                    isDropTargeted
+                        ? AnyShapeStyle(Color.accentColor.opacity(0.85))
+                        : AnyShapeStyle(
+                            LinearGradient(
+                                colors: [
+                                    Color.white.opacity(colorScheme == .dark ? 0.16 : 0.45),
+                                    Color.white.opacity(colorScheme == .dark ? 0.04 : 0.12)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        ),
+                    lineWidth: isDropTargeted ? 1.5 : 0.6
                 )
                 .allowsHitTesting(false)
         )
         .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? (isHeroCentered ? 0.42 : 0.28) : (isHeroCentered ? 0.08 : 0.05)),
+            color: isDropTargeted
+                ? Color.accentColor.opacity(0.22)
+                : Color.black.opacity(colorScheme == .dark ? (isHeroCentered ? 0.42 : 0.28) : (isHeroCentered ? 0.08 : 0.05)),
             radius: isHeroCentered ? 28 : 14,
             x: 0,
             y: isHeroCentered ? 10 : 4
         )
+        .onDrop(of: [.image, .fileURL], isTargeted: $isDropTargeted) { providers in
+            handleDroppedProviders(providers)
+        }
+        .animation(.snappy(duration: 0.2), value: attachments.count)
         .animation(.easeInOut(duration: 0.16), value: runtime.isGenerating)
+        .animation(.easeInOut(duration: 0.15), value: isDropTargeted)
         .onAppear {
             if isHeroCentered {
                 isComposerFocused = true
@@ -108,21 +151,189 @@ struct FloatingCommandDock: View {
         }
     }
 
-    // MARK: - Interactive Liquid Glass Send / Stop Orb
+    // MARK: - Attachment Thumbnail Tray
+
+    private var attachmentTray: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(attachments) { item in
+                    ZStack(alignment: .topTrailing) {
+                        if let nsImage = item.nsImage {
+                            Image(nsImage: nsImage)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: 58, height: 58)
+                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.6)
+                                )
+                        }
+
+                        Button {
+                            withAnimation(.snappy(duration: 0.2)) {
+                                attachments.removeAll { $0.id == item.id }
+                            }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 15, weight: .semibold))
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(.white, Color.black.opacity(0.72))
+                                .frame(width: 20, height: 20)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .offset(x: 4, y: -4)
+                        .opacity(hoveredAttachmentID == item.id ? 1 : 0.85)
+                        .help("Remove \(item.filename)")
+                    }
+                    .padding(.top, 4)
+                    .padding(.trailing, 4)
+                    .onHover { hovering in
+                        hoveredAttachmentID = hovering ? item.id : nil
+                    }
+                    .transition(.scale(scale: 0.82).combined(with: .opacity))
+                }
+            }
+            .padding(.horizontal, 2)
+        }
+    }
+
+    // MARK: - Attach Button (Native Open Panel + Clipboard Paste)
+
+    private var attachMenuButton: some View {
+        Menu {
+            Button {
+                attachBounceCount += 1
+                presentImageOpenPanel()
+            } label: {
+                Label("Choose Images…", systemImage: "photo.on.rectangle.angled")
+            }
+
+            Button {
+                attachBounceCount += 1
+                pasteImageFromClipboard()
+            } label: {
+                Label("Paste Image from Clipboard", systemImage: "doc.on.clipboard")
+            }
+            .disabled(!clipboardHasImage)
+
+            if !attachments.isEmpty {
+                Divider()
+                Button(role: .destructive) {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        attachments.removeAll()
+                    }
+                } label: {
+                    Label("Clear All Attachments", systemImage: "trash")
+                }
+            }
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(.secondary)
+                .symbolEffect(.bounce, value: attachBounceCount)
+                .frame(width: 30, height: 30)
+                .contentShape(Circle())
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .glassEffect(.regular.interactive(), in: Circle())
+        .help("Attach images (or drag & drop onto composer)")
+        .accessibilityLabel("Attach images")
+    }
+
+    private var clipboardHasImage: Bool {
+        let pb = NSPasteboard.general
+        return pb.canReadObject(forClasses: [NSImage.self], options: nil)
+    }
+
+    private func presentImageOpenPanel() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.prompt = "Attach"
+        panel.message = "Select images to attach to your prompt"
+
+        guard panel.runModal() == .OK else { return }
+        let loaded = panel.urls.compactMap { ImageAttachmentCodec.makeDraftAttachment(from: $0) }
+        guard !loaded.isEmpty else { return }
+        withAnimation(.snappy(duration: 0.22)) {
+            attachments.append(contentsOf: loaded)
+        }
+    }
+
+    private func pasteImageFromClipboard() {
+        let pb = NSPasteboard.general
+        if let images = pb.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
+           let first = images.first,
+           let draft = ImageAttachmentCodec.makeDraftAttachment(from: first, filename: "Clipboard Image.jpg") {
+            withAnimation(.snappy(duration: 0.22)) {
+                attachments.append(draft)
+            }
+        }
+    }
+
+    private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
+        var accepted = false
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                accepted = true
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                    let url: URL?
+                    if let data = item as? Data {
+                        url = URL(dataRepresentation: data, relativeTo: nil)
+                    } else if let directURL = item as? URL {
+                        url = directURL
+                    } else {
+                        url = nil
+                    }
+                    guard let fileURL = url,
+                          let draft = ImageAttachmentCodec.makeDraftAttachment(from: fileURL) else {
+                        return
+                    }
+                    Task { @MainActor in
+                        withAnimation(.snappy(duration: 0.22)) {
+                            attachments.append(draft)
+                        }
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                accepted = true
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    guard let data,
+                          let draft = ImageAttachmentCodec.makeDraftAttachment(from: data, filename: "Dropped Image.jpg") else {
+                        return
+                    }
+                    Task { @MainActor in
+                        withAnimation(.snappy(duration: 0.22)) {
+                            attachments.append(draft)
+                        }
+                    }
+                }
+            }
+        }
+        return accepted
+    }
+
+    // MARK: - Interactive Liquid Glass Send / Stop Orb (SF Symbols Magic Replace)
 
     @ViewBuilder
     private var actionButton: some View {
         if runtime.isGenerating {
             Button(action: onStop) {
-                RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                    .fill(Color.primary)
-                    .frame(width: 10, height: 10)
+                Image(systemName: "stop.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
                     .frame(width: 32, height: 32)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .glassEffect(.regular.interactive(), in: Circle())
-            .onHover { isHoveringAction = $0 }
             .accessibilityLabel("Stop generating")
             .help("Stop generating")
         } else if canSend {
@@ -130,12 +341,12 @@ struct FloatingCommandDock: View {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.white)
+                    .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
                     .frame(width: 32, height: 32)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .glassEffect(.regular.tint(.accentColor).interactive(), in: Circle())
-            .onHover { isHoveringAction = $0 }
             .keyboardShortcut(.return, modifiers: [.command])
             .accessibilityLabel("Send message")
             .help("Send (⌘Return)")
@@ -160,7 +371,9 @@ struct FloatingCommandDock: View {
         HStack(spacing: 12) {
             Image(systemName: "hand.raised.fill")
                 .font(.system(size: 14))
+                .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(.orange)
+                .symbolEffect(.wiggle, value: approval.id)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("Allow \(approval.toolName)?")

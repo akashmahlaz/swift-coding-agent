@@ -245,6 +245,7 @@ private struct CodeBlockCard: View {
                     HStack(spacing: 4) {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
                             .font(.system(size: 11))
+                            .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
                         Text(copied ? "Copied" : "Copy")
                             .font(.system(size: 11.5, weight: .medium))
                     }
