@@ -127,12 +127,13 @@ struct ContentView: View {
             )
             .toolbar(removing: .sidebarToggle)
         } detail: {
-            ZStack(alignment: .topLeading) {
+            ZStack {
                 if let thread = activeThread {
                     let isEmpty = thread.sortedMessages.isEmpty
 
-                    // Native macOS 27 adaptive window canvas (zero custom dark hex or center glow)
-                    Color(nsColor: .windowBackgroundColor)
+                    // Native macOS 27 semantic canvas (underPageBackgroundColor gives real optical
+                    // contrast behind Liquid Glass in both Light & Dark mode, with zero custom hex).
+                    Color(nsColor: .underPageBackgroundColor)
                         .ignoresSafeArea()
 
                     if isEmpty {
@@ -159,6 +160,7 @@ struct ContentView: View {
 
                             Spacer(minLength: 0)
                         }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .transition(.opacity)
                     } else {
                         // Official macOS 27 safeAreaBar(edge: .bottom) natively insets the ScrollView
@@ -181,9 +183,11 @@ struct ContentView: View {
                         .transition(.opacity)
                     }
                 } else {
-                    Color.clear
+                    Color(nsColor: .underPageBackgroundColor)
+                        .ignoresSafeArea()
                 }
-
+            }
+            .overlay(alignment: .topLeading) {
                 // PERMANENT UI RULE (NEVER VIOLATE):
                 // Sidebar toggle + New Conversation live OUTSIDE the sidebar as floating native
                 // Liquid Glass controls with ZERO titlebar header band on either sidebar or chat.
