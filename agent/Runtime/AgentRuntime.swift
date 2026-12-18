@@ -29,6 +29,11 @@ final class AgentRuntime {
     var pendingApproval: PendingToolApproval?
     var lastErrorMessage: String?
 
+    /// In-memory 60fps smoothed streaming state (zero SwiftData JSON encode/decode per token).
+    var streamingMessageID: UUID? = nil
+    var streamingTrace: ExecutionTrace? = nil
+    var streamingDisplayText: String = ""
+
     /// Opt-in autonomous agent tools (OFF by default to preserve pure zero-prompt pass-through).
     var toolsEnabled: Bool = false {
         didSet {
@@ -55,15 +60,32 @@ final class AgentRuntime {
     }
 
     private var activeTask: Task<Void, Never>?
+    private var smootherTask: Task<Void, Never>?
     private var liveSessions: [UUID: LiveThreadSession] = [:]
     private var activeAssistantMessage: AgentMessage?
     private var activeToolEventsByCallID: [String: ToolExecutionEvent] = [:]
     private var activeToolStartDates: [String: Date] = [:]
     private var activeTrace: ExecutionTrace?
+    private var displayedCharCounts: [String: Int] = [:]
+    private var streamFinishedReceiving: Bool = false
     private var reasoningStartedAt: Date?
     private var reasoningStartDates: [String: Date] = [:]
     private var finalizedReasoningIDs: Set<String> = []
     private var firstOutputTokenAt: Date?
+
+    func effectiveTrace(for message: AgentMessage) -> ExecutionTrace? {
+        if message.id == streamingMessageID, let live = streamingTrace {
+            return live
+        }
+        return message.executionTrace
+    }
+
+    func effectiveContent(for message: AgentMessage) -> String {
+        if message.id == streamingMessageID {
+            return streamingDisplayText
+        }
+        return message.content
+    }
 
     init() {
         AgentToolApprovalBridge.shared.configure(runtime: self)
@@ -148,6 +170,8 @@ final class AgentRuntime {
     func stopGenerating() {
         activeTask?.cancel()
         activeTask = nil
+        smootherTask?.cancel()
+        smootherTask = nil
         isGenerating = false
         activeStatusText = ""
         ExecutionTraceBus.shared.setObserver(nil)
@@ -294,6 +318,105 @@ final class AgentRuntime {
         msg.executionTrace = trace
     }
 
+    /// MUVX-style 60fps adaptive typewriter smoother (`TypewriterBuffer` equivalent for SwiftUI).
+    /// Smooths bursty SSE chunks (e.g. 50–300 char provider frames) into fluid character-by-character
+    /// streaming in-memory with zero SwiftData JSON thrashing per token.
+    private func startSmootherLoop() {
+        smootherTask?.cancel()
+        smootherTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                guard let self else { break }
+                let caughtUp = self.advanceSmootherFrame()
+                if caughtUp && self.streamFinishedReceiving {
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+        }
+    }
+
+    /// Advances displayed reasoning & response characters by one 60fps adaptive batch.
+    /// Returns `true` when every part in `activeTrace.orderedParts` has been fully revealed.
+    private func advanceSmootherFrame() -> Bool {
+        guard let rawTrace = self.activeTrace else { return true }
+        var visibleTrace = rawTrace
+        var visibleParts: [OrderedStreamPart] = []
+        var allCaughtUp = true
+        var drainingTextOrReasoning = false
+
+        for part in rawTrace.orderedParts {
+            switch part {
+            case .tool:
+                visibleParts.append(part)
+
+            case .reasoning(let id, let fullText, let durationMs):
+                if drainingTextOrReasoning {
+                    allCaughtUp = false
+                    continue
+                }
+                let key = part.id
+                let total = fullText.count
+                let current = self.displayedCharCounts[key] ?? 0
+                if current < total {
+                    let batch = Self.adaptiveBatchSize(remaining: total - current, finishing: self.streamFinishedReceiving)
+                    let next = min(total, current + batch)
+                    self.displayedCharCounts[key] = next
+                    visibleParts.append(.reasoning(id: id, text: String(fullText.prefix(next)), durationMs: durationMs))
+                    if next < total {
+                        allCaughtUp = false
+                        drainingTextOrReasoning = true
+                    }
+                } else {
+                    visibleParts.append(part)
+                }
+
+            case .text(let id, let fullText):
+                if drainingTextOrReasoning {
+                    allCaughtUp = false
+                    continue
+                }
+                let key = part.id
+                let total = fullText.count
+                let current = self.displayedCharCounts[key] ?? 0
+                if current < total {
+                    let batch = Self.adaptiveBatchSize(remaining: total - current, finishing: self.streamFinishedReceiving)
+                    let next = min(total, current + batch)
+                    self.displayedCharCounts[key] = next
+                    visibleParts.append(.text(id: id, text: String(fullText.prefix(next))))
+                    if next < total {
+                        allCaughtUp = false
+                        drainingTextOrReasoning = true
+                    }
+                } else {
+                    visibleParts.append(part)
+                }
+            }
+        }
+
+        visibleTrace.orderedParts = visibleParts
+        let visibleText = visibleParts.compactMap { part -> String? in
+            if case .text(_, let t) = part { return t }
+            return nil
+        }.joined(separator: "\n\n")
+
+        self.streamingTrace = visibleTrace
+        self.streamingDisplayText = visibleText
+        return allCaughtUp
+    }
+
+    private static func adaptiveBatchSize(remaining: Int, finishing: Bool) -> Int {
+        if finishing {
+            if remaining > 240 { return max(14, remaining / 12) }
+            if remaining > 80 { return max(6, remaining / 8) }
+            if remaining > 24 { return 4 }
+            return 3
+        }
+        if remaining > 320 { return max(12, remaining / 12) }
+        if remaining > 120 { return max(6, remaining / 8) }
+        if remaining > 36 { return 4 }
+        return 3
+    }
+
     private func handleTraceBusEvent(_ event: ExecutionTraceBusEvent) {
         guard var trace = activeTrace else { return }
         switch event {
@@ -357,6 +480,8 @@ final class AgentRuntime {
         activeAssistantMessage = assistantMessage
         activeToolEventsByCallID = [:]
         activeToolStartDates = [:]
+        displayedCharCounts = [:]
+        streamFinishedReceiving = false
         reasoningStartedAt = nil
         reasoningStartDates = [:]
         finalizedReasoningIDs = []
@@ -372,7 +497,7 @@ final class AgentRuntime {
         }
         activeStatusText = initialPhase
 
-        activeTrace = ExecutionTrace(
+        let initialTrace = ExecutionTrace(
             modelLabel: selectedModelID,
             phaseLabel: initialPhase,
             usage: TokenUsageMetrics(
@@ -380,7 +505,11 @@ final class AgentRuntime {
                 attachmentCount: storedAttachments.count
             )
         )
-        persistActiveTrace()
+        activeTrace = initialTrace
+        streamingMessageID = assistantMessage.id
+        streamingTrace = initialTrace
+        streamingDisplayText = ""
+        startSmootherLoop()
 
         ExecutionTraceBus.shared.setObserver { [weak self] busEvent in
             Task { @MainActor [weak self] in
@@ -406,6 +535,8 @@ final class AgentRuntime {
         activeTask = Task { [weak self] in
             guard let self else { return }
             defer {
+                self.smootherTask?.cancel()
+                self.smootherTask = nil
                 let totalMs = max(1, Int((Date().timeIntervalSince(startTime) * 1000).rounded()))
                 if var finalTrace = self.activeTrace {
                     finalTrace.totalDurationMs = totalMs
@@ -426,6 +557,11 @@ final class AgentRuntime {
                 self.activeToolEventsByCallID = [:]
                 self.activeToolStartDates = [:]
                 self.activeTrace = nil
+                self.streamingMessageID = nil
+                self.streamingTrace = nil
+                self.streamingDisplayText = ""
+                self.displayedCharCounts = [:]
+                self.streamFinishedReceiving = false
                 self.reasoningStartedAt = nil
                 self.reasoningStartDates = [:]
                 self.finalizedReasoningIDs = []
@@ -592,8 +728,13 @@ final class AgentRuntime {
                         }
                         trace.usage = usage
                         self.activeTrace = trace
-                        self.persistActiveTrace()
                     }
+                }
+
+                // Let the 60fps smoother finish gliding any remaining buffered burst cleanly
+                self.streamFinishedReceiving = true
+                if let drainTask = self.smootherTask {
+                    await drainTask.value
                 }
             } catch is CancellationError {
                 if assistantMessage.content.isEmpty {

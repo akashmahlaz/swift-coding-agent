@@ -25,6 +25,8 @@ struct ConversationCanvasView: View {
                     ForEach(thread.sortedMessages) { message in
                         MessageRowView(
                             message: message,
+                            liveTrace: runtime.effectiveTrace(for: message),
+                            liveContent: runtime.effectiveContent(for: message),
                             isGenerating: runtime.isGenerating,
                             onPreviewAttachment: { att in
                                 previewAttachment = att
@@ -77,6 +79,10 @@ struct ConversationCanvasView: View {
                 withAnimation(.easeOut(duration: 0.22)) {
                     scrollPosition.scrollTo(edge: .bottom)
                 }
+            }
+            .onChange(of: runtime.streamingDisplayText) { _, _ in
+                guard isPinnedToBottom, runtime.isGenerating else { return }
+                scrollPosition.scrollTo(edge: .bottom)
             }
             .onChange(of: thread.sortedMessages.last?.content) { _, _ in
                 guard isPinnedToBottom else { return }
@@ -185,6 +191,8 @@ private struct AttachmentPreviewSheet: View {
 
 private struct MessageRowView: View {
     let message: AgentMessage
+    let liveTrace: ExecutionTrace?
+    let liveContent: String
     let isGenerating: Bool
     let onPreviewAttachment: (StoredAttachment) -> Void
     let onEditAndResend: (String) -> Void
@@ -282,13 +290,14 @@ private struct MessageRowView: View {
             }
 
         case .assistant, .system:
-            let trace = message.executionTrace
+            let trace = liveTrace
+            let effectiveText = liveContent
             let renderGroups: [MessageRenderGroup] = {
                 if let trace {
-                    return trace.buildRenderGroups(fallbackContent: message.content)
+                    return trace.buildRenderGroups(fallbackContent: effectiveText)
                 }
-                if !message.content.isEmpty {
-                    return [.text(id: "body-\(message.id.uuidString)", text: message.content)]
+                if !effectiveText.isEmpty {
+                    return [.text(id: "body-\(message.id.uuidString)", text: effectiveText)]
                 }
                 return []
             }()
@@ -329,7 +338,7 @@ private struct MessageRowView: View {
                         )
 
                     case .text(_, let text):
-                        RichMarkdownView(text: text)
+                        RichMarkdownView(text: text, isStreaming: isLastGroup)
                     }
                 }
 

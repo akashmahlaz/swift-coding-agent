@@ -128,8 +128,7 @@ struct ThinkingRunView: View {
     let showTelemetryFooter: Bool
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var isOpen: Bool
-    @State private var userOverrodeOpen: Bool = false
+    @State private var isOpen: Bool = true
     @State private var expandedToolIDs: Set<String> = []
     @State private var isHovered: Bool = false
 
@@ -148,7 +147,6 @@ struct ThinkingRunView: View {
         self.networkCalls = networkCalls
         self.usage = usage
         self.showTelemetryFooter = showTelemetryFooter
-        self._isOpen = State(initialValue: isActive)
     }
 
     private var allTools: [TraceStep] {
@@ -208,7 +206,6 @@ struct ThinkingRunView: View {
             // 1-Line Flush Borderless Trigger (Starts strictly at x = 0, zero negative padding)
             Button {
                 withAnimation(.snappy(duration: 0.22)) {
-                    userOverrodeOpen = true
                     isOpen.toggle()
                 }
             } label: {
@@ -295,19 +292,8 @@ struct ThinkingRunView: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .onAppear {
-            if !isActive && !userOverrodeOpen && isOpen {
-                isOpen = false
-            }
-        }
         .onChange(of: isActive) { wasActive, nowActive in
-            if wasActive && !nowActive {
-                userOverrodeOpen = false
-                withAnimation(.snappy(duration: 0.24)) {
-                    isOpen = false
-                }
-            } else if !wasActive && nowActive {
-                userOverrodeOpen = false
+            if !wasActive && nowActive && !isOpen {
                 withAnimation(.snappy(duration: 0.2)) {
                     isOpen = true
                 }

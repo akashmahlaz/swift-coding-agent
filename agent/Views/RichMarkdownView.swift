@@ -14,6 +14,7 @@ import SwiftUI
 /// multi-line blockquotes, strikethrough, clickable links, dividers, and fenced code blocks.
 struct RichMarkdownView: View {
     let text: String
+    var isStreaming: Bool = false
     @AppStorage("responseTextScale") private var textScaleRaw: String = ResponseTextScale.standard.rawValue
     @AppStorage("appTypographyStyle") private var typographyRaw: String = AppTypographyStyle.studio.rawValue
 
@@ -54,8 +55,18 @@ struct RichMarkdownView: View {
         }
     }
 
+    /// While streaming, auto-close any unclosed fenced code block so partial code renders cleanly
+    /// without flickering into broken paragraphs (matching MUVX Copilot's StreamingText).
+    private var normalizedStreamingText: String {
+        guard isStreaming else { return text }
+        let fenceCount = text.components(separatedBy: .newlines).filter {
+            $0.trimmingCharacters(in: .whitespaces).hasPrefix("```")
+        }.count
+        return fenceCount.isMultiple(of: 2) ? text : text + "\n```"
+    }
+
     private var blocks: [MarkdownBlock] {
-        AppleMarkdownParser.parse(text)
+        AppleMarkdownParser.parse(normalizedStreamingText)
     }
 
     var body: some View {
@@ -153,6 +164,11 @@ struct RichMarkdownView: View {
                     )
                     .padding(.vertical, 3)
                 }
+            }
+
+            if isStreaming {
+                StreamingCaretView()
+                    .padding(.top, -8)
             }
         }
         .textSelection(.enabled)
@@ -762,5 +778,25 @@ private enum AppleMarkdownParser {
             return (false, AttributedString(content[cut...]))
         }
         return (nil, content)
+    }
+}
+
+// MARK: - Subtle Streaming Caret (MUVX Copilot-style, Respects Reduce Motion)
+
+private struct StreamingCaretView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isVisible: Bool = true
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 1)
+            .fill(Color.primary.opacity(0.55))
+            .frame(width: 2, height: 14)
+            .opacity(reduceMotion ? 0.6 : (isVisible ? 0.85 : 0.15))
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
+                    isVisible = false
+                }
+            }
     }
 }
