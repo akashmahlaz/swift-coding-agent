@@ -307,6 +307,7 @@ final class ChatGPTAuthService {
             descriptor.fetchLimit = 5
             if let matches = try? context.fetch(descriptor) {
                 for item in matches {
+                    KeychainService.delete(for: item.keychainAccount)
                     context.delete(item)
                 }
                 try? context.save()
@@ -362,31 +363,33 @@ final class ChatGPTAuthService {
         descriptor.fetchLimit = 1
         let existing = (try? context.fetch(descriptor))?.first
 
+        let fallbackModels = ["gpt-5", "gpt-4.1", "o4-mini"]
+        let models = probe.models.isEmpty ? fallbackModels : probe.models
+
         if let provider = existing {
             provider.baseURL = Self.resourceURI
             provider.isEnabled = true
-            provider.keychainAccount = Self.accessTokenAccount
-            if !probe.models.isEmpty {
-                provider.availableModels = probe.models
-                if provider.modelIdentifier.isEmpty || !probe.models.contains(provider.modelIdentifier) {
-                    provider.modelIdentifier = probe.models.first ?? "gpt-5"
-                }
+            provider.discoveredModels = models
+            if provider.enabledModels.isEmpty {
+                provider.enabledModels = Array(models.prefix(8))
             }
-            provider.lastStatusMessage = probe.isConnected
-                ? "Connected via ChatGPT Plan (\(currentProfile.email))"
-                : "Signed in (\(currentProfile.email))"
+            if provider.modelIdentifier.isEmpty || !models.contains(provider.modelIdentifier) {
+                provider.modelIdentifier = models.first ?? "gpt-5"
+            }
+            KeychainService.save(apiKey: accessToken, for: provider.keychainAccount)
         } else {
-            let defaultModel = probe.models.first ?? "gpt-5"
+            let defaultModel = models.first ?? "gpt-5"
             let provider = CustomProvider(
                 name: Self.chatGPTProviderName,
                 kind: .openAI,
                 baseURL: Self.resourceURI,
                 modelIdentifier: defaultModel,
-                availableModels: probe.models.isEmpty ? ["gpt-5", "gpt-4.1", "o4-mini"] : probe.models,
-                keychainAccount: Self.accessTokenAccount,
-                isEnabled: true
+                isEnabled: true,
+                catalogID: "openai"
             )
-            provider.lastStatusMessage = "Connected via ChatGPT Plan (\(currentProfile.email))"
+            provider.discoveredModels = models
+            provider.enabledModels = Array(models.prefix(8))
+            KeychainService.save(apiKey: accessToken, for: provider.keychainAccount)
             context.insert(provider)
         }
         try? context.save()
