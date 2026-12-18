@@ -108,7 +108,11 @@ nonisolated enum TraceStepKind: String, Codable, Hashable, Sendable {
 nonisolated struct TraceStep: Identifiable, Codable, Hashable, Sendable {
     let id: String
     var kind: TraceStepKind
+    var toolName: String
+    /// Past-tense human-readable summary shown once complete (e.g. `Searched the web for "Swift 6"`).
     var title: String
+    /// Present-tense status shown while running (e.g. `Searching the web for "Swift 6"`).
+    var runningTitle: String
     var detail: String?
     var outputPreview: String?
     var startedAt: Date
@@ -118,7 +122,9 @@ nonisolated struct TraceStep: Identifiable, Codable, Hashable, Sendable {
     init(
         id: String = UUID().uuidString,
         kind: TraceStepKind,
+        toolName: String = "",
         title: String,
+        runningTitle: String? = nil,
         detail: String? = nil,
         outputPreview: String? = nil,
         startedAt: Date = Date(),
@@ -127,12 +133,81 @@ nonisolated struct TraceStep: Identifiable, Codable, Hashable, Sendable {
     ) {
         self.id = id
         self.kind = kind
+        self.toolName = toolName
         self.title = title
+        self.runningTitle = runningTitle ?? title
         self.detail = detail
         self.outputPreview = outputPreview
         self.startedAt = startedAt
         self.durationMs = durationMs
         self.status = status
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, toolName, title, runningTitle, detail, outputPreview, startedAt, durationMs, status
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        kind = try c.decode(TraceStepKind.self, forKey: .kind)
+        toolName = try c.decodeIfPresent(String.self, forKey: .toolName) ?? ""
+        title = try c.decode(String.self, forKey: .title)
+        runningTitle = try c.decodeIfPresent(String.self, forKey: .runningTitle) ?? title
+        detail = try c.decodeIfPresent(String.self, forKey: .detail)
+        outputPreview = try c.decodeIfPresent(String.self, forKey: .outputPreview)
+        startedAt = try c.decodeIfPresent(Date.self, forKey: .startedAt) ?? Date()
+        durationMs = try c.decodeIfPresent(Int.self, forKey: .durationMs)
+        status = try c.decodeIfPresent(ToolExecutionStatus.self, forKey: .status) ?? .completed
+    }
+
+    var activeDisplayLabel: String {
+        status == .running ? runningTitle : title
+    }
+}
+
+// MARK: - Ordered Interleaved Stream Parts (Chronological Timeline)
+
+/// Preserves the exact chronological order of reasoning, tool executions, and assistant text
+/// segments as emitted by macOS 27 `FoundationModels` (`Transcript.Entry`) and tool callbacks.
+/// Never hardcodes tools above text or text under thinking.
+nonisolated enum OrderedStreamPart: Identifiable, Codable, Hashable, Sendable {
+    case reasoning(id: String, text: String, durationMs: Int?)
+    case tool(TraceStep)
+    case text(id: String, text: String)
+
+    var id: String {
+        switch self {
+        case .reasoning(let id, _, _): return "r-\(id)"
+        case .tool(let step): return "tool-\(step.id)"
+        case .text(let id, _): return "txt-\(id)"
+        }
+    }
+}
+
+// MARK: - Render Grouping (MUVX Copilot-style Interleaved Thinking Runs)
+
+nonisolated enum ThinkingRunSegment: Identifiable, Hashable, Sendable {
+    case reasoning(id: String, text: String, durationMs: Int?)
+    case tools(id: String, steps: [TraceStep])
+
+    var id: String {
+        switch self {
+        case .reasoning(let id, _, _): return "seg-r-\(id)"
+        case .tools(let id, _): return "seg-t-\(id)"
+        }
+    }
+}
+
+nonisolated enum MessageRenderGroup: Identifiable, Hashable, Sendable {
+    case thinkingRun(id: String, segments: [ThinkingRunSegment])
+    case text(id: String, text: String)
+
+    var id: String {
+        switch self {
+        case .thinkingRun(let id, _): return id
+        case .text(let id, _): return id
+        }
     }
 }
 
@@ -146,6 +221,7 @@ nonisolated struct ExecutionTrace: Codable, Hashable, Sendable {
     var networkCalls: [NetworkCallMetrics]
     var usage: TokenUsageMetrics?
     var steps: [TraceStep]
+    var orderedParts: [OrderedStreamPart]
     var totalDurationMs: Int?
 
     init(
@@ -156,6 +232,7 @@ nonisolated struct ExecutionTrace: Codable, Hashable, Sendable {
         networkCalls: [NetworkCallMetrics] = [],
         usage: TokenUsageMetrics? = nil,
         steps: [TraceStep] = [],
+        orderedParts: [OrderedStreamPart] = [],
         totalDurationMs: Int? = nil
     ) {
         self.modelLabel = modelLabel
@@ -165,11 +242,30 @@ nonisolated struct ExecutionTrace: Codable, Hashable, Sendable {
         self.networkCalls = networkCalls
         self.usage = usage
         self.steps = steps
+        self.orderedParts = orderedParts
         self.totalDurationMs = totalDurationMs
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case modelLabel, phaseLabel, reasoningText, reasoningDurationMs
+        case networkCalls, usage, steps, orderedParts, totalDurationMs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        modelLabel = try c.decode(String.self, forKey: .modelLabel)
+        phaseLabel = try c.decodeIfPresent(String.self, forKey: .phaseLabel) ?? ""
+        reasoningText = try c.decodeIfPresent(String.self, forKey: .reasoningText) ?? ""
+        reasoningDurationMs = try c.decodeIfPresent(Int.self, forKey: .reasoningDurationMs)
+        networkCalls = try c.decodeIfPresent([NetworkCallMetrics].self, forKey: .networkCalls) ?? []
+        usage = try c.decodeIfPresent(TokenUsageMetrics.self, forKey: .usage)
+        steps = try c.decodeIfPresent([TraceStep].self, forKey: .steps) ?? []
+        orderedParts = try c.decodeIfPresent([OrderedStreamPart].self, forKey: .orderedParts) ?? []
+        totalDurationMs = try c.decodeIfPresent(Int.self, forKey: .totalDurationMs)
+    }
+
     var hasContent: Bool {
-        !reasoningText.isEmpty || !networkCalls.isEmpty || !steps.isEmpty || usage != nil
+        !orderedParts.isEmpty || !reasoningText.isEmpty || !networkCalls.isEmpty || !steps.isEmpty || usage != nil
     }
 
     var latestNetworkCall: NetworkCallMetrics? {
@@ -178,6 +274,140 @@ nonisolated struct ExecutionTrace: Codable, Hashable, Sendable {
 
     var toolSteps: [TraceStep] {
         steps.filter { $0.kind == .tool }
+    }
+
+    // MARK: - Ordered Part Upsert Helpers (Preserve Chronological Order)
+
+    mutating func upsertReasoning(id: String, text: String, durationMs: Int? = nil) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if let idx = orderedParts.firstIndex(where: {
+            if case .reasoning(let existingID, _, _) = $0 { return existingID == id }
+            return false
+        }) {
+            if case .reasoning(_, _, let existingMs) = orderedParts[idx] {
+                orderedParts[idx] = .reasoning(id: id, text: text, durationMs: durationMs ?? existingMs)
+            }
+        } else {
+            orderedParts.append(.reasoning(id: id, text: text, durationMs: durationMs))
+        }
+    }
+
+    mutating func upsertTool(_ step: TraceStep) {
+        if let idx = orderedParts.firstIndex(where: {
+            if case .tool(let existing) = $0 { return existing.id == step.id }
+            return false
+        }) {
+            orderedParts[idx] = .tool(step)
+        } else {
+            orderedParts.append(.tool(step))
+        }
+    }
+
+    mutating func upsertText(id: String, text: String) {
+        guard !text.isEmpty else { return }
+        if let idx = orderedParts.firstIndex(where: {
+            if case .text(let existingID, _) = $0 { return existingID == id }
+            return false
+        }) {
+            orderedParts[idx] = .text(id: id, text: text)
+        } else {
+            orderedParts.append(.text(id: id, text: text))
+        }
+    }
+
+    // MARK: - Group Consecutive Reasoning + Tool Parts into Interleaved ThinkingRuns
+
+    /// Converts `orderedParts` into interleaved `MessageRenderGroup`s in strict chronological order.
+    /// Consecutive `.reasoning` and `.tool` parts merge into a single `.thinkingRun`, while `.text`
+    /// parts break runs so text, thinking, and tools always appear in the exact order they happened.
+    func buildRenderGroups(fallbackContent: String) -> [MessageRenderGroup] {
+        var sourceParts = orderedParts
+
+        // Backward compatibility for messages persisted before `orderedParts` existed
+        if sourceParts.isEmpty {
+            if !reasoningText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sourceParts.append(.reasoning(id: "legacy-reasoning", text: reasoningText, durationMs: reasoningDurationMs))
+            }
+            for step in toolSteps {
+                sourceParts.append(.tool(step))
+            }
+            if !fallbackContent.isEmpty {
+                sourceParts.append(.text(id: "legacy-text", text: fallbackContent))
+            }
+        } else if !fallbackContent.isEmpty {
+            let hasAnyText = sourceParts.contains {
+                if case .text(_, let t) = $0 { return !t.isEmpty }
+                return false
+            }
+            if !hasAnyText {
+                sourceParts.append(.text(id: "fallback-text", text: fallbackContent))
+            }
+        }
+
+        // 1. Coalesce adjacent parts of the same kind (deduping tools in-place by ID)
+        enum RawSegment {
+            case reasoning(id: String, text: String, durationMs: Int?)
+            case tools(id: String, steps: [TraceStep])
+            case text(id: String, text: String)
+        }
+
+        var rawSegments: [RawSegment] = []
+        var seenToolIDs = Set<String>()
+
+        for part in sourceParts {
+            switch part {
+            case .reasoning(let id, let text, let durationMs):
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                rawSegments.append(.reasoning(id: id, text: text, durationMs: durationMs))
+
+            case .tool(let step):
+                guard !seenToolIDs.contains(step.id) else { continue }
+                seenToolIDs.insert(step.id)
+                if case .tools(let groupID, var existingSteps) = rawSegments.last {
+                    existingSteps.append(step)
+                    rawSegments[rawSegments.count - 1] = .tools(id: groupID, steps: existingSteps)
+                } else {
+                    rawSegments.append(.tools(id: step.id, steps: [step]))
+                }
+
+            case .text(let id, let text):
+                guard !text.isEmpty else { continue }
+                if case .text(let existingID, let existingText) = rawSegments.last {
+                    rawSegments[rawSegments.count - 1] = .text(id: existingID, text: existingText + "\n\n" + text)
+                } else {
+                    rawSegments.append(.text(id: id, text: text))
+                }
+            }
+        }
+
+        // 2. Group consecutive reasoning + tools into `.thinkingRun`, keeping `.text` interleaved
+        var groups: [MessageRenderGroup] = []
+        var pendingRun: [ThinkingRunSegment] = []
+        var runIndex = 0
+
+        func flushPendingRun() {
+            guard !pendingRun.isEmpty else { return }
+            let runID = "run-\(runIndex)-\(pendingRun.first?.id ?? "empty")"
+            runIndex += 1
+            groups.append(.thinkingRun(id: runID, segments: pendingRun))
+            pendingRun = []
+        }
+
+        for seg in rawSegments {
+            switch seg {
+            case .reasoning(let id, let text, let durationMs):
+                pendingRun.append(.reasoning(id: id, text: text, durationMs: durationMs))
+            case .tools(let id, let steps):
+                pendingRun.append(.tools(id: id, steps: steps))
+            case .text(let id, let text):
+                flushPendingRun()
+                groups.append(.text(id: "grp-txt-\(id)", text: text))
+            }
+        }
+        flushPendingRun()
+
+        return groups
     }
 }
 

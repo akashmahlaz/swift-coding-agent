@@ -52,28 +52,120 @@ nonisolated enum AgentToolRegistry {
         ]
     }
 
-    static func displayTitle(for toolName: String) -> String {
+    static func symbolName(for toolName: String) -> String {
         switch toolName {
-        case "get_current_datetime": return "Checked date & time"
-        case "search_web": return "Searched the web"
-        case "fetch_webpage": return "Read webpage"
-        case "calculate": return "Calculated expression"
-        case "search_conversations": return "Searched past chats"
-        case "open_url": return "Opened URL"
-        default: return toolName
+        case "get_current_datetime": return "clock"
+        case "search_web": return "magnifyingglass"
+        case "fetch_webpage": return "globe"
+        case "calculate": return "function"
+        case "search_conversations": return "bubble.left.and.text.bubble.right"
+        case "open_url": return "arrow.up.right.square"
+        default: return "wrench.and.screwdriver"
         }
     }
 
-    static func runningStatus(for toolName: String) -> String {
+    static func displayTitle(for toolName: String, argumentsJSON: String? = nil) -> String {
+        let args = parseArguments(argumentsJSON)
         switch toolName {
-        case "get_current_datetime": return "Checking date & time…"
-        case "search_web": return "Searching the web…"
-        case "fetch_webpage": return "Reading webpage…"
-        case "calculate": return "Calculating…"
-        case "search_conversations": return "Searching conversations…"
-        case "open_url": return "Requesting approval to open URL…"
-        default: return "Running \(toolName)…"
+        case "get_current_datetime":
+            return "Checked date & time"
+        case "search_web":
+            if let q = stringArg(args, keys: ["query", "q"]) {
+                return "Searched the web for \(quoted(q))"
+            }
+            return "Searched the web"
+        case "fetch_webpage":
+            if let url = stringArg(args, keys: ["url"]) {
+                return "Read \(compactHost(url))"
+            }
+            return "Read webpage"
+        case "calculate":
+            if let expr = stringArg(args, keys: ["expression"]) {
+                return "Calculated \(truncated(expr, max: 44))"
+            }
+            return "Calculated expression"
+        case "search_conversations":
+            if let q = stringArg(args, keys: ["query", "q"]) {
+                return "Searched past chats for \(quoted(q))"
+            }
+            return "Searched past chats"
+        case "open_url":
+            if let url = stringArg(args, keys: ["url"]) {
+                return "Opened \(compactHost(url))"
+            }
+            return "Opened URL"
+        default:
+            return toolName
         }
+    }
+
+    static func runningStatus(for toolName: String, argumentsJSON: String? = nil) -> String {
+        let args = parseArguments(argumentsJSON)
+        switch toolName {
+        case "get_current_datetime":
+            return "Checking date & time"
+        case "search_web":
+            if let q = stringArg(args, keys: ["query", "q"]) {
+                return "Searching the web for \(quoted(q))"
+            }
+            return "Searching the web"
+        case "fetch_webpage":
+            if let url = stringArg(args, keys: ["url"]) {
+                return "Reading \(compactHost(url))"
+            }
+            return "Reading webpage"
+        case "calculate":
+            if let expr = stringArg(args, keys: ["expression"]) {
+                return "Calculating \(truncated(expr, max: 44))"
+            }
+            return "Calculating"
+        case "search_conversations":
+            if let q = stringArg(args, keys: ["query", "q"]) {
+                return "Searching past chats for \(quoted(q))"
+            }
+            return "Searching conversations"
+        case "open_url":
+            if let url = stringArg(args, keys: ["url"]) {
+                return "Requesting approval for \(compactHost(url))"
+            }
+            return "Requesting approval to open URL"
+        default:
+            return "Running \(toolName)"
+        }
+    }
+
+    private static func parseArguments(_ raw: String?) -> [String: Any] {
+        guard let raw, let data = raw.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        return dict
+    }
+
+    private static func stringArg(_ dict: [String: Any], keys: [String]) -> String? {
+        for key in keys {
+            if let val = dict[key] as? String {
+                let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { return trimmed }
+            }
+        }
+        return nil
+    }
+
+    private static func quoted(_ text: String, max: Int = 46) -> String {
+        "\"\(truncated(text, max: max))\""
+    }
+
+    private static func truncated(_ text: String, max: Int) -> String {
+        text.count > max ? String(text.prefix(max)) + "…" : text
+    }
+
+    private static func compactHost(_ rawURL: String) -> String {
+        if let url = URL(string: rawURL), let host = url.host {
+            let cleanHost = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+            return cleanHost
+        }
+        return truncated(rawURL, max: 40)
     }
 
     /// Converts a macOS 27 `Transcript.ToolDefinition` into a standard JSON Schema dictionary

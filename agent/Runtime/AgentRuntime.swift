@@ -515,13 +515,22 @@ final class AgentRuntime {
                     if Task.isCancelled { break }
                     let now = Date()
 
-                    // 1. Live macOS 27 Transcript Reasoning Extraction
-                    let liveReasoning = Self.extractReasoningText(from: partial.transcriptEntries)
-                    if !liveReasoning.isEmpty {
-                        if self.reasoningStartedAt == nil {
-                            self.reasoningStartedAt = now
-                        }
-                        if var trace = self.activeTrace {
+                    // 1. Sync orderedParts directly from macOS 27 Transcript.Entry in true chronological order
+                    if var trace = self.activeTrace {
+                        self.syncOrderedParts(
+                            from: partial.transcriptEntries,
+                            fallbackContent: partial.content,
+                            into: &trace,
+                            now: now,
+                            turnStart: startTime
+                        )
+
+                        // Keep legacy reasoningText & duration synced for compatibility
+                        let liveReasoning = Self.extractReasoningText(from: partial.transcriptEntries)
+                        if !liveReasoning.isEmpty {
+                            if self.reasoningStartedAt == nil {
+                                self.reasoningStartedAt = now
+                            }
                             trace.reasoningText = liveReasoning
                             if partial.content.isEmpty {
                                 let elapsed = max(1, Int((now.timeIntervalSince(self.reasoningStartedAt ?? startTime) * 1000).rounded()))
@@ -529,30 +538,24 @@ final class AgentRuntime {
                                 trace.phaseLabel = "Thinking… \(String(format: "%.1fs", Double(elapsed) / 1000.0))"
                                 self.activeStatusText = trace.phaseLabel
                             }
-                            self.activeTrace = trace
                         }
-                    }
 
-                    // 2. Live Text Content + On-Device TTFB / Reasoning Completion
-                    if !partial.content.isEmpty {
-                        if self.firstOutputTokenAt == nil {
-                            self.firstOutputTokenAt = now
-                            if let rStart = self.reasoningStartedAt, self.activeTrace?.reasoningDurationMs == nil || self.activeTrace?.phaseLabel.hasPrefix("Thinking") == true {
-                                self.activeTrace?.reasoningDurationMs = max(1, Int((now.timeIntervalSince(rStart) * 1000).rounded()))
+                        // 2. Live Text Content + On-Device TTFB / Reasoning Completion
+                        if !partial.content.isEmpty {
+                            if self.firstOutputTokenAt == nil {
+                                self.firstOutputTokenAt = now
+                                if let rStart = self.reasoningStartedAt, trace.reasoningDurationMs == nil || trace.phaseLabel.hasPrefix("Thinking") {
+                                    trace.reasoningDurationMs = max(1, Int((now.timeIntervalSince(rStart) * 1000).rounded()))
+                                }
+                                if targetRoute.isOnDevice, !trace.networkCalls.isEmpty {
+                                    trace.networkCalls[0].ttfbMs = max(1, Int((now.timeIntervalSince(startTime) * 1000).rounded()))
+                                }
                             }
-                            if targetRoute.isOnDevice,
-                               var trace = self.activeTrace,
-                               !trace.networkCalls.isEmpty {
-                                trace.networkCalls[0].ttfbMs = max(1, Int((now.timeIntervalSince(startTime) * 1000).rounded()))
-                                self.activeTrace = trace
-                            }
+                            assistantMessage.content = partial.content
                         }
-                        assistantMessage.content = partial.content
-                    }
 
-                    // 3. Live macOS 27 LanguageModelSession.Usage + Real Tokens/Second
-                    let sdkUsage = partial.usage
-                    if var trace = self.activeTrace {
+                        // 3. Live macOS 27 LanguageModelSession.Usage + Real Tokens/Second
+                        let sdkUsage = partial.usage
                         var usage = trace.usage ?? TokenUsageMetrics(
                             activeToolCount: activeToolCount,
                             attachmentCount: storedAttachments.count
@@ -593,18 +596,95 @@ final class AgentRuntime {
         }
     }
 
+    /// Synchronizes `trace.orderedParts` from macOS 27 `Transcript.Entry` in strict chronological order,
+    /// preserving exact interleaving of reasoning, tool calls, and assistant text segments.
+    private func syncOrderedParts(
+        from entries: ArraySlice<Transcript.Entry>,
+        fallbackContent: String,
+        into trace: inout ExecutionTrace,
+        now: Date,
+        turnStart: Date
+    ) {
+        var sawResponseEntry = false
+
+        for entry in entries {
+            switch entry {
+            case .reasoning(let reasoning):
+                let text = Self.extractSegmentsText(reasoning.segments)
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                if self.reasoningStartedAt == nil {
+                    self.reasoningStartedAt = now
+                }
+                let elapsed = max(1, Int((now.timeIntervalSince(self.reasoningStartedAt ?? turnStart) * 1000).rounded()))
+                trace.upsertReasoning(id: reasoning.id, text: text, durationMs: elapsed)
+
+            case .toolCalls(let calls):
+                for call in calls {
+                    let argsJSON = call.arguments.jsonString
+                    if let existingStep = trace.steps.first(where: { $0.id == call.id }) {
+                        trace.upsertTool(existingStep)
+                    } else {
+                        let step = TraceStep(
+                            id: call.id,
+                            kind: .tool,
+                            toolName: call.toolName,
+                            title: AgentToolRegistry.displayTitle(for: call.toolName, argumentsJSON: argsJSON),
+                            runningTitle: AgentToolRegistry.runningStatus(for: call.toolName, argumentsJSON: argsJSON),
+                            detail: argsJSON,
+                            startedAt: self.activeToolStartDates[call.id] ?? now,
+                            status: .running
+                        )
+                        trace.steps.append(step)
+                        trace.upsertTool(step)
+                    }
+                }
+
+            case .toolOutput(let output):
+                let preview = String(Self.extractSegmentsText(output.segments).prefix(400))
+                if let idx = trace.steps.firstIndex(where: { $0.id == output.id }) {
+                    trace.steps[idx].status = .completed
+                    if trace.steps[idx].outputPreview == nil && !preview.isEmpty {
+                        trace.steps[idx].outputPreview = preview
+                    }
+                    trace.upsertTool(trace.steps[idx])
+                }
+
+            case .response(let response):
+                let text = Self.extractSegmentsText(response.segments)
+                if !text.isEmpty {
+                    sawResponseEntry = true
+                    trace.upsertText(id: response.id, text: text)
+                }
+
+            case .instructions, .prompt, .data:
+                break
+
+            @unknown default:
+                break
+            }
+        }
+
+        if !sawResponseEntry && !fallbackContent.isEmpty {
+            trace.upsertText(id: "response-main", text: fallbackContent)
+        }
+    }
+
+    private static func extractSegmentsText(_ segments: [Transcript.Segment]) -> String {
+        segments.compactMap { seg -> String? in
+            switch seg {
+            case .text(let t): return t.content
+            case .structure(let s): return s.content.jsonString
+            case .attachment: return nil
+            @unknown default: return nil
+            }
+        }.joined(separator: "\n")
+    }
+
     private static func extractReasoningText(from entries: ArraySlice<Transcript.Entry>) -> String {
         var parts: [String] = []
         for entry in entries {
             if case .reasoning(let reasoning) = entry {
-                let text = reasoning.segments.compactMap { seg -> String? in
-                    switch seg {
-                    case .text(let t): return t.content
-                    case .structure(let s): return s.content.jsonString
-                    case .attachment: return nil
-                    @unknown default: return nil
-                    }
-                }.joined(separator: "\n")
+                let text = extractSegmentsText(reasoning.segments)
                 if !text.isEmpty {
                     parts.append(text)
                 }
@@ -642,6 +722,8 @@ final class AgentRuntime {
                         if text.count >= trace.reasoningText.count {
                             trace.reasoningText = text
                         }
+                        let elapsed = max(1, Int((Date().timeIntervalSince(self.reasoningStartedAt ?? Date()) * 1000).rounded()))
+                        trace.upsertReasoning(id: "profile-reasoning", text: text, durationMs: elapsed)
                         self.activeTrace = trace
                         self.persistActiveTrace()
                     }
@@ -652,7 +734,8 @@ final class AgentRuntime {
                         self.activeStatusText = "On-Device (last \(kept) turns)…"
                     }
                 case .toolCallStarted(let callID, let name, let argumentsJSON):
-                    let runningLabel = AgentToolRegistry.runningStatus(for: name)
+                    let runningLabel = AgentToolRegistry.runningStatus(for: name, argumentsJSON: argumentsJSON)
+                    let completedLabel = AgentToolRegistry.displayTitle(for: name, argumentsJSON: argumentsJSON)
                     if self.isGenerating {
                         self.activeStatusText = runningLabel
                     }
@@ -662,7 +745,7 @@ final class AgentRuntime {
                     if let msg = self.activeAssistantMessage {
                         let toolEvent = ToolExecutionEvent(
                             toolName: name,
-                            summary: AgentToolRegistry.displayTitle(for: name),
+                            summary: completedLabel,
                             status: .running,
                             message: msg
                         )
@@ -675,12 +758,19 @@ final class AgentRuntime {
                         let step = TraceStep(
                             id: callID,
                             kind: .tool,
-                            title: AgentToolRegistry.displayTitle(for: name),
+                            toolName: name,
+                            title: completedLabel,
+                            runningTitle: runningLabel,
                             detail: argumentsJSON,
                             startedAt: now,
                             status: .running
                         )
-                        trace.steps.append(step)
+                        if let idx = trace.steps.firstIndex(where: { $0.id == callID }) {
+                            trace.steps[idx] = step
+                        } else {
+                            trace.steps.append(step)
+                        }
+                        trace.upsertTool(step)
                         self.activeTrace = trace
                         self.persistActiveTrace()
                     }
@@ -697,6 +787,7 @@ final class AgentRuntime {
                             trace.steps[idx].status = .completed
                             trace.steps[idx].durationMs = elapsedMs
                             trace.steps[idx].outputPreview = outputPreview
+                            trace.upsertTool(trace.steps[idx])
                         }
                         trace.phaseLabel = "Streaming…"
                         self.activeTrace = trace

@@ -199,6 +199,7 @@ private struct MessageRowView: View {
     @State private var isExpanded: Bool = false
     @State private var isEditing: Bool = false
     @State private var editDraft: String = ""
+    @State private var isTelemetryPopoverPresented: Bool = false
     @FocusState private var isEditFieldFocused: Bool
 
     private var bodyFontSize: CGFloat {
@@ -281,102 +282,130 @@ private struct MessageRowView: View {
             }
 
         case .assistant, .system:
+            let trace = message.executionTrace
+            let renderGroups: [MessageRenderGroup] = {
+                if let trace {
+                    return trace.buildRenderGroups(fallbackContent: message.content)
+                }
+                if !message.content.isEmpty {
+                    return [.text(id: "body-\(message.id.uuidString)", text: message.content)]
+                }
+                return []
+            }()
+
+            let lastThinkingRunIndex = renderGroups.lastIndex(where: {
+                if case .thinkingRun = $0 { return true }
+                return false
+            })
+
             VStack(alignment: .leading, spacing: 10) {
-                if let trace = message.executionTrace, trace.hasContent {
-                    ExecutionTraceView(trace: trace, isStreaming: message.isStreaming)
-                } else if !message.sortedToolEvents.isEmpty {
-                    HStack(spacing: 6) {
-                        ForEach(message.sortedToolEvents) { event in
-                            HStack(spacing: 5) {
-                                if event.status == .running {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                } else {
-                                    Image(systemName: event.status == .denied ? "xmark.circle.fill" : "checkmark.circle.fill")
-                                        .font(.system(size: 10.5, weight: .medium))
-                                        .symbolRenderingMode(.hierarchical)
-                                        .foregroundStyle(event.status == .denied ? Color.orange : Color.secondary)
-                                }
-                                Text(event.summary)
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundStyle(.secondary)
+                // Single bare pulsing dot + shimmer line ONLY before the first segment arrives
+                if message.isStreaming && renderGroups.isEmpty {
+                    InlineWorkingLine(label: trace?.phaseLabel ?? "Working…")
+                }
+
+                // Exact chronological interleaved rendering: thinking runs & text appear where they occurred
+                ForEach(Array(renderGroups.enumerated()), id: \.element.id) { index, group in
+                    let isLastGroup = message.isStreaming && index == renderGroups.count - 1
+                    switch group {
+                    case .thinkingRun(_, let segments):
+                        let hasRunningTool = segments.contains { seg in
+                            if case .tools(_, let steps) = seg {
+                                return steps.contains(where: { $0.status == .running })
                             }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
-                            .background(
-                                Capsule()
-                                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.075 : 0.045))
-                            )
+                            return false
                         }
+                        ThinkingRunView(
+                            segments: segments,
+                            isActive: isLastGroup || hasRunningTool,
+                            networkCalls: trace?.networkCalls ?? [],
+                            usage: trace?.usage,
+                            showTelemetryFooter: index == lastThinkingRunIndex
+                        )
+
+                    case .text(_, let text):
+                        RichMarkdownView(text: text)
                     }
                 }
 
-                if message.content.isEmpty && message.isStreaming {
-                    if message.executionTrace?.hasContent != true {
-                        HStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-
-                            Text("Connecting…")
-                                .font(.system(size: bodyFontSize, weight: .regular, design: userTextDesign))
-                                .foregroundStyle(.secondary)
+                if !message.isStreaming && !message.content.isEmpty {
+                    HStack(spacing: 4) {
+                        Button {
+                            copyMessageText()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
+                                if copied {
+                                    Text("Copied")
+                                        .font(.system(size: 11, weight: .medium))
+                                }
+                            }
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                            .contentShape(Capsule())
                         }
-                    }
-                } else {
-                    RichMarkdownView(text: message.content)
+                        .buttonStyle(.plain)
+                        .help("Copy response")
 
-                    if !message.isStreaming && !message.content.isEmpty {
-                        HStack(spacing: 4) {
+                        if message.role == .assistant {
                             Button {
-                                copyMessageText()
+                                onRegenerate()
+                            } label: {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 4)
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isGenerating)
+                            .opacity(isGenerating ? 0.45 : 1)
+                            .help("Regenerate response")
+                        }
+
+                        if let trace, trace.hasContent {
+                            Button {
+                                isTelemetryPopoverPresented.toggle()
                             } label: {
                                 HStack(spacing: 4) {
-                                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
-                                    if copied {
-                                        Text("Copied")
-                                            .font(.system(size: 11, weight: .medium))
+                                    if let ttfb = trace.latestNetworkCall?.ttfbMs {
+                                        Text("\(ttfb) ms")
+                                    }
+                                    if let ms = message.latencyMs {
+                                        if trace.latestNetworkCall?.ttfbMs != nil {
+                                            Text("·")
+                                                .foregroundStyle(.quaternary)
+                                        }
+                                        Text(String(format: "%.1fs", Double(ms) / 1000.0))
                                     }
                                 }
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                                .foregroundStyle(.tertiary)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 4)
                                 .contentShape(Capsule())
                             }
                             .buttonStyle(.plain)
-                            .help("Copy response")
-
-                            if message.role == .assistant {
-                                Button {
-                                    onRegenerate()
-                                } label: {
-                                    Image(systemName: "arrow.clockwise")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(.secondary)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 4)
-                                        .contentShape(Capsule())
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(isGenerating)
-                                .opacity(isGenerating ? 0.45 : 1)
-                                .help("Regenerate response")
+                            .help("Inspect network timing & token usage")
+                            .popover(isPresented: $isTelemetryPopoverPresented, arrowEdge: .bottom) {
+                                TelemetryPopoverView(trace: trace)
                             }
-
-                            if let ms = message.latencyMs {
-                                Text(String(format: "%.1fs", Double(ms) / 1000.0))
-                                    .font(.system(size: 11).monospacedDigit())
-                                    .foregroundStyle(.tertiary)
-                                    .padding(.horizontal, 6)
-                            }
+                        } else if let ms = message.latencyMs {
+                            Text(String(format: "%.1fs", Double(ms) / 1000.0))
+                                .font(.system(size: 11).monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 6)
                         }
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 2)
-                        .glassEffect(.regular.interactive(), in: Capsule())
-                        .opacity(isHovered || copied ? 1 : 0)
-                        .animation(.easeInOut(duration: 0.16), value: isHovered)
                     }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 2)
+                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .opacity(isHovered || copied || isTelemetryPopoverPresented ? 1 : 0)
+                    .animation(.easeInOut(duration: 0.16), value: isHovered)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
