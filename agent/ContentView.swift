@@ -231,6 +231,7 @@ struct ContentView: View {
         .preferredColorScheme(preferredScheme)
         .onAppear {
             ensureInitialThread()
+            consumePendingNavigationRequests()
         }
         .onChange(of: threads.count) { _, _ in
             if selectedThread == nil {
@@ -245,6 +246,21 @@ struct ContentView: View {
                 runtime.updateActiveModel(for: thread.id, selectedModelID: newDefault, modelContext: modelContext)
             }
         }
+        .onChange(of: runtime.pendingOpenThreadID) { _, newID in
+            if let newID {
+                openThread(withID: newID)
+                runtime.pendingOpenThreadID = nil
+            }
+        }
+        .onChange(of: runtime.pendingSearchQuery) { _, newQuery in
+            if let newQuery {
+                applySidebarSearch(newQuery)
+                runtime.pendingSearchQuery = nil
+            }
+        }
+        .onChange(of: runtime.pendingNewThreadRequestCount) { _, _ in
+            handlePendingNewConversation()
+        }
         .onContinueUserActivity(CSSearchableItemActionType) { userActivity in
             handleSpotlightItemContinuation(userActivity)
         }
@@ -257,11 +273,21 @@ struct ContentView: View {
         selectedThread ?? threads.first
     }
 
-    private func handleSpotlightItemContinuation(_ userActivity: NSUserActivity) {
-        guard let identifier = userActivity.userInfo?[CSSearchableItemActivityIdentifier] as? String,
-              let threadID = SpotlightIndexService.threadID(from: identifier) else {
-            return
+    private func consumePendingNavigationRequests() {
+        if let threadID = runtime.pendingOpenThreadID {
+            openThread(withID: threadID)
+            runtime.pendingOpenThreadID = nil
         }
+        if let query = runtime.pendingSearchQuery {
+            applySidebarSearch(query)
+            runtime.pendingSearchQuery = nil
+        }
+        if runtime.pendingNewThreadRequestCount > 0 && runtime.pendingNewThreadPrompt != nil {
+            handlePendingNewConversation()
+        }
+    }
+
+    private func openThread(withID threadID: UUID) {
         if let match = threads.first(where: { $0.id == threadID }) {
             withAnimation(.snappy) {
                 selectedThread = match
@@ -278,8 +304,7 @@ struct ContentView: View {
         NSApp.activate()
     }
 
-    private func handleSpotlightQueryContinuation(_ userActivity: NSUserActivity) {
-        guard let query = userActivity.userInfo?[CSSearchQueryString] as? String else { return }
+    private func applySidebarSearch(_ query: String) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         withAnimation(.snappy(duration: 0.22)) {
@@ -287,6 +312,29 @@ struct ContentView: View {
             searchText = trimmed
         }
         NSApp.activate()
+    }
+
+    private func handlePendingNewConversation() {
+        let prompt = runtime.pendingNewThreadPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        runtime.pendingNewThreadPrompt = nil
+        createNewThread()
+        if let prompt, !prompt.isEmpty, let thread = selectedThread {
+            runtime.send(prompt: prompt, in: thread, modelContext: modelContext)
+        }
+        NSApp.activate()
+    }
+
+    private func handleSpotlightItemContinuation(_ userActivity: NSUserActivity) {
+        guard let identifier = userActivity.userInfo?[CSSearchableItemActivityIdentifier] as? String,
+              let threadID = SpotlightIndexService.threadID(from: identifier) else {
+            return
+        }
+        openThread(withID: threadID)
+    }
+
+    private func handleSpotlightQueryContinuation(_ userActivity: NSUserActivity) {
+        guard let query = userActivity.userInfo?[CSSearchQueryString] as? String else { return }
+        applySidebarSearch(query)
     }
 
     private func toggleSidebar() {

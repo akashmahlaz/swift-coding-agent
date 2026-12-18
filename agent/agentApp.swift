@@ -47,7 +47,12 @@ struct agentApp: App {
             ContentView()
                 .environment(runtime)
                 .onAppear {
+                    AgentAppBridge.shared.configure(
+                        modelContainer: sharedModelContainer,
+                        runtime: runtime
+                    )
                     SpotlightIndexService.shared.configure(modelContainer: sharedModelContainer)
+                    AgentAppShortcuts.updateAppShortcutParameters()
                 }
         }
         .modelContainer(sharedModelContainer)

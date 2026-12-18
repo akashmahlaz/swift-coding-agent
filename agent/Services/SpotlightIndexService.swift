@@ -3,6 +3,7 @@
 //  agent
 //
 
+import AppIntents
 import CoreSpotlight
 import Foundation
 import SwiftData
@@ -171,9 +172,16 @@ final class SpotlightIndexService: NSObject {
         }
         attributes.keywords = keywords
 
-        if let firstImage = messages.flatMap(\.attachments).first {
-            attributes.thumbnailData = firstImage.imageData
+        if let firstImage = messages.flatMap(\.attachments).first,
+           let cgImage = firstImage.cgImage,
+           let thumbData = ImageAttachmentCodec.encodeThumbnailJPEG(cgImage) {
+            attributes.thumbnailData = thumbData
         }
+
+        // Associate the corresponding IndexedEntity so CoreSpotlight, Siri 2.0,
+        // and Apple Intelligence share one unified entity identity.
+        let entity = ConversationEntity(thread: thread)
+        attributes.associateAppEntity(entity)
 
         let item = CSSearchableItem(
             uniqueIdentifier: Self.itemIdentifier(for: thread.id),
@@ -254,10 +262,19 @@ extension SpotlightIndexService: CSSearchableIndexDelegate {
             let descriptor = FetchDescriptor<AgentThread>()
             guard let threads = try? context.fetch(descriptor) else { return }
 
-            let items = threads
-                .filter { targetIDs.contains($0.id) && !$0.messages.isEmpty }
-                .map { self.makeSearchableItem(from: $0) }
+            let matchedThreads = threads.filter { targetIDs.contains($0.id) && !$0.messages.isEmpty }
+            let existingIDs = Set(matchedThreads.map { Self.itemIdentifier(for: $0.id) })
+            let staleIdentifiers = identifiers.filter { !existingIDs.contains($0) }
 
+            if !staleIdentifiers.isEmpty {
+                await withCheckedContinuation { continuation in
+                    searchableIndex.deleteSearchableItems(withIdentifiers: staleIdentifiers) { _ in
+                        continuation.resume()
+                    }
+                }
+            }
+
+            let items = matchedThreads.map { self.makeSearchableItem(from: $0) }
             guard !items.isEmpty else { return }
 
             await withCheckedContinuation { continuation in

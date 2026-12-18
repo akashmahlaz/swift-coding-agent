@@ -33,6 +33,12 @@ final class AgentRuntime {
     var isSettingsPresented: Bool = false
     var settingsSelectedTab: String = "providers"
 
+    // Deep-link & AppIntents navigation triggers
+    var pendingOpenThreadID: UUID? = nil
+    var pendingSearchQuery: String? = nil
+    var pendingNewThreadPrompt: String? = nil
+    var pendingNewThreadRequestCount: Int = 0
+
     private struct LiveThreadSession {
         let session: LanguageModelSession
         let profileState: ThreadProfileState
@@ -44,6 +50,19 @@ final class AgentRuntime {
     func openSettings(tab: String = "providers") {
         settingsSelectedTab = tab
         isSettingsPresented = true
+    }
+
+    func requestOpenThread(id: UUID) {
+        pendingOpenThreadID = id
+    }
+
+    func requestNewConversation(prompt: String? = nil) {
+        pendingNewThreadPrompt = prompt
+        pendingNewThreadRequestCount += 1
+    }
+
+    func requestSidebarSearch(query: String) {
+        pendingSearchQuery = query
     }
 
     /// Checks the app's own code signature for `com.apple.developer.private-cloud-compute`
@@ -308,7 +327,7 @@ final class AgentRuntime {
         return session
     }
 
-    private func resolveModelRoute(
+    func resolveModelRoute(
         for selectedModelID: String,
         in modelContext: ModelContext
     ) -> ActiveModelRoute? {

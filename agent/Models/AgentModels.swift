@@ -129,6 +129,14 @@ nonisolated enum ImageAttachmentCodec {
     }
 
     static func encodeJPEG(_ cgImage: CGImage, quality: CGFloat = 0.86) -> Data? {
+        encodeJPEG(cgImage, maxDimension: maxDimension, quality: quality)
+    }
+
+    static func encodeThumbnailJPEG(_ cgImage: CGImage, maxDimension: CGFloat = 200, quality: CGFloat = 0.72) -> Data? {
+        encodeJPEG(cgImage, maxDimension: maxDimension, quality: quality)
+    }
+
+    private static func encodeJPEG(_ cgImage: CGImage, maxDimension: CGFloat, quality: CGFloat) -> Data? {
         let resized = downscaleIfNeeded(cgImage, maxDimension: maxDimension)
         let mutableData = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(
