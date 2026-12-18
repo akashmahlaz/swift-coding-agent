@@ -7,8 +7,11 @@ import AppKit
 import Foundation
 import SwiftUI
 
-/// High-craft Apple-native Markdown renderer tuned for optical measure, generous leading,
-/// boxless SF Mono inline code, and Retina hollow-circle bullets.
+/// High-craft Apple-native Markdown renderer built directly on macOS 27's Foundation
+/// `AttributedString(markdown:options: .full)` + `PresentationIntent` AST (cmark-gfm).
+/// Supports GFM tables (with column alignments, inline formatting, empty/streaming cells,
+/// and horizontal overflow), headings H1–H6, nested ordered/unordered & task lists,
+/// multi-line blockquotes, strikethrough, clickable links, dividers, and fenced code blocks.
 struct RichMarkdownView: View {
     let text: String
     @AppStorage("responseTextScale") private var textScaleRaw: String = ResponseTextScale.standard.rawValue
@@ -46,13 +49,13 @@ struct RichMarkdownView: View {
 
     private var bodyLineSpacing: CGFloat {
         switch typographyStyle {
-        case .studio, .rounded: return 6.2
-        case .editorial: return 6.8
+        case .studio, .rounded: return 6.0
+        case .editorial: return 6.6
         }
     }
 
     private var blocks: [MarkdownBlock] {
-        MarkdownParser.parse(text)
+        AppleMarkdownParser.parse(text)
     }
 
     var body: some View {
@@ -60,20 +63,20 @@ struct RichMarkdownView: View {
             ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
                 switch block.kind {
                 case .heading(let level, let content):
-                    styledInlineText(
+                    styledText(
                         content,
                         baseSize: headingSize(for: level),
-                        baseWeight: level == 1 ? .semibold : .medium,
+                        baseWeight: level <= 2 ? .semibold : .medium,
                         baseDesign: headingDesign,
                         baseColor: .primary
                     )
-                    .tracking(level == 1 ? -0.45 : -0.3)
+                    .tracking(level == 1 ? -0.45 : -0.25)
                     .lineSpacing(3.5)
                     .padding(.top, index == 0 ? 0 : (level == 1 ? 14 : 10))
                     .padding(.bottom, 1)
 
                 case .paragraph(let content):
-                    styledInlineText(
+                    styledText(
                         content,
                         baseSize: bodyFontSize,
                         baseWeight: .regular,
@@ -83,54 +86,23 @@ struct RichMarkdownView: View {
                     .tracking(bodyTracking)
                     .lineSpacing(bodyLineSpacing)
 
-                case .bulletItem(let level, let content):
-                    HStack(alignment: .top, spacing: 12) {
-                        // Razor-sharp Retina hollow circle marker aligned to first line cap-height
-                        Group {
-                            if level == 0 {
-                                Circle()
-                                    .strokeBorder(Color.primary.opacity(0.72), lineWidth: 1.15)
-                                    .frame(width: 5.5, height: 5.5)
-                            } else {
-                                Circle()
-                                    .fill(Color.secondary.opacity(0.65))
-                                    .frame(width: 4.5, height: 4.5)
-                            }
-                        }
-                        .padding(.top, (bodyFontSize * 0.56))
+                case .listItem(let depth, let isOrdered, let ordinal, let taskState, let content):
+                    HStack(alignment: .top, spacing: 11) {
+                        listMarker(depth: depth, isOrdered: isOrdered, ordinal: ordinal, taskState: taskState)
 
-                        styledInlineText(
+                        styledText(
                             content,
                             baseSize: bodyFontSize,
                             baseWeight: .regular,
                             baseDesign: bodyDesign,
-                            baseColor: .primary.opacity(0.90)
+                            baseColor: taskState == true ? .secondary : .primary.opacity(0.90)
                         )
+                        .strikethrough(taskState == true, color: .secondary)
                         .tracking(bodyTracking)
                         .lineSpacing(bodyLineSpacing)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(.leading, CGFloat(level) * 18 + 4)
-
-                case .numberedItem(let number, let content):
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text("\(number).")
-                            .font(.system(size: bodyFontSize - 0.5, weight: .medium, design: bodyDesign).monospacedDigit())
-                            .foregroundStyle(.secondary)
-                            .frame(minWidth: 20, alignment: .trailing)
-
-                        styledInlineText(
-                            content,
-                            baseSize: bodyFontSize,
-                            baseWeight: .regular,
-                            baseDesign: bodyDesign,
-                            baseColor: .primary.opacity(0.90)
-                        )
-                        .tracking(bodyTracking)
-                        .lineSpacing(bodyLineSpacing)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(.leading, 2)
+                    .padding(.leading, CGFloat(min(depth, 4)) * 18 + (isOrdered ? 2 : 4))
 
                 case .blockquote(let content):
                     HStack(alignment: .top, spacing: 12) {
@@ -138,7 +110,7 @@ struct RichMarkdownView: View {
                             .fill(Color.primary.opacity(0.22))
                             .frame(width: 2)
 
-                        styledInlineText(
+                        styledText(
                             content,
                             baseSize: bodyFontSize,
                             baseWeight: .regular,
@@ -148,13 +120,38 @@ struct RichMarkdownView: View {
                         .tracking(bodyTracking)
                         .lineSpacing(bodyLineSpacing)
                         .italic()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(.vertical, 2)
                     .padding(.leading, 4)
 
+                case .thematicBreak:
+                    Divider()
+                        .opacity(0.35)
+                        .padding(.vertical, 4)
+
                 case .codeBlock(let language, let code):
                     CodeBlockCard(language: language, code: code)
                         .padding(.vertical, 2)
+
+                case .table(let alignments, let headers, let rows):
+                    MarkdownTableView(
+                        alignments: alignments,
+                        headers: headers,
+                        rows: rows,
+                        bodyFontSize: bodyFontSize,
+                        bodyDesign: bodyDesign,
+                        styleBuilder: { attributed, isHeader in
+                            styledText(
+                                attributed,
+                                baseSize: max(12, bodyFontSize - 1.0),
+                                baseWeight: isHeader ? .semibold : .regular,
+                                baseDesign: bodyDesign,
+                                baseColor: isHeader ? .primary : .primary.opacity(0.88)
+                            )
+                        }
+                    )
+                    .padding(.vertical, 3)
                 }
             }
         }
@@ -162,38 +159,63 @@ struct RichMarkdownView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    @ViewBuilder
+    private func listMarker(depth: Int, isOrdered: Bool, ordinal: Int, taskState: Bool?) -> some View {
+        if let checked = taskState {
+            Image(systemName: checked ? "checkmark.square.fill" : "square")
+                .font(.system(size: bodyFontSize - 1, weight: .medium))
+                .foregroundStyle(checked ? Color.accentColor : Color.secondary)
+                .padding(.top, 2.5)
+        } else if isOrdered {
+            Text("\(ordinal).")
+                .font(.system(size: bodyFontSize - 0.5, weight: .medium, design: bodyDesign).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 20, alignment: .trailing)
+                .padding(.top, 0.5)
+        } else {
+            Group {
+                if depth == 0 {
+                    Circle()
+                        .strokeBorder(Color.primary.opacity(0.72), lineWidth: 1.15)
+                        .frame(width: 5.5, height: 5.5)
+                } else {
+                    Circle()
+                        .fill(Color.secondary.opacity(0.65))
+                        .frame(width: 4.5, height: 4.5)
+                }
+            }
+            .padding(.top, bodyFontSize * 0.56)
+        }
+    }
+
     private func headingSize(for level: Int) -> CGFloat {
         switch level {
         case 1: return bodyFontSize + 5.5
         case 2: return bodyFontSize + 3.0
-        default: return bodyFontSize + 1.0
+        case 3: return bodyFontSize + 1.5
+        default: return bodyFontSize + 0.5
         }
     }
 
-    /// Renders inline Markdown with optical SF Mono code runs (boxless, muted contrast)
-    /// and crisp semibold emphasis.
-    private func styledInlineText(
-        _ raw: String,
+    /// Applies optical SF Mono inline code, semibold emphasis, strikethrough, and accent links
+    /// directly onto a Foundation-parsed `AttributedString`.
+    private func styledText(
+        _ rawAttributed: AttributedString,
         baseSize: CGFloat,
         baseWeight: Font.Weight,
         baseDesign: Font.Design,
         baseColor: Color
     ) -> Text {
-        guard var attributed = try? AttributedString(
-            markdown: raw,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) else {
-            return Text(raw)
-                .font(.system(size: baseSize, weight: baseWeight, design: baseDesign))
-                .foregroundStyle(baseColor)
-        }
-
-        // Base style across the whole string
+        var attributed = rawAttributed
         attributed.font = .system(size: baseSize, weight: baseWeight, design: baseDesign)
         attributed.foregroundColor = baseColor
 
-        // Refine inline intents (code, bold, italic)
         for run in attributed.runs {
+            if run.link != nil {
+                attributed[run.range].foregroundColor = .accentColor
+                attributed[run.range].underlineStyle = .single
+            }
+
             guard let intent = run.inlinePresentationIntent else { continue }
             if intent.contains(.code) {
                 attributed[run.range].font = .system(
@@ -202,22 +224,197 @@ struct RichMarkdownView: View {
                     design: .monospaced
                 )
                 attributed[run.range].foregroundColor = baseWeight == .regular
-                    ? Color.primary.opacity(0.64)
-                    : Color.primary.opacity(0.88)
+                    ? Color.primary.opacity(0.72)
+                    : Color.primary.opacity(0.90)
             } else if intent.contains(.stronglyEmphasized) && intent.contains(.emphasized) {
                 attributed[run.range].font = .system(size: baseSize, weight: .semibold, design: baseDesign).italic()
-                attributed[run.range].foregroundColor = .primary
+                if run.link == nil { attributed[run.range].foregroundColor = .primary }
             } else if intent.contains(.stronglyEmphasized) {
                 attributed[run.range].font = .system(size: baseSize, weight: .semibold, design: baseDesign)
-                attributed[run.range].foregroundColor = .primary
+                if run.link == nil { attributed[run.range].foregroundColor = .primary }
             } else if intent.contains(.emphasized) {
                 attributed[run.range].font = .system(size: baseSize, weight: baseWeight, design: baseDesign).italic()
+            }
+
+            if intent.contains(.strikethrough) {
+                attributed[run.range].strikethroughStyle = .single
+                attributed[run.range].foregroundColor = .secondary
             }
         }
 
         return Text(attributed)
     }
 }
+
+// MARK: - Apple-Native GFM Table Renderer (SwiftUI Grid + Horizontal Overflow + Copy)
+
+private struct MarkdownTableView: View {
+    let alignments: [PresentationIntent.TableColumn.Alignment]
+    let headers: [AttributedString]
+    let rows: [[AttributedString]]
+    let bodyFontSize: CGFloat
+    let bodyDesign: Font.Design
+    let styleBuilder: (AttributedString, Bool) -> Text
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered: Bool = false
+    @State private var copied: Bool = false
+
+    private var columnCount: Int {
+        max(alignments.count, headers.count, rows.map(\.count).max() ?? 0)
+    }
+
+    private func swiftUIAlignment(for col: Int) -> Alignment {
+        guard col < alignments.count else { return .leading }
+        switch alignments[col] {
+        case .left: return .leading
+        case .center: return .center
+        case .right: return .trailing
+        @unknown default: return .leading
+        }
+    }
+
+    private func textAlignment(for col: Int) -> TextAlignment {
+        guard col < alignments.count else { return .leading }
+        switch alignments[col] {
+        case .left: return .leading
+        case .center: return .center
+        case .right: return .trailing
+        @unknown default: return .leading
+        }
+    }
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            ScrollView(.horizontal, showsIndicators: columnCount > 4) {
+                Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
+                    if !headers.isEmpty {
+                        GridRow {
+                            ForEach(0..<columnCount, id: \.self) { col in
+                                let cell = col < headers.count ? headers[col] : AttributedString()
+                                styleBuilder(cell, true)
+                                    .multilineTextAlignment(textAlignment(for: col))
+                                    .lineSpacing(3.5)
+                                    .frame(
+                                        minWidth: col == 0 ? 96 : 120,
+                                        maxWidth: columnCount <= 3 ? .infinity : 280,
+                                        alignment: swiftUIAlignment(for: col)
+                                    )
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 9)
+                                    .gridColumnAlignment(horizontalAlignment(for: col))
+                            }
+                        }
+                        .background(Color.primary.opacity(colorScheme == .dark ? 0.065 : 0.04))
+
+                        Divider()
+                            .opacity(colorScheme == .dark ? 0.55 : 0.45)
+                            .gridCellUnsizedAxes(.horizontal)
+                    }
+
+                    ForEach(Array(rows.enumerated()), id: \.offset) { rowIndex, row in
+                        GridRow {
+                            ForEach(0..<columnCount, id: \.self) { col in
+                                let cell = col < row.count ? row[col] : AttributedString()
+                                styleBuilder(cell, false)
+                                    .multilineTextAlignment(textAlignment(for: col))
+                                    .lineSpacing(4.0)
+                                    .frame(
+                                        minWidth: col == 0 ? 96 : 120,
+                                        maxWidth: columnCount <= 3 ? .infinity : 280,
+                                        alignment: swiftUIAlignment(for: col)
+                                    )
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8.5)
+                            }
+                        }
+                        .background(
+                            rowIndex.isMultiple(of: 2)
+                                ? Color.clear
+                                : Color.primary.opacity(colorScheme == .dark ? 0.028 : 0.018)
+                        )
+
+                        if rowIndex < rows.count - 1 {
+                            Divider()
+                                .opacity(colorScheme == .dark ? 0.30 : 0.25)
+                                .gridCellUnsizedAxes(.horizontal)
+                        }
+                    }
+                }
+                .frame(minWidth: 360)
+            }
+            .background(
+                Color.primary.opacity(colorScheme == .dark ? 0.025 : 0.014),
+                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.08), lineWidth: 0.65)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+            // Quiet hover copy-table action
+            Button {
+                copyTableAsTSV()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
+                    if copied {
+                        Text("Copied")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
+                )
+            }
+            .buttonStyle(.plain)
+            .padding(6)
+            .opacity(isHovered || copied ? 1 : 0)
+            .animation(.easeInOut(duration: 0.15), value: isHovered)
+            .help("Copy table (TSV)")
+        }
+        .onHover { hovering in
+            isHovered = hovering
+        }
+    }
+
+    private func horizontalAlignment(for col: Int) -> HorizontalAlignment {
+        guard col < alignments.count else { return .leading }
+        switch alignments[col] {
+        case .left: return .leading
+        case .center: return .center
+        case .right: return .trailing
+        @unknown default: return .leading
+        }
+    }
+
+    private func copyTableAsTSV() {
+        var lines: [String] = []
+        if !headers.isEmpty {
+            lines.append(headers.map { String($0.characters) }.joined(separator: "\t"))
+        }
+        for row in rows {
+            lines.append(row.map { String($0.characters) }.joined(separator: "\t"))
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        withAnimation(.snappy) { copied = true }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            withAnimation(.snappy) { copied = false }
+        }
+    }
+}
+
+// MARK: - Code Block Card
 
 private struct CodeBlockCard: View {
     let language: String
@@ -276,115 +473,294 @@ private struct CodeBlockCard: View {
     }
 }
 
-// MARK: - Lightweight Block Markdown Parser
+// MARK: - Official Apple Foundation PresentationIntent AST Block Builder
 
 private struct MarkdownBlock: Identifiable {
-    let id: Int
+    let id: String
     let kind: Kind
 
     enum Kind {
-        case heading(level: Int, text: String)
-        case paragraph(String)
-        case bulletItem(level: Int, text: String)
-        case numberedItem(number: String, text: String)
-        case blockquote(String)
+        case heading(level: Int, content: AttributedString)
+        case paragraph(AttributedString)
+        case listItem(depth: Int, isOrdered: Bool, ordinal: Int, taskState: Bool?, content: AttributedString)
+        case blockquote(AttributedString)
+        case thematicBreak
         case codeBlock(language: String, code: String)
+        case table(
+            alignments: [PresentationIntent.TableColumn.Alignment],
+            headers: [AttributedString],
+            rows: [[AttributedString]]
+        )
     }
 }
 
-private enum MarkdownParser {
+private enum AppleMarkdownParser {
     static func parse(_ input: String) -> [MarkdownBlock] {
-        let lines = input.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
-        var result: [MarkdownBlock] = []
-        var paragraphBuffer: [String] = []
-        var inCodeBlock = false
-        var codeLanguage = ""
-        var codeLines: [String] = []
-        var nextID = 0
-
-        func flushParagraph() {
-            guard !paragraphBuffer.isEmpty else { return }
-            let joined = paragraphBuffer.joined(separator: "\n")
-            result.append(MarkdownBlock(id: nextID, kind: .paragraph(joined)))
-            nextID += 1
-            paragraphBuffer.removeAll()
+        let normalized = input.replacingOccurrences(of: "\r\n", with: "\n")
+        guard !normalized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return []
         }
 
-        for line in lines {
-            let leadingSpaces = line.prefix { $0 == " " || $0 == "\t" }.count
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
+        let options = AttributedString.MarkdownParsingOptions(
+            allowsExtendedAttributes: false,
+            interpretedSyntax: .full,
+            failurePolicy: .returnPartiallyParsedIfPossible
+        )
 
-            if trimmed.hasPrefix("```") {
-                if inCodeBlock {
-                    result.append(MarkdownBlock(id: nextID, kind: .codeBlock(language: codeLanguage, code: codeLines.joined(separator: "\n"))))
-                    nextID += 1
-                    inCodeBlock = false
-                    codeLanguage = ""
-                    codeLines.removeAll()
+        guard let attributed = try? AttributedString(markdown: normalized, options: options) else {
+            return [MarkdownBlock(id: "fallback-0", kind: .paragraph(AttributedString(normalized)))]
+        }
+
+        // Accumulators preserving exact top-level document order
+        enum BuilderNode {
+            case heading(id: Int, level: Int, content: AttributedString)
+            case paragraph(id: Int, content: AttributedString)
+            case listItem(id: Int, depth: Int, isOrdered: Bool, ordinal: Int, content: AttributedString)
+            case blockquote(id: Int, content: AttributedString)
+            case thematicBreak(id: Int)
+            case codeBlock(id: Int, language: String, code: String)
+            case table(TableAccumulator)
+        }
+
+        struct TableAccumulator {
+            let id: Int
+            let alignments: [PresentationIntent.TableColumn.Alignment]
+            var headers: [Int: AttributedString] = [:]
+            var rowOrder: [Int] = []
+            var rows: [Int: [Int: AttributedString]] = [:]
+
+            mutating func appendHeader(column: Int, fragment: AttributedString) {
+                if var existing = headers[column] {
+                    existing.append(fragment)
+                    headers[column] = existing
                 } else {
-                    flushParagraph()
-                    inCodeBlock = true
-                    codeLanguage = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                    headers[column] = fragment
+                }
+            }
+
+            mutating func appendCell(rowIdentity: Int, column: Int, fragment: AttributedString) {
+                if rows[rowIdentity] == nil {
+                    rowOrder.append(rowIdentity)
+                    rows[rowIdentity] = [:]
+                }
+                if var existing = rows[rowIdentity]?[column] {
+                    existing.append(fragment)
+                    rows[rowIdentity]?[column] = existing
+                } else {
+                    rows[rowIdentity]?[column] = fragment
+                }
+            }
+
+            func finalize() -> MarkdownBlock {
+                let maxHeaderCol = (headers.keys.max() ?? -1) + 1
+                let maxBodyCol = (rows.values.flatMap(\.keys).max() ?? -1) + 1
+                let colCount = max(alignments.count, maxHeaderCol, maxBodyCol)
+
+                var headerCells = Array(repeating: AttributedString(), count: colCount)
+                for (col, val) in headers where col >= 0 && col < colCount {
+                    headerCells[col] = val
+                }
+
+                let bodyRows: [[AttributedString]] = rowOrder.map { rowID in
+                    var cells = Array(repeating: AttributedString(), count: colCount)
+                    if let map = rows[rowID] {
+                        for (col, val) in map where col >= 0 && col < colCount {
+                            cells[col] = val
+                        }
+                    }
+                    return cells
+                }
+
+                return MarkdownBlock(
+                    id: "tbl-\(id)",
+                    kind: .table(alignments: alignments, headers: headerCells, rows: bodyRows)
+                )
+            }
+        }
+
+        var nodes: [BuilderNode] = []
+
+        for run in attributed.runs {
+            let slice = AttributedString(attributed[run.range])
+            let components = run.presentationIntent?.components ?? []
+
+            // 1. GFM Table (innermost-first: tableCell -> tableHeaderRow/tableRow -> table)
+            if let tableComponent = components.first(where: {
+                if case .table = $0.kind { return true }
+                return false
+            }), case .table(let columns) = tableComponent.kind {
+                let colIndex: Int = components.compactMap { comp -> Int? in
+                    if case .tableCell(let idx) = comp.kind { return idx }
+                    return nil
+                }.first ?? 0
+
+                let isHeaderRow = components.contains {
+                    if case .tableHeaderRow = $0.kind { return true }
+                    return false
+                }
+
+                let rowIdentity: Int = components.first(where: {
+                    if case .tableRow = $0.kind { return true }
+                    return false
+                })?.identity ?? 0
+
+                if case .table(var acc) = nodes.last, acc.id == tableComponent.identity {
+                    if isHeaderRow {
+                        acc.appendHeader(column: colIndex, fragment: slice)
+                    } else {
+                        acc.appendCell(rowIdentity: rowIdentity, column: colIndex, fragment: slice)
+                    }
+                    nodes[nodes.count - 1] = .table(acc)
+                } else {
+                    var acc = TableAccumulator(
+                        id: tableComponent.identity,
+                        alignments: columns.map(\.alignment)
+                    )
+                    if isHeaderRow {
+                        acc.appendHeader(column: colIndex, fragment: slice)
+                    } else {
+                        acc.appendCell(rowIdentity: rowIdentity, column: colIndex, fragment: slice)
+                    }
+                    nodes.append(.table(acc))
                 }
                 continue
             }
 
-            if inCodeBlock {
-                codeLines.append(line)
+            // 2. Thematic Break (--- / ***)
+            if let breakComp = components.first(where: {
+                if case .thematicBreak = $0.kind { return true }
+                return false
+            }) {
+                if case .thematicBreak(let existingID) = nodes.last, existingID == breakComp.identity {
+                    continue
+                }
+                nodes.append(.thematicBreak(id: breakComp.identity))
                 continue
             }
 
-            if trimmed.isEmpty {
-                flushParagraph()
+            // 3. Code Block (preserve raw verbatim code without trailing extra newline)
+            if let codeComp = components.first(where: {
+                if case .codeBlock = $0.kind { return true }
+                return false
+            }), case .codeBlock(let languageHint) = codeComp.kind {
+                let rawChunk = String(slice.characters)
+                if case .codeBlock(let existingID, let lang, let existingCode) = nodes.last,
+                   existingID == codeComp.identity {
+                    nodes[nodes.count - 1] = .codeBlock(id: existingID, language: lang, code: existingCode + rawChunk)
+                } else {
+                    nodes.append(.codeBlock(id: codeComp.identity, language: languageHint ?? "", code: rawChunk))
+                }
                 continue
             }
 
-            if trimmed.hasPrefix("### ") {
-                flushParagraph()
-                result.append(MarkdownBlock(id: nextID, kind: .heading(level: 3, text: String(trimmed.dropFirst(4)))))
-                nextID += 1
-            } else if trimmed.hasPrefix("## ") {
-                flushParagraph()
-                result.append(MarkdownBlock(id: nextID, kind: .heading(level: 2, text: String(trimmed.dropFirst(3)))))
-                nextID += 1
-            } else if trimmed.hasPrefix("# ") {
-                flushParagraph()
-                result.append(MarkdownBlock(id: nextID, kind: .heading(level: 1, text: String(trimmed.dropFirst(2)))))
-                nextID += 1
-            } else if trimmed.hasPrefix("> ") {
-                flushParagraph()
-                result.append(MarkdownBlock(id: nextID, kind: .blockquote(String(trimmed.dropFirst(2)))))
-                nextID += 1
-            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
-                flushParagraph()
-                let indentLevel = leadingSpaces >= 2 ? 1 : 0
-                result.append(MarkdownBlock(id: nextID, kind: .bulletItem(level: indentLevel, text: String(trimmed.dropFirst(2)))))
-                nextID += 1
-            } else if let match = parseNumberedPrefix(trimmed) {
-                flushParagraph()
-                result.append(MarkdownBlock(id: nextID, kind: .numberedItem(number: match.number, text: match.body)))
-                nextID += 1
+            // 4. Heading (H1–H6)
+            if let headerComp = components.first(where: {
+                if case .header = $0.kind { return true }
+                return false
+            }), case .header(let level) = headerComp.kind {
+                if case .heading(let existingID, let existingLevel, var existingText) = nodes.last,
+                   existingID == headerComp.identity {
+                    existingText.append(slice)
+                    nodes[nodes.count - 1] = .heading(id: existingID, level: existingLevel, content: existingText)
+                } else {
+                    nodes.append(.heading(id: headerComp.identity, level: level, content: slice))
+                }
+                continue
+            }
+
+            // 5. Blockquote (outermost quote identity groups all multi-line runs)
+            if let quoteComp = components.last(where: {
+                if case .blockQuote = $0.kind { return true }
+                return false
+            }) {
+                if case .blockquote(let existingID, var existingText) = nodes.last,
+                   existingID == quoteComp.identity {
+                    existingText.append(slice)
+                    nodes[nodes.count - 1] = .blockquote(id: existingID, content: existingText)
+                } else {
+                    nodes.append(.blockquote(id: quoteComp.identity, content: slice))
+                }
+                continue
+            }
+
+            // 6. Ordered / Unordered / Nested List Item
+            if let listItemIdx = components.firstIndex(where: {
+                if case .listItem = $0.kind { return true }
+                return false
+            }), case .listItem(let ordinal) = components[listItemIdx].kind {
+                let itemIdentity = components[listItemIdx].identity
+                // Enclosing list container is immediately after the listItem in components
+                let enclosingListKind = (listItemIdx + 1 < components.count) ? components[listItemIdx + 1].kind : nil
+                let isOrdered: Bool = {
+                    if case .orderedList = enclosingListKind { return true }
+                    return false
+                }()
+                let listDepth = max(
+                    0,
+                    components.filter {
+                        if case .orderedList = $0.kind { return true }
+                        if case .unorderedList = $0.kind { return true }
+                        return false
+                    }.count - 1
+                )
+
+                if case .listItem(let existingID, let d, let ord, let num, var existingText) = nodes.last,
+                   existingID == itemIdentity {
+                    existingText.append(slice)
+                    nodes[nodes.count - 1] = .listItem(id: existingID, depth: d, isOrdered: ord, ordinal: num, content: existingText)
+                } else {
+                    nodes.append(.listItem(id: itemIdentity, depth: listDepth, isOrdered: isOrdered, ordinal: ordinal, content: slice))
+                }
+                continue
+            }
+
+            // 7. Standard Paragraph (or unattributed text)
+            let paraIdentity = components.first?.identity ?? -1
+            if case .paragraph(let existingID, var existingText) = nodes.last,
+               existingID == paraIdentity {
+                existingText.append(slice)
+                nodes[nodes.count - 1] = .paragraph(id: existingID, content: existingText)
             } else {
-                paragraphBuffer.append(line)
+                nodes.append(.paragraph(id: paraIdentity, content: slice))
             }
         }
 
-        if inCodeBlock {
-            result.append(MarkdownBlock(id: nextID, kind: .codeBlock(language: codeLanguage, code: codeLines.joined(separator: "\n"))))
-        } else {
-            flushParagraph()
+        // Convert accumulated nodes into final MarkdownBlocks
+        return nodes.enumerated().map { idx, node in
+            switch node {
+            case .heading(let id, let level, let content):
+                return MarkdownBlock(id: "h-\(id)-\(idx)", kind: .heading(level: level, content: content))
+            case .paragraph(let id, let content):
+                return MarkdownBlock(id: "p-\(id)-\(idx)", kind: .paragraph(content))
+            case .listItem(let id, let depth, let isOrdered, let ordinal, let content):
+                let (taskState, cleaned) = extractTaskListPrefix(from: content)
+                return MarkdownBlock(
+                    id: "li-\(id)-\(idx)",
+                    kind: .listItem(depth: depth, isOrdered: isOrdered, ordinal: ordinal, taskState: taskState, content: cleaned)
+                )
+            case .blockquote(let id, let content):
+                return MarkdownBlock(id: "bq-\(id)-\(idx)", kind: .blockquote(content))
+            case .thematicBreak(let id):
+                return MarkdownBlock(id: "hr-\(id)-\(idx)", kind: .thematicBreak)
+            case .codeBlock(let id, let language, let code):
+                let trimmedCode = code.hasSuffix("\n") ? String(code.dropLast()) : code
+                return MarkdownBlock(id: "cb-\(id)-\(idx)", kind: .codeBlock(language: language, code: trimmedCode))
+            case .table(let acc):
+                return acc.finalize()
+            }
         }
-
-        return result
     }
 
-    private static func parseNumberedPrefix(_ line: String) -> (number: String, body: String)? {
-        guard let dotIndex = line.firstIndex(of: ".") else { return nil }
-        let prefix = line[..<dotIndex]
-        guard !prefix.isEmpty, prefix.allSatisfy(\.isNumber) else { return nil }
-        let afterDot = line.index(after: dotIndex)
-        guard afterDot < line.endIndex, line[afterDot] == " " else { return nil }
-        let bodyStart = line.index(after: afterDot)
-        return (String(prefix), String(line[bodyStart...]))
+    private static func extractTaskListPrefix(from content: AttributedString) -> (Bool?, AttributedString) {
+        let plain = String(content.characters)
+        if plain.hasPrefix("[x] ") || plain.hasPrefix("[X] ") {
+            let cut = content.index(content.startIndex, offsetByCharacters: 4)
+            return (true, AttributedString(content[cut...]))
+        }
+        if plain.hasPrefix("[ ] ") {
+            let cut = content.index(content.startIndex, offsetByCharacters: 4)
+            return (false, AttributedString(content[cut...]))
+        }
+        return (nil, content)
     }
 }
