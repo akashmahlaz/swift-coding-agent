@@ -256,8 +256,9 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         return (textParts.joined(separator: "\n"), images)
     }
 
-    /// Detects when a model is stuck repeating the exact same tool call in the current turn
-    /// (for example, tool-choice-only router models that cannot produce a final text response).
+    /// Emergency backstop when a model ignores `.toolCallingMode(.disallowed)` and keeps looping.
+    /// Normal wrap-up is handled gracefully by `AgentDynamicProfile` switching toolCallingMode to `.disallowed`
+    /// so the model can still write a complete final answer.
     private static func detectRepeatedToolLoop(in transcript: Transcript, modelID: String) -> String? {
         let entries = Array(transcript)
         let lastPromptIndex = entries.lastIndex { entry in
@@ -284,15 +285,18 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
             }
         }
 
-        let repeatedSameCall = callSignatures.count >= 2
-            && callSignatures[callSignatures.count - 1] == callSignatures[callSignatures.count - 2]
-        let exceededTurnCap = callSignatures.count >= 25
+        let repeatedFourTimes = callSignatures.count >= 4
+            && callSignatures.suffix(4).allSatisfy { $0 == callSignatures.last }
+        let exceededHardCap = callSignatures.count >= AgentDynamicProfile.maxToolCallsPerTurn + 2
 
-        guard repeatedSameCall || exceededTurnCap else { return nil }
+        guard repeatedFourTimes || exceededHardCap else { return nil }
 
+        let reason = repeatedFourTimes
+            ? "`\(modelID)` repeated the exact same tool call 4 times in a row"
+            : "reached the \(AgentDynamicProfile.maxToolCallsPerTurn)-step per-turn tool limit"
         if let output = latestToolOutput {
-            return "\(output)\n\n*(Stopped repeated tool loop — `\(modelID)` kept re-calling the same tool instead of writing a final reply.)*"
+            return "\(output)\n\n*(Stopped — \(reason). Send \"continue\" to pick up from here.)*"
         }
-        return "Stopped repeated tool-call loop — `\(modelID)` kept calling the same tool without returning a final answer."
+        return "Stopped — \(reason). Send \"continue\" to pick up from here."
     }
 }

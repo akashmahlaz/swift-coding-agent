@@ -105,6 +105,10 @@ private nonisolated enum TurnToolCallCountKey: SessionPropertyKey {
     static let defaultValue: Int = 0
 }
 
+private nonisolated enum ConsecutiveDuplicateToolCountKey: SessionPropertyKey {
+    static let defaultValue: Int = 0
+}
+
 private nonisolated enum RepeatedToolLoopDetectedKey: SessionPropertyKey {
     static let defaultValue: Bool = false
 }
@@ -118,6 +122,11 @@ extension SessionPropertyValues {
     nonisolated var turnToolCallCount: Int {
         get { self[TurnToolCallCountKey.self] }
         set { self[TurnToolCallCountKey.self] = newValue }
+    }
+
+    nonisolated var consecutiveDuplicateToolCount: Int {
+        get { self[ConsecutiveDuplicateToolCountKey.self] }
+        set { self[ConsecutiveDuplicateToolCountKey.self] = newValue }
     }
 
     nonisolated var repeatedToolLoopDetected: Bool {
@@ -140,7 +149,8 @@ extension SessionPropertyValues {
 /// to keep completed steps intact if an error occurs mid-turn.
 nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
     static let onDeviceHistoryWindowLimit = 12
-    static let maxToolCallsPerTurn = 25
+    static let maxToolCallsPerTurn = 80
+    static let maxConsecutiveIdenticalCalls = 3
 
     let state: ThreadProfileState
     let onEvent: @Sendable (SessionLifecycleEvent) -> Void
@@ -217,6 +227,7 @@ nonisolated struct AgentLifecycleModifier: LanguageModelSession.DynamicProfileMo
 
     private let lastToolSignature = LanguageModelSession.SessionProperty(\.lastToolSignature)
     private let turnToolCallCount = LanguageModelSession.SessionProperty(\.turnToolCallCount)
+    private let consecutiveDuplicateToolCount = LanguageModelSession.SessionProperty(\.consecutiveDuplicateToolCount)
     private let repeatedToolLoopDetected = LanguageModelSession.SessionProperty(\.repeatedToolLoopDetected)
 
     func body(content: Content) -> some LanguageModelSession.DynamicProfile {
@@ -232,6 +243,7 @@ nonisolated struct AgentLifecycleModifier: LanguageModelSession.DynamicProfileMo
             .onPrompt { _ in
                 lastToolSignature.wrappedValue = ""
                 turnToolCallCount.wrappedValue = 0
+                consecutiveDuplicateToolCount.wrappedValue = 0
                 repeatedToolLoopDetected.wrappedValue = false
                 emit(.promptStarted(label: label))
             }
@@ -241,7 +253,13 @@ nonisolated struct AgentLifecycleModifier: LanguageModelSession.DynamicProfileMo
             .onToolCall { toolCall in
                 let signature = "\(toolCall.toolName)::\(toolCall.arguments.jsonString)"
                 turnToolCallCount.wrappedValue += 1
-                if signature == lastToolSignature.wrappedValue || turnToolCallCount.wrappedValue >= AgentDynamicProfile.maxToolCallsPerTurn {
+                if signature == lastToolSignature.wrappedValue {
+                    consecutiveDuplicateToolCount.wrappedValue += 1
+                } else {
+                    consecutiveDuplicateToolCount.wrappedValue = 1
+                }
+                if consecutiveDuplicateToolCount.wrappedValue >= AgentDynamicProfile.maxConsecutiveIdenticalCalls
+                    || turnToolCallCount.wrappedValue >= AgentDynamicProfile.maxToolCallsPerTurn {
                     repeatedToolLoopDetected.wrappedValue = true
                 }
                 lastToolSignature.wrappedValue = signature
