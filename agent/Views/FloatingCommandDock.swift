@@ -75,11 +75,8 @@ struct FloatingCommandDock: View {
 
                 if runtime.isGenerating {
                     HStack(spacing: 6) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 12, weight: .medium))
-                            .symbolRenderingMode(.hierarchical)
-                            .foregroundStyle(Color.accentColor)
-                            .symbolEffect(.breathe.pulse.byLayer, isActive: runtime.isGenerating)
+                        ProgressView()
+                            .controlSize(.mini)
 
                         Text(runtime.activeStatusText.isEmpty ? "Responding…" : runtime.activeStatusText)
                             .font(.system(size: 12, weight: .regular))

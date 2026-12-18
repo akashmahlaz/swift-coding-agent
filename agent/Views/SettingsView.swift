@@ -374,30 +374,86 @@ private struct ProvidersSettingsPane: View {
     @State private var selectedCategory: ProviderCategory? = nil
     @Namespace private var categoryGlassNamespace
 
-    private var connectedProviders: [CustomProvider] {
-        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let active = providers.filter { provider in
-            if provider.kind.requiresAPIKey {
-                return provider.hasStoredAPIKey
-            }
-            return !provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        guard !trimmed.isEmpty else { return active }
-        return active.filter {
-            $0.name.localizedCaseInsensitiveContains(trimmed) ||
-            $0.baseURL.localizedCaseInsensitiveContains(trimmed) ||
-            $0.kind.displayName.localizedCaseInsensitiveContains(trimmed) ||
-            $0.catalogID.localizedCaseInsensitiveContains(trimmed)
-        }
+    private struct UnifiedProviderRowItem: Identifiable {
+        let id: String
+        let catalogEntry: ProviderCatalogEntry?
+        let existingProvider: CustomProvider?
+        let isConnected: Bool
+        let sortDate: Date
     }
 
-    private var filteredCatalog: [ProviderCatalogEntry] {
-        catalogStore.entries.filter { entry in
-            if let selectedCategory, entry.category != selectedCategory {
-                return false
-            }
-            return entry.matches(query: searchQuery)
+    private func isProviderConnected(_ provider: CustomProvider) -> Bool {
+        if provider.kind.requiresAPIKey {
+            return provider.hasStoredAPIKey
         }
+        return !provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && provider.isReadyForUse
+    }
+
+    /// Single unified directory: recently configured/connected providers float to the top
+    /// (newest first), followed by all remaining providers in their natural catalog order.
+    private var unifiedProviderRows: [UnifiedProviderRowItem] {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        var matchedProviderIDs: Set<UUID> = []
+        var connectedItems: [UnifiedProviderRowItem] = []
+        var unconnectedItems: [UnifiedProviderRowItem] = []
+
+        for entry in catalogStore.entries {
+            if let selectedCategory, entry.category != selectedCategory {
+                continue
+            }
+            let existing = findExistingProvider(for: entry)
+            if let existing {
+                matchedProviderIDs.insert(existing.id)
+            }
+            let matchesSearch = entry.matches(query: trimmed) || (existing.map {
+                $0.name.localizedCaseInsensitiveContains(trimmed) ||
+                $0.baseURL.localizedCaseInsensitiveContains(trimmed)
+            } ?? false)
+            guard matchesSearch else { continue }
+
+            let connected = existing.map { isProviderConnected($0) } ?? false
+            let item = UnifiedProviderRowItem(
+                id: "catalog.\(entry.id)",
+                catalogEntry: entry,
+                existingProvider: existing,
+                isConnected: connected,
+                sortDate: existing?.createdAt ?? .distantPast
+            )
+            if connected {
+                connectedItems.append(item)
+            } else {
+                unconnectedItems.append(item)
+            }
+        }
+
+        // Include any custom user-added URL providers not present in the catalog
+        if selectedCategory == nil || selectedCategory == .local {
+            for provider in providers where !matchedProviderIDs.contains(provider.id) {
+                if selectedCategory == .local && !provider.isLocalEndpoint { continue }
+                let matchesSearch = trimmed.isEmpty ||
+                    provider.name.localizedCaseInsensitiveContains(trimmed) ||
+                    provider.baseURL.localizedCaseInsensitiveContains(trimmed)
+                guard matchesSearch else { continue }
+
+                let connected = isProviderConnected(provider)
+                let item = UnifiedProviderRowItem(
+                    id: "custom.\(provider.id.uuidString)",
+                    catalogEntry: nil,
+                    existingProvider: provider,
+                    isConnected: connected,
+                    sortDate: provider.createdAt
+                )
+                if connected {
+                    connectedItems.append(item)
+                } else {
+                    unconnectedItems.insert(item, at: 0)
+                }
+            }
+        }
+
+        // Most recently configured/connected providers first
+        connectedItems.sort { $0.sortDate > $1.sortDate }
+        return connectedItems + unconnectedItems
     }
 
     var body: some View {
@@ -493,36 +549,8 @@ private struct ProvidersSettingsPane: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    // Section 1: Connected providers (if any)
-                    if !connectedProviders.isEmpty && selectedCategory == nil {
-                        SettingsSectionHeader(
-                            title: "Connected",
-                            trailing: AnyView(
-                                SettingsInlineBadge(text: "\(connectedProviders.count)")
-                            )
-                        )
-                        .padding(.top, 18)
+                    let rows = unifiedProviderRows
 
-                        ForEach(Array(connectedProviders.enumerated()), id: \.element.id) { index, provider in
-                            ConnectedProviderFlatRow(
-                                provider: provider,
-                                onManage: {
-                                    activeRoute = .provider(provider.id)
-                                },
-                                onToggleEnabled: { newValue in
-                                    provider.isEnabled = newValue
-                                    try? modelContext.save()
-                                }
-                            )
-                            if index < connectedProviders.count - 1 {
-                                Divider().opacity(0.4)
-                            }
-                        }
-
-                        Spacer().frame(height: 22)
-                    }
-
-                    // Section 2: Full searchable provider directory
                     SettingsSectionHeader(
                         title: selectedCategory?.title ?? "All providers",
                         trailing: AnyView(
@@ -530,13 +558,13 @@ private struct ProvidersSettingsPane: View {
                                 if catalogStore.hasSyncedRemote {
                                     SettingsInlineBadge(text: "Live registry")
                                 }
-                                SettingsInlineBadge(text: "\(filteredCatalog.count)")
+                                SettingsInlineBadge(text: "\(rows.count)")
                             }
                         )
                     )
-                    .padding(.top, connectedProviders.isEmpty || selectedCategory != nil ? 18 : 0)
+                    .padding(.top, 18)
 
-                    if filteredCatalog.isEmpty {
+                    if rows.isEmpty {
                         VStack(spacing: 8) {
                             Image(systemName: "magnifyingglass")
                                 .font(.system(size: 20))
@@ -552,18 +580,41 @@ private struct ProvidersSettingsPane: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 36)
                     } else {
-                        ForEach(Array(filteredCatalog.enumerated()), id: \.element.id) { index, entry in
-                            let matchedProvider = findExistingProvider(for: entry)
-                            CatalogProviderFlatRow(
-                                entry: entry,
-                                existingProvider: matchedProvider,
-                                onAction: {
-                                    let target = ensureProvider(for: entry)
-                                    activeRoute = .provider(target.id)
-                                }
-                            )
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, item in
+                            if item.isConnected, let provider = item.existingProvider {
+                                ConnectedProviderFlatRow(
+                                    provider: provider,
+                                    onManage: {
+                                        activeRoute = .provider(provider.id)
+                                    },
+                                    onToggleEnabled: { newValue in
+                                        provider.isEnabled = newValue
+                                        try? modelContext.save()
+                                    }
+                                )
+                            } else if let entry = item.catalogEntry {
+                                CatalogProviderFlatRow(
+                                    entry: entry,
+                                    existingProvider: item.existingProvider,
+                                    onAction: {
+                                        let target = ensureProvider(for: entry)
+                                        activeRoute = .provider(target.id)
+                                    }
+                                )
+                            } else if let provider = item.existingProvider {
+                                ConnectedProviderFlatRow(
+                                    provider: provider,
+                                    onManage: {
+                                        activeRoute = .provider(provider.id)
+                                    },
+                                    onToggleEnabled: { newValue in
+                                        provider.isEnabled = newValue
+                                        try? modelContext.save()
+                                    }
+                                )
+                            }
 
-                            if index < filteredCatalog.count - 1 {
+                            if index < rows.count - 1 {
                                 Divider().opacity(0.4)
                             }
                         }
@@ -995,12 +1046,27 @@ private struct ProviderDetailPane: View {
                         title: "Models",
                         trailing: AnyView(
                             HStack(spacing: 8) {
+                                if allKnownModels.count > 1 {
+                                    let allEnabled = allKnownModels.allSatisfy { provider.isModelEnabled($0) }
+                                    SettingsActionPillButton(title: allEnabled ? "Disable all" : "Enable all") {
+                                        if allEnabled {
+                                            provider.enabledModels = []
+                                        } else {
+                                            provider.enabledModels = allKnownModels
+                                            if provider.modelIdentifier.isEmpty, let first = allKnownModels.first {
+                                                provider.modelIdentifier = first
+                                            }
+                                        }
+                                        try? modelContext.save()
+                                    }
+                                }
+
                                 TextField("Add model ID…", text: $customModelDraft)
                                     .textFieldStyle(.plain)
                                     .font(.system(size: 12, design: .monospaced))
                                     .padding(.horizontal, 9)
                                     .padding(.vertical, 4.5)
-                                    .frame(width: 170)
+                                    .frame(width: 156)
                                     .background(
                                         RoundedRectangle(cornerRadius: 6.5, style: .continuous)
                                             .fill(Color.primary.opacity(0.055))
@@ -1109,6 +1175,7 @@ private struct ProviderDetailPane: View {
         if provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             provider.baseURL = provider.kind.defaultBaseURL
         }
+        provider.createdAt = Date()
         try? modelContext.save()
         connectionSucceeded = true
         connectionMessage = "Saved in Keychain"
@@ -1120,6 +1187,7 @@ private struct ProviderDetailPane: View {
         let targetBase = provider.baseURL.isEmpty ? provider.kind.defaultBaseURL : provider.baseURL
         let key = apiKey
         let kind = provider.kind
+        let hadNoDiscoveredModels = provider.discoveredModels.isEmpty
         let started = Date()
 
         Task {
@@ -1131,8 +1199,12 @@ private struct ProviderDetailPane: View {
                 connectionMessage = "Connected · \(elapsedMs) ms"
                 if !result.models.isEmpty {
                     provider.discoveredModels = result.models
-                    if provider.enabledModels.isEmpty, let first = result.models.first {
-                        provider.setModel(first, enabled: true)
+                    if hadNoDiscoveredModels || provider.enabledModels.isEmpty {
+                        // Enable all discovered models by default on first connection
+                        provider.enabledModels = result.models
+                        if !result.models.contains(provider.modelIdentifier), let first = result.models.first {
+                            provider.modelIdentifier = first
+                        }
                     }
                 }
                 saveCredentials()

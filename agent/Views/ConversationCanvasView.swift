@@ -235,11 +235,8 @@ private struct MessageRowView: View {
             VStack(alignment: .leading, spacing: 10) {
                 if message.content.isEmpty && message.isStreaming {
                     HStack(spacing: 8) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 14, weight: .medium))
-                            .symbolRenderingMode(.hierarchical)
-                            .foregroundStyle(Color.accentColor)
-                            .symbolEffect(.breathe.pulse.byLayer, isActive: true)
+                        ProgressView()
+                            .controlSize(.small)
 
                         Text("Thinking…")
                             .font(.system(size: bodyFontSize, weight: .regular, design: userTextDesign))

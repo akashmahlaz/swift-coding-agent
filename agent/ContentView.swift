@@ -141,11 +141,13 @@ struct ContentView: View {
                                     get: { thread.selectedModelID },
                                     set: { newModelID in
                                         thread.selectedModelID = newModelID
+                                        defaultModelID = newModelID
                                         if newModelID == "apple.private_cloud" {
                                             thread.profile = .privateCloud
                                         } else {
                                             thread.profile = .onDevice
                                         }
+                                        try? modelContext.save()
                                         runtime.updateActiveModel(
                                             for: thread.id,
                                             selectedModelID: newModelID,
@@ -231,6 +233,14 @@ struct ContentView: View {
         .onChange(of: threads.count) { _, _ in
             if selectedThread == nil {
                 selectedThread = threads.first
+            }
+        }
+        .onChange(of: defaultModelID) { _, newDefault in
+            if let thread = activeThread, thread.messages.isEmpty, thread.selectedModelID != newDefault {
+                thread.selectedModelID = newDefault
+                thread.profile = (newDefault == "apple.private_cloud") ? .privateCloud : .onDevice
+                try? modelContext.save()
+                runtime.updateActiveModel(for: thread.id, selectedModelID: newDefault, modelContext: modelContext)
             }
         }
     }
