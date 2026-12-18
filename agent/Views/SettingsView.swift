@@ -137,7 +137,7 @@ struct SettingsView: View {
             }
             .padding(.horizontal, 12)
             .frame(height: 34)
-            .glassEffect(.regular.interactive(), in: Capsule())
+            .glassEffect(.clear.interactive(), in: Capsule())
             .padding(.horizontal, 12)
             .padding(.top, 12)
             .padding(.bottom, 10)
@@ -499,7 +499,7 @@ private struct ProvidersSettingsPane: View {
                     }
                     .padding(.horizontal, 12)
                     .frame(height: 34)
-                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .glassEffect(.clear.interactive(), in: Capsule())
 
                     SettingsActionPillButton(title: "Custom URL") {
                         showingAddCustomSheet = true
@@ -1062,7 +1062,7 @@ private struct ProviderDetailPane: View {
                         }
                         .padding(.horizontal, 12)
                         .frame(height: 32)
-                        .glassEffect(.regular.interactive(), in: Capsule())
+                        .glassEffect(.clear.interactive(), in: Capsule())
                         .padding(.bottom, 10)
                     }
 

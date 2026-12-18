@@ -300,7 +300,7 @@ private struct ModelSelectorPopoverContent: View {
             }
             .padding(.horizontal, 13)
             .frame(height: 36)
-            .glassEffect(.regular.interactive(), in: Capsule())
+            .glassEffect(.clear.interactive(), in: Capsule())
             .padding(.horizontal, 12)
             .padding(.top, 12)
             .padding(.bottom, 10)

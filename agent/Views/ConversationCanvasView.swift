@@ -408,7 +408,7 @@ private struct MessageRowView: View {
                     }
                     .padding(.horizontal, 4)
                     .padding(.vertical, 2)
-                    .glassEffect(.regular, in: .capsule)
+                    .glassEffect(.clear.interactive(), in: .capsule)
                     .opacity(isHovered || copied || isTelemetryPopoverPresented ? 1 : 0)
                     .animation(.easeInOut(duration: 0.16), value: isHovered)
                 }
@@ -465,7 +465,7 @@ private struct MessageRowView: View {
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
-        .glassEffect(.regular, in: .capsule)
+        .glassEffect(.clear.interactive(), in: .capsule)
         .opacity(isHovered || copied ? 1 : 0)
         .animation(.easeInOut(duration: 0.16), value: isHovered)
     }
@@ -507,7 +507,7 @@ private struct MessageRowView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
         .frame(minWidth: 280, maxWidth: 520)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .glassEffect(.clear.interactive(), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
     private func commitInlineEdit() {

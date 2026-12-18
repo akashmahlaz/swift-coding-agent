@@ -40,7 +40,7 @@ struct MenuBarQuickAgentView: View {
                         .onSubmit(runQuickPrompt)
                         .padding(.horizontal, 12)
                         .frame(height: 32)
-                        .glassEffect(.regular.interactive(), in: Capsule())
+                        .glassEffect(.clear.interactive(), in: Capsule())
 
                     Button(action: runQuickPrompt) {
                         Image(systemName: "arrow.up")
