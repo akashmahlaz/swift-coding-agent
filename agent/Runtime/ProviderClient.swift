@@ -23,6 +23,12 @@ nonisolated struct ProviderToolDefinition: @unchecked Sendable {
     let parametersJSON: [String: Any]
 }
 
+nonisolated enum ProviderToolCallingMode: Sendable, Equatable {
+    case allowed
+    case required
+    case disallowed
+}
+
 nonisolated enum ProviderStreamEvent: Sendable {
     case networkCallStarted(id: UUID, host: String, path: String)
     case networkConnected(NetworkCallMetrics)
@@ -274,7 +280,8 @@ nonisolated enum ProviderClient {
         modelID: String,
         apiKey: String?,
         history: [ChatTurn],
-        tools: [ProviderToolDefinition] = []
+        tools: [ProviderToolDefinition] = [],
+        toolCallingMode: ProviderToolCallingMode = .allowed
     ) -> AsyncThrowingStream<ProviderStreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -294,6 +301,7 @@ nonisolated enum ProviderClient {
                             apiKey: trimmedKey,
                             history: history,
                             tools: tools,
+                            toolCallingMode: toolCallingMode,
                             continuation: continuation
                         )
                     case .googleGemini:
@@ -303,6 +311,7 @@ nonisolated enum ProviderClient {
                             apiKey: trimmedKey,
                             history: history,
                             tools: tools,
+                            toolCallingMode: toolCallingMode,
                             continuation: continuation
                         )
                     case .openAI, .custom:
@@ -312,6 +321,7 @@ nonisolated enum ProviderClient {
                             apiKey: trimmedKey,
                             history: history,
                             tools: tools,
+                            toolCallingMode: toolCallingMode,
                             continuation: continuation
                         )
                     case .appleOnDevice, .applePrivateCloud, .coreAI:
@@ -337,6 +347,7 @@ nonisolated enum ProviderClient {
         apiKey: String,
         history: [ChatTurn],
         tools: [ProviderToolDefinition],
+        toolCallingMode: ProviderToolCallingMode,
         continuation: AsyncThrowingStream<ProviderStreamEvent, Error>.Continuation
     ) async throws {
         guard let url = URL(string: "\(baseURL)/messages") else { throw ProviderClientError.invalidURL }
@@ -404,7 +415,7 @@ nonisolated enum ProviderClient {
             "stream": true,
             "messages": messagesPayload,
         ]
-        if !tools.isEmpty {
+        if !tools.isEmpty && toolCallingMode != .disallowed {
             body["tools"] = tools.map { tool in
                 [
                     "name": tool.name,
@@ -412,6 +423,9 @@ nonisolated enum ProviderClient {
                     "input_schema": tool.parametersJSON,
                 ] as [String: Any]
             }
+            body["tool_choice"] = [
+                "type": toolCallingMode == .required ? "any" : "auto"
+            ]
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
@@ -449,6 +463,7 @@ nonisolated enum ProviderClient {
         try await validateStreamHTTP(response: response, bytes: bytes)
 
         var activeToolByBlockIndex: [Int: (id: String, name: String)] = [:]
+        var emittedArgsForBlockIndex = Set<Int>()
         var inputTokens = 0
         var cachedInputTokens = 0
         var outputTokens = 0
@@ -491,11 +506,17 @@ nonisolated enum ProviderClient {
                           let partialJSON = delta["partial_json"] as? String,
                           let index = obj["index"] as? Int,
                           let active = activeToolByBlockIndex[index] {
-                    continuation.yield(.toolCall(id: active.id, name: active.name, argumentsDelta: partialJSON))
+                    if !partialJSON.isEmpty {
+                        emittedArgsForBlockIndex.insert(index)
+                        continuation.yield(.toolCall(id: active.id, name: active.name, argumentsDelta: partialJSON))
+                    }
                 }
             } else if type == "content_block_stop",
                       let index = obj["index"] as? Int {
-                activeToolByBlockIndex.removeValue(forKey: index)
+                if let active = activeToolByBlockIndex.removeValue(forKey: index),
+                   !emittedArgsForBlockIndex.contains(index) {
+                    continuation.yield(.toolCall(id: active.id, name: active.name, argumentsDelta: "{}"))
+                }
             }
         }
     }
@@ -508,6 +529,7 @@ nonisolated enum ProviderClient {
         apiKey: String,
         history: [ChatTurn],
         tools: [ProviderToolDefinition],
+        toolCallingMode: ProviderToolCallingMode,
         continuation: AsyncThrowingStream<ProviderStreamEvent, Error>.Continuation
     ) async throws {
         let normalizedModel = modelID.hasPrefix("models/") ? String(modelID.dropFirst(7)) : modelID
@@ -572,7 +594,7 @@ nonisolated enum ProviderClient {
         }
 
         var body: [String: Any] = ["contents": contents]
-        if !tools.isEmpty {
+        if !tools.isEmpty && toolCallingMode != .disallowed {
             let declarations: [[String: Any]] = tools.map { tool in
                 [
                     "name": tool.name,
@@ -581,6 +603,11 @@ nonisolated enum ProviderClient {
                 ]
             }
             body["tools"] = [["functionDeclarations": declarations]]
+            body["toolConfig"] = [
+                "functionCallingConfig": [
+                    "mode": toolCallingMode == .required ? "ANY" : "AUTO"
+                ]
+            ]
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
@@ -664,6 +691,7 @@ nonisolated enum ProviderClient {
         apiKey: String,
         history: [ChatTurn],
         tools: [ProviderToolDefinition],
+        toolCallingMode: ProviderToolCallingMode,
         continuation: AsyncThrowingStream<ProviderStreamEvent, Error>.Continuation
     ) async throws {
         guard let url = URL(string: "\(baseURL)/chat/completions") else { throw ProviderClientError.invalidURL }
@@ -725,7 +753,7 @@ nonisolated enum ProviderClient {
             "stream_options": ["include_usage": true],
             "messages": messagesPayload,
         ]
-        if !tools.isEmpty {
+        if !tools.isEmpty && toolCallingMode != .disallowed {
             body["tools"] = tools.map { tool in
                 [
                     "type": "function",
@@ -736,7 +764,7 @@ nonisolated enum ProviderClient {
                     ],
                 ] as [String: Any]
             }
-            body["tool_choice"] = "auto"
+            body["tool_choice"] = toolCallingMode == .required ? "required" : "auto"
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 

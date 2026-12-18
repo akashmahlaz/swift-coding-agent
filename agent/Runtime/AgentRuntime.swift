@@ -34,9 +34,17 @@ final class AgentRuntime {
     var streamingTrace: ExecutionTrace? = nil
     var streamingDisplayText: String = ""
 
-    /// Opt-in autonomous agent tools (OFF by default to preserve pure zero-prompt pass-through).
-    var toolsEnabled: Bool = false {
+    private static let toolsEnabledDefaultsKey = "agent.toolsEnabled"
+
+    /// Autonomous agent tools toggle, persisted across launches.
+    var toolsEnabled: Bool = {
+        if UserDefaults.standard.object(forKey: "agent.toolsEnabled") == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: "agent.toolsEnabled")
+    }() {
         didSet {
+            UserDefaults.standard.set(toolsEnabled, forKey: Self.toolsEnabledDefaultsKey)
             for live in liveSessions.values {
                 live.profileState.updateToolsEnabled(toolsEnabled)
             }

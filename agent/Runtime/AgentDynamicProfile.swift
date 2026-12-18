@@ -118,6 +118,8 @@ nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
             ? AgentToolRegistry.defaultTools
             : []
 
+        let toolMode: GenerationOptions.ToolCallingMode = activeTools.isEmpty ? .disallowed : .allowed
+
         switch state.currentRoute {
         case .onDevice:
             Profile {
@@ -126,6 +128,7 @@ nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
                 }
             }
             .model(SystemLanguageModel.default)
+            .toolCallingMode(toolMode)
             .historyTransform { entries in
                 let limit = Self.onDeviceHistoryWindowLimit
                 if entries.count > limit {
@@ -143,6 +146,7 @@ nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
                 }
             }
             .model(PrivateCloudComputeLanguageModel())
+            .toolCallingMode(toolMode)
             .modifier(AgentLifecycleModifier(profileLabel: "Private Cloud", onEvent: onEvent))
 
         case .coreAI(let coreAIModel):
@@ -157,6 +161,7 @@ nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
                 }
             }
             .model(externalModel)
+            .toolCallingMode(toolMode)
             .modifier(
                 AgentLifecycleModifier(
                     profileLabel: externalModel.executorConfiguration.providerName,

@@ -68,13 +68,24 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         let config = model.executorConfiguration
         let apiKey = config.keychainAccount.flatMap { KeychainService.read(for: $0) }
         let history = Self.extractChatTurns(from: request.transcript)
-        let tools: [ProviderToolDefinition] = request.enabledToolDefinitions.map { def in
-            ProviderToolDefinition(
-                name: def.name,
-                description: def.description,
-                parametersJSON: AgentToolRegistry.parametersJSONObject(for: def)
-            )
-        }
+        let toolCallingMode: ProviderToolCallingMode = {
+            switch request.generationOptions.toolCallingMode?.kind {
+            case .required: return .required
+            case .disallowed: return .disallowed
+            case .allowed, .none: return .allowed
+            @unknown default: return .allowed
+            }
+        }()
+
+        let tools: [ProviderToolDefinition] = toolCallingMode == .disallowed
+            ? []
+            : request.enabledToolDefinitions.map { def in
+                ProviderToolDefinition(
+                    name: def.name,
+                    description: def.description,
+                    parametersJSON: AgentToolRegistry.parametersJSONObject(for: def)
+                )
+            }
 
         let stream = ProviderClient.stream(
             kind: config.kind,
@@ -83,7 +94,8 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
             modelID: config.modelID,
             apiKey: apiKey,
             history: history,
-            tools: tools
+            tools: tools,
+            toolCallingMode: toolCallingMode
         )
 
         for try await event in stream {
