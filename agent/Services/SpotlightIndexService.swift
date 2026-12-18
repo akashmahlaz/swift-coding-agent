@@ -9,134 +9,38 @@ import Foundation
 import SwiftData
 import UniformTypeIdentifiers
 
-/// Native macOS 27 CoreSpotlight indexing service for local conversations.
-/// Uses a dedicated named production `CSSearchableIndex` (per Apple CoreSpotlight guidelines),
-/// supports `CSSearchableIndexDelegate` on-demand reindexing, and keeps Spotlight in sync
-/// with SwiftData thread creation, streaming updates, pinning, and deletion.
-@MainActor
-final class SpotlightIndexService: NSObject {
-    static let shared = SpotlightIndexService()
-
-    static let indexName = "akash.agent.conversations"
-    static let domainIdentifier = "akash.agent.threads"
-    static let identifierPrefix = "akash.agent.thread."
-    static let enabledStorageKey = "spotlightIndexingEnabled"
-
-    private let searchableIndex: CSSearchableIndex?
-    private var modelContainer: ModelContainer?
-    private var hasConfigured = false
-
-    private override init() {
-        if CSSearchableIndex.isIndexingAvailable() {
-            self.searchableIndex = CSSearchableIndex(name: Self.indexName)
-        } else {
-            self.searchableIndex = nil
-        }
-        super.init()
-        self.searchableIndex?.indexDelegate = self
-    }
-
-    var isAvailable: Bool {
-        searchableIndex != nil
-    }
-
-    var isIndexingEnabled: Bool {
-        if UserDefaults.standard.object(forKey: Self.enabledStorageKey) == nil {
-            return true
-        }
-        return UserDefaults.standard.bool(forKey: Self.enabledStorageKey)
-    }
-
-    /// Attaches the SwiftData container for delegate-driven reindexing and runs an initial sync.
-    func configure(modelContainer: ModelContainer) {
-        self.modelContainer = modelContainer
-        guard !hasConfigured else { return }
-        hasConfigured = true
-
-        guard isAvailable else { return }
-        if isIndexingEnabled {
-            Task { @MainActor [weak self] in
-                _ = await self?.syncAllThreads()
-            }
-        }
-    }
-
-    static func itemIdentifier(for threadID: UUID) -> String {
-        "\(identifierPrefix)\(threadID.uuidString)"
-    }
-
-    static func threadID(from itemIdentifier: String) -> UUID? {
-        guard itemIdentifier.hasPrefix(identifierPrefix) else { return nil }
-        let raw = String(itemIdentifier.dropFirst(identifierPrefix.count))
-        return UUID(uuidString: raw)
-    }
-
-    // MARK: - Incremental Updates
-
-    func index(thread: AgentThread) {
-        guard let searchableIndex, isIndexingEnabled else { return }
-        guard !thread.messages.isEmpty else {
-            remove(threadID: thread.id)
-            return
-        }
-        let item = makeSearchableItem(from: thread)
-        searchableIndex.indexSearchableItems([item]) { _ in }
-    }
-
-    func remove(threadID: UUID) {
-        guard let searchableIndex else { return }
-        let id = Self.itemIdentifier(for: threadID)
-        searchableIndex.deleteSearchableItems(withIdentifiers: [id]) { _ in }
-    }
-
-    func removeAll() {
-        guard let searchableIndex else { return }
-        searchableIndex.deleteSearchableItems(withDomainIdentifiers: [Self.domainIdentifier]) { _ in }
-    }
-
-    func setIndexingEnabled(_ enabled: Bool) {
-        UserDefaults.standard.set(enabled, forKey: Self.enabledStorageKey)
-        guard isAvailable else { return }
-        if enabled {
-            Task { @MainActor [weak self] in
-                _ = await self?.rebuildIndex()
-            }
-        } else {
-            removeAll()
-        }
-    }
-
-    /// Clears the app's Spotlight domain and reindexes all non-empty conversations from SwiftData.
-    @discardableResult
-    func rebuildIndex() async -> Int {
-        guard let searchableIndex, isIndexingEnabled else { return 0 }
-        try? await searchableIndex.deleteSearchableItems(withDomainIdentifiers: [Self.domainIdentifier])
-        return await syncAllThreads()
-    }
-
-    /// Indexes all non-empty persisted threads without wiping existing entries first.
-    @discardableResult
-    func syncAllThreads() async -> Int {
-        guard let searchableIndex, isIndexingEnabled, let container = modelContainer else { return 0 }
-        let context = ModelContext(container)
+/// Background SwiftData `@ModelActor` for CoreSpotlight indexing so full-database fetches,
+/// transcript extraction, and JPEG thumbnail encoding never block `@MainActor`.
+@ModelActor
+private actor SpotlightSwiftDataIndexer {
+    func buildAllSearchableItems() -> [CSSearchableItem] {
         let descriptor = FetchDescriptor<AgentThread>(
             sortBy: [SortDescriptor(\AgentThread.updatedAt, order: .reverse)]
         )
-        guard let threads = try? context.fetch(descriptor) else { return 0 }
-
-        let items = threads
+        guard let threads = try? modelContext.fetch(descriptor) else { return [] }
+        return threads
             .filter { !$0.messages.isEmpty }
-            .map { makeSearchableItem(from: $0) }
-
-        guard !items.isEmpty else { return 0 }
-
-        try? await searchableIndex.indexSearchableItems(items)
-        return items.count
+            .map { SpotlightItemBuilder.makeSearchableItem(from: $0) }
     }
 
-    // MARK: - Attribute Set Construction
+    func buildSearchableItems(for threadIDs: [UUID]) -> (items: [CSSearchableItem], existingItemIDs: Set<String>) {
+        let descriptor = FetchDescriptor<AgentThread>(
+            predicate: #Predicate<AgentThread> { threadIDs.contains($0.id) }
+        )
+        guard let threads = try? modelContext.fetch(descriptor) else {
+            return ([], [])
+        }
+        let matched = threads.filter { !$0.messages.isEmpty }
+        let existingIDs = Set(matched.map { SpotlightIndexService.itemIdentifier(for: $0.id) })
+        let items = matched.map { SpotlightItemBuilder.makeSearchableItem(from: $0) }
+        return (items, existingIDs)
+    }
+}
 
-    private func makeSearchableItem(from thread: AgentThread) -> CSSearchableItem {
+/// Pure, nonisolated builder for `CSSearchableItem` usable from both `@MainActor` (incremental)
+/// and `@ModelActor` (background full/delegate reindex).
+private nonisolated enum SpotlightItemBuilder {
+    static func makeSearchableItem(from thread: AgentThread) -> CSSearchableItem {
         let attributes = CSSearchableItemAttributeSet(contentType: .text)
         let messages = thread.sortedMessages
         let cleanTitle = thread.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -164,7 +68,7 @@ final class SpotlightIndexService: NSObject {
         }
         attributes.keywords = keywords
 
-        if let firstImage = messages.flatMap(\.attachments).first,
+        if let firstImage = messages.flatMap(\.attachments).first(where: \.isImage),
            let cgImage = firstImage.cgImage,
            let thumbData = ImageAttachmentCodec.encodeThumbnailJPEG(cgImage) {
             attributes.thumbnailData = thumbData
@@ -176,15 +80,15 @@ final class SpotlightIndexService: NSObject {
         attributes.associateAppEntity(entity)
 
         let item = CSSearchableItem(
-            uniqueIdentifier: Self.itemIdentifier(for: thread.id),
-            domainIdentifier: Self.domainIdentifier,
+            uniqueIdentifier: SpotlightIndexService.itemIdentifier(for: thread.id),
+            domainIdentifier: SpotlightIndexService.domainIdentifier,
             attributeSet: attributes
         )
         item.expirationDate = .distantFuture
         return item
     }
 
-    private func makeSnippet(from messages: [AgentMessage]) -> String {
+    private static func makeSnippet(from messages: [AgentMessage]) -> String {
         let latestText = messages
             .reversed()
             .first(where: { !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?
@@ -204,7 +108,7 @@ final class SpotlightIndexService: NSObject {
         return "\(countLabel) · \(clipped)"
     }
 
-    private func makeTranscriptText(from messages: [AgentMessage]) -> String {
+    private static func makeTranscriptText(from messages: [AgentMessage]) -> String {
         var buffer = ""
         let maxCharacters = 32_000
 
@@ -224,6 +128,137 @@ final class SpotlightIndexService: NSObject {
     }
 }
 
+/// Native macOS 27 CoreSpotlight indexing service for local conversations.
+/// Uses a dedicated named production `CSSearchableIndex` (per Apple CoreSpotlight guidelines),
+/// runs bulk/delegate SwiftData indexing off `@MainActor` via `@ModelActor`, and keeps Spotlight
+/// in sync incrementally on thread creation, streaming completion, pinning, and deletion.
+@MainActor
+final class SpotlightIndexService: NSObject {
+    static let shared = SpotlightIndexService()
+
+    nonisolated static let indexName = "akash.agent.conversations"
+    nonisolated static let domainIdentifier = "akash.agent.threads"
+    nonisolated static let identifierPrefix = "akash.agent.thread."
+    static let enabledStorageKey = "spotlightIndexingEnabled"
+    private static let initialSyncDoneKey = "spotlightInitialSyncDone_v1"
+
+    private let searchableIndex: CSSearchableIndex?
+    private var modelContainer: ModelContainer?
+    private var hasConfigured = false
+
+    private override init() {
+        if CSSearchableIndex.isIndexingAvailable() {
+            self.searchableIndex = CSSearchableIndex(name: Self.indexName)
+        } else {
+            self.searchableIndex = nil
+        }
+        super.init()
+        self.searchableIndex?.indexDelegate = self
+    }
+
+    var isAvailable: Bool {
+        searchableIndex != nil
+    }
+
+    var isIndexingEnabled: Bool {
+        if UserDefaults.standard.object(forKey: Self.enabledStorageKey) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: Self.enabledStorageKey)
+    }
+
+    /// Attaches the SwiftData container for delegate-driven reindexing and runs a one-time
+    /// background initial sync (incremental updates handle all subsequent changes).
+    func configure(modelContainer: ModelContainer) {
+        self.modelContainer = modelContainer
+        guard !hasConfigured else { return }
+        hasConfigured = true
+
+        guard isAvailable, isIndexingEnabled else { return }
+        if !UserDefaults.standard.bool(forKey: Self.initialSyncDoneKey) {
+            Task(priority: .utility) { [weak self] in
+                guard let self else { return }
+                _ = await self.syncAllThreads()
+                UserDefaults.standard.set(true, forKey: Self.initialSyncDoneKey)
+            }
+        }
+    }
+
+    nonisolated static func itemIdentifier(for threadID: UUID) -> String {
+        "\(identifierPrefix)\(threadID.uuidString)"
+    }
+
+    nonisolated static func threadID(from itemIdentifier: String) -> UUID? {
+        guard itemIdentifier.hasPrefix(identifierPrefix) else { return nil }
+        let raw = String(itemIdentifier.dropFirst(identifierPrefix.count))
+        return UUID(uuidString: raw)
+    }
+
+    // MARK: - Incremental Updates
+
+    func index(thread: AgentThread) {
+        guard let searchableIndex, isIndexingEnabled else { return }
+        guard !thread.messages.isEmpty else {
+            remove(threadID: thread.id)
+            return
+        }
+        let item = SpotlightItemBuilder.makeSearchableItem(from: thread)
+        Task(priority: .utility) {
+            try? await searchableIndex.indexSearchableItems([item])
+        }
+    }
+
+    func remove(threadID: UUID) {
+        guard let searchableIndex else { return }
+        let id = Self.itemIdentifier(for: threadID)
+        Task(priority: .utility) {
+            try? await searchableIndex.deleteSearchableItems(withIdentifiers: [id])
+        }
+    }
+
+    func removeAll() {
+        guard let searchableIndex else { return }
+        Task(priority: .utility) {
+            try? await searchableIndex.deleteSearchableItems(withDomainIdentifiers: [Self.domainIdentifier])
+        }
+    }
+
+    func setIndexingEnabled(_ enabled: Bool) {
+        UserDefaults.standard.set(enabled, forKey: Self.enabledStorageKey)
+        guard isAvailable else { return }
+        if enabled {
+            Task(priority: .utility) { [weak self] in
+                _ = await self?.rebuildIndex()
+            }
+        } else {
+            UserDefaults.standard.set(false, forKey: Self.initialSyncDoneKey)
+            removeAll()
+        }
+    }
+
+    /// Clears the app's Spotlight domain and reindexes all non-empty conversations off `@MainActor`.
+    @discardableResult
+    func rebuildIndex() async -> Int {
+        guard let searchableIndex, isIndexingEnabled else { return 0 }
+        try? await searchableIndex.deleteSearchableItems(withDomainIdentifiers: [Self.domainIdentifier])
+        let count = await syncAllThreads()
+        UserDefaults.standard.set(true, forKey: Self.initialSyncDoneKey)
+        return count
+    }
+
+    /// Indexes all non-empty persisted threads off `@MainActor` using a SwiftData `@ModelActor`.
+    @discardableResult
+    func syncAllThreads() async -> Int {
+        guard let searchableIndex, isIndexingEnabled, let container = modelContainer else { return 0 }
+        let indexer = SpotlightSwiftDataIndexer(modelContainer: container)
+        let items = await indexer.buildAllSearchableItems()
+        guard !items.isEmpty else { return 0 }
+
+        try? await searchableIndex.indexSearchableItems(items)
+        return items.count
+    }
+}
+
 // MARK: - CSSearchableIndexDelegate (On-Demand System Reindexing)
 
 extension SpotlightIndexService: CSSearchableIndexDelegate {
@@ -231,9 +266,10 @@ extension SpotlightIndexService: CSSearchableIndexDelegate {
         _ searchableIndex: CSSearchableIndex,
         reindexAllSearchableItemsWithAcknowledgementHandler acknowledgementHandler: @escaping () -> Void
     ) {
-        Task { @MainActor in
+        Task(priority: .utility) {
             defer { acknowledgementHandler() }
-            guard self.isIndexingEnabled else { return }
+            let enabled = await MainActor.run { self.isIndexingEnabled }
+            guard enabled else { return }
             _ = await self.syncAllThreads()
         }
     }
@@ -243,31 +279,22 @@ extension SpotlightIndexService: CSSearchableIndexDelegate {
         reindexSearchableItemsWithIdentifiers identifiers: [String],
         acknowledgementHandler: @escaping () -> Void
     ) {
-        Task { @MainActor in
+        Task(priority: .utility) {
             defer { acknowledgementHandler() }
-            guard self.isIndexingEnabled, let container = self.modelContainer else { return }
+            let (enabled, container) = await MainActor.run { (self.isIndexingEnabled, self.modelContainer) }
+            guard enabled, let container else { return }
 
-            let targetIDs = Set(identifiers.compactMap { Self.threadID(from: $0) })
+            let targetIDs = Array(Set(identifiers.compactMap { Self.threadID(from: $0) }))
             guard !targetIDs.isEmpty else { return }
 
-            let targetIDList = Array(targetIDs)
-            let context = ModelContext(container)
-            let descriptor = FetchDescriptor<AgentThread>(
-                predicate: #Predicate<AgentThread> { targetIDList.contains($0.id) }
-            )
-            guard let threads = try? context.fetch(descriptor) else { return }
-
-            let matchedThreads = threads.filter { !$0.messages.isEmpty }
-            let existingIDs = Set(matchedThreads.map { Self.itemIdentifier(for: $0.id) })
+            let indexer = SpotlightSwiftDataIndexer(modelContainer: container)
+            let (items, existingIDs) = await indexer.buildSearchableItems(for: targetIDs)
             let staleIdentifiers = identifiers.filter { !existingIDs.contains($0) }
 
             if !staleIdentifiers.isEmpty {
                 try? await searchableIndex.deleteSearchableItems(withIdentifiers: staleIdentifiers)
             }
-
-            let items = matchedThreads.map { self.makeSearchableItem(from: $0) }
             guard !items.isEmpty else { return }
-
             try? await searchableIndex.indexSearchableItems(items)
         }
     }

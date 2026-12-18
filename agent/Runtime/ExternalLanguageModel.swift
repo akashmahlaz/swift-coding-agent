@@ -267,7 +267,7 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
 
         let repeatedSameCall = callSignatures.count >= 2
             && callSignatures[callSignatures.count - 1] == callSignatures[callSignatures.count - 2]
-        let exceededTurnCap = callSignatures.count >= 8
+        let exceededTurnCap = callSignatures.count >= 25
 
         guard repeatedSameCall || exceededTurnCap else { return nil }
 
