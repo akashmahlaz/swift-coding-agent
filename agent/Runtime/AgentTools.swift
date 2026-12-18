@@ -168,12 +168,12 @@ nonisolated enum AgentToolRegistry {
         return truncated(rawURL, max: 40)
     }
 
-    /// Converts a macOS 27 `Transcript.ToolDefinition` into a standard JSON Schema dictionary
-    /// compatible with OpenAI, Anthropic, and Gemini native function-calling APIs.
+    /// Converts a macOS 27 `Transcript.ToolDefinition` into a clean JSON Schema Draft 7 dictionary
+    /// compatible with OpenAI, Vercel AI Gateway, OpenRouter, Anthropic, and Gemini function calling.
     static func parametersJSONObject(for definition: Transcript.ToolDefinition) -> [String: Any] {
         if let data = try? JSONEncoder().encode(definition.parameters),
            let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            var schema = raw
+            var schema = sanitizeJSONSchema(raw)
             if schema["type"] == nil {
                 schema["type"] = "object"
             }
@@ -186,6 +186,22 @@ nonisolated enum AgentToolRegistry {
             "type": "object",
             "properties": [String: Any](),
         ]
+    }
+
+    private static func sanitizeJSONSchema(_ dict: [String: Any]) -> [String: Any] {
+        var clean: [String: Any] = [:]
+        for (key, value) in dict {
+            // Strip Apple FoundationModels-proprietary keys rejected by strict OpenAI/Gemini gateways
+            if key == "x-order" || key == "title" { continue }
+            if let nested = value as? [String: Any] {
+                clean[key] = sanitizeJSONSchema(nested)
+            } else if let array = value as? [[String: Any]] {
+                clean[key] = array.map { sanitizeJSONSchema($0) }
+            } else {
+                clean[key] = value
+            }
+        }
+        return clean
     }
 }
 

@@ -736,6 +736,7 @@ nonisolated enum ProviderClient {
                     ],
                 ] as [String: Any]
             }
+            body["tool_choice"] = "auto"
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
@@ -773,6 +774,7 @@ nonisolated enum ProviderClient {
         try await validateStreamHTTP(response: response, bytes: bytes)
 
         var activeToolByIndex: [Int: (id: String, name: String)] = [:]
+        var emittedArgsForToolID = Set<String>()
         var thinkParser = InlineThinkTagParser()
 
         for try await line in bytes.lines {
@@ -829,12 +831,20 @@ nonisolated enum ProviderClient {
                         activeToolByIndex[index] = current
                         let argsChunk = fn["arguments"] as? String ?? ""
                         if !current.name.isEmpty && !argsChunk.isEmpty {
+                            emittedArgsForToolID.insert(current.id)
                             continuation.yield(.toolCall(id: current.id, name: current.name, argumentsDelta: argsChunk))
                         }
                     } else {
                         activeToolByIndex[index] = current
                     }
                 }
+            }
+        }
+
+        // Ensure zero-argument tool calls (e.g. get_current_datetime where arguments == "") are still emitted
+        for (_, tool) in activeToolByIndex.sorted(by: { $0.key < $1.key }) {
+            if !tool.name.isEmpty && !emittedArgsForToolID.contains(tool.id) {
+                continuation.yield(.toolCall(id: tool.id, name: tool.name, argumentsDelta: "{}"))
             }
         }
 
