@@ -13,132 +13,130 @@ struct ConversationCanvasView: View {
     let runtime: AgentRuntime
 
     @Environment(\.modelContext) private var modelContext
+    @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @State private var isPinnedToBottom: Bool = true
+    @State private var isUserScrolling: Bool = false
     @State private var isScrollable: Bool = false
     @State private var previewAttachment: StoredAttachment?
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ZStack(alignment: .bottom) {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 28) {
-                        ForEach(thread.sortedMessages) { message in
-                            MessageRowView(
-                                message: message,
-                                liveTrace: runtime.effectiveTrace(for: message),
-                                liveContent: runtime.effectiveContent(for: message),
-                                isGenerating: runtime.isGenerating,
-                                onPreviewAttachment: { att in
-                                    previewAttachment = att
-                                },
-                                onEditAndResend: { updatedText in
-                                    runtime.editAndResend(
-                                        userMessage: message,
-                                        newContent: updatedText,
-                                        in: thread,
-                                        modelContext: modelContext
-                                    )
-                                },
-                                onRegenerate: {
-                                    runtime.regenerate(
-                                        assistantMessage: message,
-                                        in: thread,
-                                        modelContext: modelContext
-                                    )
-                                }
-                            )
-                            .id(message.id)
-                        }
-
-                        Color.clear
-                            .frame(height: 1)
-                            .id("conversation-bottom-anchor")
-                    }
-                    .frame(maxWidth: 680, alignment: .leading)
-                    .padding(.horizontal, 36)
-                    .padding(.top, 60)
-                    .padding(.bottom, 176)
-                    .frame(maxWidth: .infinity)
-                }
-                .scrollEdgeEffectStyle(.soft, for: .vertical)
-                .onScrollGeometryChange(for: ScrollBottomState.self) { geo in
-                    let scrollable = geo.contentSize.height > geo.containerSize.height + 24
-                    let maxY = max(0, geo.contentSize.height - geo.containerSize.height + geo.contentInsets.bottom)
-                    let distanceFromBottom = maxY - geo.contentOffset.y
-                    return ScrollBottomState(
-                        isNearBottom: !scrollable || distanceFromBottom <= 120,
-                        isScrollable: scrollable,
-                        contentHeight: geo.contentSize.height
-                    )
-                } action: { oldState, newState in
-                    let contentGrew = newState.contentHeight > oldState.contentHeight + 0.5
-                    isScrollable = newState.isScrollable
-
-                    // Never let a sudden streaming chunk (tool output, table, code fence) unpin the user.
-                    if contentGrew && isPinnedToBottom {
-                        proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
-                    } else {
-                        isPinnedToBottom = newState.isNearBottom
+        ZStack(alignment: .bottom) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 28) {
+                    ForEach(thread.sortedMessages) { message in
+                        MessageRowView(
+                            message: message,
+                            liveTrace: runtime.effectiveTrace(for: message),
+                            liveContent: runtime.effectiveContent(for: message),
+                            isGenerating: runtime.isGenerating,
+                            onPreviewAttachment: { att in
+                                previewAttachment = att
+                            },
+                            onEditAndResend: { updatedText in
+                                runtime.editAndResend(
+                                    userMessage: message,
+                                    newContent: updatedText,
+                                    in: thread,
+                                    modelContext: modelContext
+                                )
+                            },
+                            onRegenerate: {
+                                runtime.regenerate(
+                                    assistantMessage: message,
+                                    in: thread,
+                                    modelContext: modelContext
+                                )
+                            }
+                        )
+                        .id(message.id)
                     }
                 }
-                .onChange(of: thread.id) { _, _ in
+                .frame(maxWidth: 680, alignment: .leading)
+                .padding(.horizontal, 36)
+                .padding(.top, 60)
+                .padding(.bottom, 176)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollPosition($scrollPosition)
+            .scrollEdgeEffectStyle(.soft, for: .vertical)
+            .onScrollPhaseChange { _, newPhase in
+                switch newPhase {
+                case .tracking, .interacting, .decelerating:
+                    isUserScrolling = true
+                default:
+                    isUserScrolling = false
+                }
+            }
+            .onScrollGeometryChange(for: ScrollBottomState.self) { geo in
+                let totalHeight = geo.contentSize.height + geo.contentInsets.bottom
+                let scrollable = totalHeight > geo.containerSize.height + 24
+                let maxY = max(-geo.contentInsets.top, totalHeight - geo.containerSize.height)
+                let distanceFromBottom = max(0, totalHeight - geo.visibleRect.maxY)
+                return ScrollBottomState(
+                    isNearBottom: !scrollable || distanceFromBottom <= 80,
+                    isScrollable: scrollable,
+                    contentHeight: geo.contentSize.height,
+                    offsetY: geo.contentOffset.y,
+                    maxY: maxY
+                )
+            } action: { oldState, newState in
+                isScrollable = newState.isScrollable
+
+                if isUserScrolling {
+                    // User manually scrolled: unpin when scrolled up, re-pin when back at bottom.
+                    isPinnedToBottom = newState.isNearBottom
+                    return
+                }
+
+                let contentGrew = newState.contentHeight > oldState.contentHeight + 0.5
+                if contentGrew && isPinnedToBottom && newState.maxY > newState.offsetY + 1 {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        scrollPosition.scrollTo(y: newState.maxY)
+                    }
+                } else if !contentGrew {
+                    isPinnedToBottom = newState.isNearBottom
+                }
+            }
+            .onChange(of: thread.id) { _, _ in
+                isPinnedToBottom = true
+                isUserScrolling = false
+                scrollPosition.scrollTo(edge: .bottom)
+            }
+            .onChange(of: thread.messages.count) { _, _ in
+                isPinnedToBottom = true
+                isUserScrolling = false
+                withAnimation(.easeOut(duration: 0.2)) {
+                    scrollPosition.scrollTo(edge: .bottom)
+                }
+            }
+
+            if isScrollable && !isPinnedToBottom && !thread.sortedMessages.isEmpty {
+                Button {
                     isPinnedToBottom = true
-                    scrollToBottom(proxy: proxy, animated: false)
-                }
-                .onChange(of: thread.messages.count) { _, _ in
-                    isPinnedToBottom = true
-                    scrollToBottom(proxy: proxy, animated: true)
-                }
-                .onChange(of: runtime.streamingDisplayText) { _, _ in
-                    guard isPinnedToBottom, runtime.isGenerating else { return }
-                    proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
-                }
-                .onChange(of: runtime.streamingTrace?.orderedParts.count) { _, _ in
-                    guard isPinnedToBottom, runtime.isGenerating else { return }
-                    proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
-                }
-                .onChange(of: runtime.streamingTrace?.steps.count) { _, _ in
-                    guard isPinnedToBottom, runtime.isGenerating else { return }
-                    proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
-                }
-                .onChange(of: thread.sortedMessages.last?.content) { _, _ in
-                    guard isPinnedToBottom else { return }
-                    proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
-                }
-
-                if isScrollable && !isPinnedToBottom && !thread.sortedMessages.isEmpty {
-                    Button {
-                        isPinnedToBottom = true
-                        scrollToBottom(proxy: proxy, animated: true)
-                    } label: {
-                        Image(systemName: "arrow.down")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 34, height: 34)
-                            .contentShape(Circle())
+                    isUserScrolling = false
+                    withAnimation(.snappy(duration: 0.25)) {
+                        scrollPosition.scrollTo(edge: .bottom)
                     }
-                    .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: Circle())
-                    .padding(.bottom, 128)
-                    .transition(.scale(scale: 0.85).combined(with: .opacity))
-                    .accessibilityLabel("Scroll to bottom")
-                    .help("Jump to latest message")
+                } label: {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 34, height: 34)
+                        .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.interactive(), in: Circle())
+                .padding(.bottom, 128)
+                .transition(.scale(scale: 0.85).combined(with: .opacity))
+                .accessibilityLabel("Scroll to bottom")
+                .help("Jump to latest message")
             }
         }
         .animation(.snappy(duration: 0.2), value: isPinnedToBottom)
         .sheet(item: $previewAttachment) { attachment in
             AttachmentPreviewSheet(attachment: attachment)
-        }
-    }
-
-    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
-        if animated {
-            withAnimation(.easeOut(duration: 0.22)) {
-                proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
-            }
-        } else {
-            proxy.scrollTo("conversation-bottom-anchor", anchor: .bottom)
         }
     }
 }
@@ -147,6 +145,8 @@ private nonisolated struct ScrollBottomState: Equatable, Sendable {
     let isNearBottom: Bool
     let isScrollable: Bool
     let contentHeight: CGFloat
+    let offsetY: CGFloat
+    let maxY: CGFloat
 }
 
 // MARK: - Attachment Quick Preview Lightbox
