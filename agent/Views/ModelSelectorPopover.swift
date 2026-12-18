@@ -7,6 +7,30 @@ import Foundation
 import SwiftData
 import SwiftUI
 
+private enum ProviderChipFilter: Hashable, Identifiable {
+    case all
+    case apple
+    case provider(UUID)
+
+    var id: String {
+        switch self {
+        case .all: return "all"
+        case .apple: return "apple"
+        case .provider(let uuid): return "provider.\(uuid.uuidString)"
+        }
+    }
+}
+
+private struct ProviderChipItem: Identifiable {
+    let filter: ProviderChipFilter
+    let title: String
+    let providerKind: ProviderKind?
+    let logoAssetName: String?
+    let fallbackSymbol: String
+
+    var id: String { filter.id }
+}
+
 private struct ModelSelectorGroup: Identifiable {
     let id: String
     let title: String
@@ -19,17 +43,18 @@ private struct ModelSelectorGroup: Identifiable {
 struct ModelSelectorButton: View {
     @Binding var selectedModelID: String
     @Environment(AgentRuntime.self) private var runtime
-    @Query(sort: \CustomProvider.createdAt, order: .forward) private var customProviders: [CustomProvider]
+    @Query(sort: \CustomProvider.createdAt, order: .reverse) private var customProviders: [CustomProvider]
 
     @State private var isPopoverPresented: Bool = false
     @State private var isHoveringTrigger: Bool = false
 
+    private var readyProviders: [CustomProvider] {
+        customProviders.filter(\.isReadyForUse)
+    }
+
     private var allSelectableModels: [SelectableModel] {
-        var list = [SelectableModel.builtInAppleModels[0]]
-        if AgentRuntime.hasPrivateCloudEntitlement {
-            list.append(SelectableModel.builtInAppleModels[1])
-        }
-        for provider in customProviders where provider.isReadyForUse {
+        var list = SelectableModel.builtInAppleModels
+        for provider in readyProviders {
             list.append(contentsOf: provider.activeSelectableModels)
         }
         return list
@@ -39,10 +64,42 @@ struct ModelSelectorButton: View {
         allSelectableModels.first(where: { $0.id == selectedModelID }) ?? SelectableModel.builtInAppleModels[0]
     }
 
-    private var groups: [ModelSelectorGroup] {
-        var result: [ModelSelectorGroup] = []
+    private var providerChips: [ProviderChipItem] {
+        var chips: [ProviderChipItem] = [
+            ProviderChipItem(
+                filter: .all,
+                title: "All",
+                providerKind: nil,
+                logoAssetName: nil,
+                fallbackSymbol: "square.grid.2x2"
+            ),
+            ProviderChipItem(
+                filter: .apple,
+                title: "Apple",
+                providerKind: .appleOnDevice,
+                logoAssetName: nil,
+                fallbackSymbol: "apple.logo"
+            )
+        ]
 
-        let readyProviders = customProviders.filter(\.isReadyForUse)
+        for provider in readyProviders {
+            guard !provider.activeSelectableModels.isEmpty else { continue }
+            chips.append(
+                ProviderChipItem(
+                    filter: .provider(provider.id),
+                    title: provider.name.isEmpty ? provider.kind.displayName : provider.name,
+                    providerKind: provider.kind,
+                    logoAssetName: provider.resolvedLogoAssetName,
+                    fallbackSymbol: provider.isLocalEndpoint ? "desktopcomputer" : "cpu"
+                )
+            )
+        }
+
+        return chips
+    }
+
+    private var allGroups: [ModelSelectorGroup] {
+        var result: [ModelSelectorGroup] = []
 
         // 1. Starred favorites across all providers (if any)
         let starred = readyProviders
@@ -59,21 +116,17 @@ struct ModelSelectorButton: View {
             ))
         }
 
-        // 2. Built-in Apple Foundation Models
-        var appleModels = [SelectableModel.builtInAppleModels[0]]
-        if AgentRuntime.hasPrivateCloudEntitlement {
-            appleModels.append(SelectableModel.builtInAppleModels[1])
-        }
+        // 2. Built-in Apple Foundation Models (On-Device + Private Cloud with lock state)
         result.append(ModelSelectorGroup(
             id: "apple",
             title: "Apple",
             providerKind: .appleOnDevice,
             logoAssetName: nil,
             fallbackSymbol: "apple.logo",
-            models: appleModels
+            models: SelectableModel.builtInAppleModels
         ))
 
-        // 3. One clean group per connected provider (scales cleanly to 10+ providers & 30+ models)
+        // 3. Connected providers (most recently configured first)
         for provider in readyProviders {
             let models = provider.activeSelectableModels
             guard !models.isEmpty else { continue }
@@ -119,13 +172,15 @@ struct ModelSelectorButton: View {
         .onHover { isHoveringTrigger = $0 }
         .popover(isPresented: $isPopoverPresented, arrowEdge: .bottom) {
             ModelSelectorPopoverContent(
-                groups: groups,
+                chips: providerChips,
+                groups: allGroups,
                 selectedModelID: selectedModelID,
                 onSelect: { model in
+                    guard model.isConfigured else { return }
                     selectedModelID = model.id
                     isPopoverPresented = false
                 },
-                onOpenProvidersSettings: {
+                onAddProvider: {
                     isPopoverPresented = false
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(60))
@@ -139,18 +194,33 @@ struct ModelSelectorButton: View {
 }
 
 private struct ModelSelectorPopoverContent: View {
+    let chips: [ProviderChipItem]
     let groups: [ModelSelectorGroup]
     let selectedModelID: String
     let onSelect: (SelectableModel) -> Void
-    let onOpenProvidersSettings: () -> Void
+    let onAddProvider: () -> Void
 
+    @State private var selectedFilter: ProviderChipFilter = .all
     @State private var searchText: String = ""
     @State private var hoveredID: String?
+    @State private var isHoveringAdd: Bool = false
+    @Namespace private var chipNamespace
 
-    private var filteredGroups: [ModelSelectorGroup] {
+    private var visibleGroups: [ModelSelectorGroup] {
+        let scoped: [ModelSelectorGroup]
+        switch selectedFilter {
+        case .all:
+            scoped = groups
+        case .apple:
+            scoped = groups.filter { $0.id == "apple" }
+        case .provider(let uuid):
+            scoped = groups.filter { $0.id == "provider.\(uuid.uuidString)" }
+        }
+
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return groups }
-        return groups.compactMap { group in
+        guard !query.isEmpty else { return scoped }
+
+        return scoped.compactMap { group in
             let matchesGroup = group.title.localizedCaseInsensitiveContains(query)
             let filtered = matchesGroup
                 ? group.models
@@ -172,7 +242,7 @@ private struct ModelSelectorPopoverContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Native macOS 27 Liquid Glass Capsule search bar
+            // 1. Native macOS 27 Liquid Glass Capsule search bar
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 13, weight: .medium))
@@ -202,10 +272,46 @@ private struct ModelSelectorPopoverContent: View {
             .padding(.top, 12)
             .padding(.bottom, 10)
 
-            // Scrollable provider-grouped model list
+            // 2. Horizontal connected provider chips + pinned right-side "+" add provider button
+            HStack(spacing: 6) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(chips) { chip in
+                            providerChipButton(chip)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                Divider()
+                    .frame(height: 16)
+                    .opacity(0.45)
+
+                Button(action: onAddProvider) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(isHoveringAdd ? .primary : .secondary)
+                        .frame(width: 26, height: 26)
+                        .background(
+                            Circle()
+                                .fill(isHoveringAdd ? Color.primary.opacity(0.09) : Color.primary.opacity(0.045))
+                        )
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .onHover { isHoveringAdd = $0 }
+                .help("Add or manage providers in Settings")
+                .accessibilityLabel("Add provider")
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+
+            Divider().opacity(0.4)
+
+            // 3. Scrollable model list filtered by selected horizontal provider chip
             ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(alignment: .leading, spacing: 12) {
-                    if filteredGroups.isEmpty {
+                LazyVStack(alignment: .leading, spacing: 10) {
+                    if visibleGroups.isEmpty {
                         VStack(spacing: 6) {
                             Image(systemName: "sparkle.magnifyingglass")
                                 .font(.system(size: 18, weight: .regular))
@@ -215,33 +321,35 @@ private struct ModelSelectorPopoverContent: View {
                                 .foregroundStyle(.secondary)
                         }
                         .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.vertical, 24)
+                        .padding(.vertical, 28)
                     } else {
-                        ForEach(filteredGroups) { group in
+                        ForEach(visibleGroups) { group in
                             VStack(alignment: .leading, spacing: 3) {
-                                // Clean section header
-                                HStack(spacing: 6) {
-                                    if let kind = group.providerKind {
-                                        ProviderLogoView(
-                                            kind: kind,
-                                            logoAssetName: group.logoAssetName,
-                                            fallbackSymbol: group.fallbackSymbol,
-                                            size: 11.5
-                                        )
-                                    } else {
-                                        Image(systemName: "star.fill")
-                                            .font(.system(size: 10))
-                                            .symbolRenderingMode(.hierarchical)
-                                            .foregroundStyle(.orange)
-                                    }
+                                // Show section headers when viewing "All" (skip redundant header when filtered to 1 provider)
+                                if selectedFilter == .all {
+                                    HStack(spacing: 6) {
+                                        if let kind = group.providerKind {
+                                            ProviderLogoView(
+                                                kind: kind,
+                                                logoAssetName: group.logoAssetName,
+                                                fallbackSymbol: group.fallbackSymbol,
+                                                size: 11.5
+                                            )
+                                        } else {
+                                            Image(systemName: "star.fill")
+                                                .font(.system(size: 10))
+                                                .symbolRenderingMode(.hierarchical)
+                                                .foregroundStyle(.orange)
+                                        }
 
-                                    Text(group.title)
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundStyle(.secondary)
+                                        Text(group.title)
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .padding(.top, 4)
+                                    .padding(.bottom, 2)
                                 }
-                                .padding(.horizontal, 10)
-                                .padding(.top, 2)
-                                .padding(.bottom, 2)
 
                                 ForEach(group.models) { model in
                                     modelRow(model, groupID: group.id)
@@ -251,71 +359,86 @@ private struct ModelSelectorPopoverContent: View {
                     }
                 }
                 .padding(.horizontal, 8)
-                .padding(.bottom, 8)
+                .padding(.vertical, 8)
             }
             .scrollEdgeEffectStyle(.soft, for: .vertical)
             .frame(maxHeight: 340)
-
-            Divider().opacity(0.4)
-
-            // Single clean footer action to manage providers
-            Button(action: onOpenProvidersSettings) {
-                HStack(spacing: 9) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 18)
-
-                    Text("Manage providers…")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.primary)
-
-                    Spacer()
-
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(.tertiary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(hoveredID == "manage-providers" ? Color.primary.opacity(0.06) : Color.clear)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .onHover { hoveredID = $0 ? "manage-providers" : (hoveredID == "manage-providers" ? nil : hoveredID) }
-            .padding(6)
         }
-        .frame(width: 324)
+        .frame(width: 346)
+    }
+
+    private func providerChipButton(_ chip: ProviderChipItem) -> some View {
+        let isSelected = selectedFilter == chip.filter
+        return Button {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                selectedFilter = chip.filter
+            }
+        } label: {
+            HStack(spacing: 5) {
+                if let kind = chip.providerKind {
+                    ProviderLogoView(
+                        kind: kind,
+                        logoAssetName: chip.logoAssetName,
+                        fallbackSymbol: chip.fallbackSymbol,
+                        size: 11.5
+                    )
+                }
+
+                Text(chip.title)
+                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? .primary : .secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background {
+                if isSelected {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.11))
+                        .matchedGeometryEffect(id: "active-provider-chip", in: chipNamespace)
+                } else {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.045))
+                }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
     }
 
     private func modelRow(_ model: SelectableModel, groupID: String) -> some View {
         let rowKey = "\(groupID)::\(model.id)"
         let isSelected = model.id == selectedModelID
+        let isLocked = !model.isConfigured
 
         return Button {
-            onSelect(model)
+            if !isLocked {
+                onSelect(model)
+            }
         } label: {
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(model.title)
                         .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(isLocked ? .secondary : .primary)
                         .lineLimit(1)
 
                     if groupID == "favorites" || model.providerKind.isBuiltInApple {
                         Text(model.subtitle)
                             .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(isLocked ? .tertiary : .secondary)
                             .lineLimit(1)
                     }
                 }
 
                 Spacer(minLength: 8)
 
-                if let badge = model.tierBadge, !isSelected {
+                if isLocked {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(.secondary)
+                } else if let badge = model.tierBadge, !isSelected {
                     Text(badge)
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(.secondary)
@@ -324,7 +447,7 @@ private struct ModelSelectorPopoverContent: View {
                         .background(Capsule().fill(Color.primary.opacity(0.06)))
                 }
 
-                if isSelected {
+                if isSelected && !isLocked {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 15, weight: .medium))
                         .symbolRenderingMode(.hierarchical)
@@ -337,14 +460,17 @@ private struct ModelSelectorPopoverContent: View {
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(
-                        isSelected
+                        isSelected && !isLocked
                             ? Color.primary.opacity(0.07)
-                            : (hoveredID == rowKey ? Color.primary.opacity(0.05) : Color.clear)
+                            : (!isLocked && hoveredID == rowKey ? Color.primary.opacity(0.05) : Color.clear)
                     )
             )
+            .opacity(isLocked ? 0.72 : 1.0)
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
+        .disabled(isLocked)
+        .help(isLocked ? "Requires Apple Private Cloud Compute entitlement" : model.title)
         .onHover { hovering in
             hoveredID = hovering ? rowKey : (hoveredID == rowKey ? nil : hoveredID)
         }
