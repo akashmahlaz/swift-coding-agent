@@ -90,10 +90,10 @@ struct SettingsView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(Color(nsColor: .windowBackgroundColor))
+            .background(Color(nsColor: .underPageBackgroundColor))
         }
         .frame(width: 860, height: 600)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(Color(nsColor: .underPageBackgroundColor))
         .onAppear {
             if let initial = SettingsPaneID(rawValue: runtime.settingsSelectedTab) {
                 selectedPane = initial

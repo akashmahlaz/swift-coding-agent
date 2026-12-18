@@ -32,20 +32,25 @@ struct MenuBarQuickAgentView: View {
                     .foregroundStyle(.secondary)
             }
 
-            HStack(spacing: 8) {
-                TextField("Quick prompt…", text: $quickPrompt)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.system(size: 13))
-                    .onSubmit(runQuickPrompt)
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    TextField("Quick prompt…", text: $quickPrompt)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                        .onSubmit(runQuickPrompt)
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
+                        .glassEffect(.regular.interactive(), in: Capsule())
 
-                Button(action: runQuickPrompt) {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .frame(width: 22, height: 22)
+                    Button(action: runQuickPrompt) {
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(.glassProminent)
+                    .buttonBorderShape(.circle)
+                    .disabled(!canSend)
                 }
-                .buttonStyle(.glassProminent)
-                .buttonBorderShape(.circle)
-                .disabled(!canSend)
             }
 
             if let latest = threads.first {
