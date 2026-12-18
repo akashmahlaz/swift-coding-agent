@@ -155,7 +155,7 @@ struct FloatingCommandDock: View {
         .padding(.horizontal, 16)
         .padding(.top, attachments.isEmpty ? 15 : 13)
         .padding(.bottom, 12)
-        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .glassEffect(.clear.interactive(), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay {
             if isDropTargeted {
                 RoundedRectangle(cornerRadius: 26, style: .continuous)
@@ -516,6 +516,6 @@ struct FloatingCommandDock: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .glassEffect(.clear.interactive(), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
