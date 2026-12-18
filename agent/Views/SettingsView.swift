@@ -53,6 +53,7 @@ enum SettingsPaneID: String, CaseIterable, Identifiable {
 /// Native macOS 27 Settings scene window (`⌘,`) with searchable left rail and detail panes.
 struct SettingsView: View {
     @Environment(AgentRuntime.self) private var runtime
+    @Environment(\.openURL) private var openURL
 
     @State private var selectedPane: SettingsPaneID = .providers
     @State private var searchText: String = ""
@@ -182,7 +183,7 @@ struct SettingsView: View {
             // Quiet bottom utility link
             Button {
                 let url = URL(fileURLWithPath: "/System/Applications/Utilities/Keychain Access.app")
-                NSWorkspace.shared.open(url)
+                openURL(url)
             } label: {
                 HStack {
                     Text("Keychain Access")

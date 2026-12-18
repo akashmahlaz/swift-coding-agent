@@ -154,33 +154,13 @@ struct FloatingCommandDock: View {
         .padding(.top, attachments.isEmpty ? 15 : 13)
         .padding(.bottom, 12)
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(
-                    isDropTargeted
-                        ? AnyShapeStyle(Color.accentColor.opacity(0.85))
-                        : AnyShapeStyle(
-                            LinearGradient(
-                                colors: [
-                                    Color.white.opacity(colorScheme == .dark ? 0.16 : 0.45),
-                                    Color.white.opacity(colorScheme == .dark ? 0.04 : 0.12)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        ),
-                    lineWidth: isDropTargeted ? 1.5 : 0.6
-                )
-                .allowsHitTesting(false)
-        )
-        .shadow(
-            color: isDropTargeted
-                ? Color.accentColor.opacity(0.22)
-                : Color.black.opacity(colorScheme == .dark ? (isHeroCentered ? 0.42 : 0.28) : (isHeroCentered ? 0.08 : 0.05)),
-            radius: isHeroCentered ? 28 : 14,
-            x: 0,
-            y: isHeroCentered ? 10 : 4
-        )
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 26, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.85), lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+        }
         .onDrop(of: [.image, .fileURL], isTargeted: $isDropTargeted) { providers in
             handleDroppedProviders(providers)
         }
@@ -464,13 +444,11 @@ struct FloatingCommandDock: View {
             Button(action: onStop) {
                 Image(systemName: "stop.fill")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.primary)
                     .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
-                    .frame(width: 32, height: 32)
-                    .background(Circle().fill(Color.primary.opacity(0.11)))
-                    .contentShape(Circle())
+                    .frame(width: 24, height: 24)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
             .accessibilityLabel("Stop generating")
             .help("Stop generating")
         } else if canSend {
@@ -480,13 +458,11 @@ struct FloatingCommandDock: View {
             } label: {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.white)
                     .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
-                    .frame(width: 32, height: 32)
-                    .background(Circle().fill(Color.accentColor))
-                    .contentShape(Circle())
+                    .frame(width: 24, height: 24)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.glassProminent)
+            .buttonBorderShape(.circle)
             .keyboardShortcut(.return, modifiers: [.command])
             .accessibilityLabel("Send message")
             .help("Send (⌘Return)")
@@ -494,12 +470,10 @@ struct FloatingCommandDock: View {
             Button(action: {}) {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.secondary.opacity(0.5))
-                    .frame(width: 32, height: 32)
-                    .background(Circle().fill(Color.primary.opacity(0.07)))
-                    .contentShape(Circle())
+                    .frame(width: 24, height: 24)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.glass)
+            .buttonBorderShape(.circle)
             .disabled(true)
             .accessibilityLabel("Send message")
         }

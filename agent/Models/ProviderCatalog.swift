@@ -398,18 +398,24 @@ nonisolated enum ProviderCatalog {
         return orderedIDs.compactMap { byID[$0] }
     }
 
+    private nonisolated struct ModelsDevProviderDTO: Decodable {
+        let name: String?
+        let api: String?
+        let models: [String: ModelsDevEmptyModelDTO]?
+    }
+
+    private nonisolated struct ModelsDevEmptyModelDTO: Decodable {}
+
     nonisolated static func parseModelsDevJSON(_ data: Data) -> [ProviderCatalogEntry] {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard let root = try? JSONDecoder().decode([String: ModelsDevProviderDTO].self, from: data) else {
             return []
         }
 
         var result: [ProviderCatalogEntry] = []
-        for (pid, value) in root {
-            guard let dict = value as? [String: Any] else { continue }
-            let name = (dict["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? pid
-            let apiURL = (dict["api"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let modelsDict = dict["models"] as? [String: Any] ?? [:]
-            let modelIDs = Array(modelsDict.keys).sorted()
+        for (pid, dto) in root {
+            let name = dto.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? pid
+            let apiURL = dto.api?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let modelIDs = Array((dto.models ?? [:]).keys).sorted()
             let count = modelIDs.count
 
             let kind: ProviderKind

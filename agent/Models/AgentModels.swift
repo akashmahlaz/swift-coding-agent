@@ -575,10 +575,10 @@ final class AgentMessage {
     var profileName: String?
 
     @Attribute(.externalStorage)
-    var attachmentsData: Data = Data()
+    var attachments: [StoredAttachment] = []
 
     @Attribute(.externalStorage)
-    var traceData: Data = Data()
+    var executionTrace: ExecutionTrace? = nil
 
     var thread: AgentThread?
 
@@ -588,26 +588,6 @@ final class AgentMessage {
     var role: MessageRole {
         get { MessageRole(rawValue: roleRawValue) ?? .assistant }
         set { roleRawValue = newValue.rawValue }
-    }
-
-    var attachments: [StoredAttachment] {
-        get {
-            guard !attachmentsData.isEmpty else { return [] }
-            return (try? JSONDecoder().decode([StoredAttachment].self, from: attachmentsData)) ?? []
-        }
-        set {
-            attachmentsData = (try? JSONEncoder().encode(newValue)) ?? Data()
-        }
-    }
-
-    var executionTrace: ExecutionTrace? {
-        get {
-            guard !traceData.isEmpty else { return nil }
-            return try? JSONDecoder().decode(ExecutionTrace.self, from: traceData)
-        }
-        set {
-            traceData = newValue.flatMap { try? JSONEncoder().encode($0) } ?? Data()
-        }
     }
 
     var sortedToolEvents: [ToolExecutionEvent] {
@@ -629,7 +609,8 @@ final class AgentMessage {
         self.isStreaming = isStreaming
         self.latencyMs = nil
         self.profileName = profileName
-        self.attachmentsData = (try? JSONEncoder().encode(attachments)) ?? Data()
+        self.attachments = attachments
+        self.executionTrace = nil
         self.thread = thread
         self.toolEvents = []
     }

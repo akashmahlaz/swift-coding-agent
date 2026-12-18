@@ -408,11 +408,7 @@ private struct MessageRowView: View {
                     }
                     .padding(.horizontal, 4)
                     .padding(.vertical, 2)
-                    .background(.regularMaterial, in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-                    )
+                    .glassEffect(.regular, in: .capsule)
                     .opacity(isHovered || copied || isTelemetryPopoverPresented ? 1 : 0)
                     .animation(.easeInOut(duration: 0.16), value: isHovered)
                 }
@@ -469,11 +465,7 @@ private struct MessageRowView: View {
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
-        .background(.regularMaterial, in: Capsule())
-        .overlay(
-            Capsule()
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-        )
+        .glassEffect(.regular, in: .capsule)
         .opacity(isHovered || copied ? 1 : 0)
         .animation(.easeInOut(duration: 0.16), value: isHovered)
     }
@@ -490,30 +482,26 @@ private struct MessageRowView: View {
                     commitInlineEdit()
                 }
 
-            HStack(spacing: 8) {
-                Button("Cancel") {
-                    withAnimation(.snappy(duration: 0.18)) {
-                        isEditing = false
+            GlassEffectContainer(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button("Cancel") {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            isEditing = false
+                        }
                     }
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(Color.primary.opacity(0.07)))
-                .keyboardShortcut(.cancelAction)
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
+                    .keyboardShortcut(.cancelAction)
 
-                Button("Send") {
-                    commitInlineEdit()
+                    Button("Send") {
+                        commitInlineEdit()
+                    }
+                    .buttonStyle(.glassProminent)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
+                    .disabled(editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && message.attachments.isEmpty)
                 }
-                .buttonStyle(.plain)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(Capsule().fill(Color.accentColor))
-                .disabled(editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && message.attachments.isEmpty)
             }
         }
         .padding(.horizontal, 16)

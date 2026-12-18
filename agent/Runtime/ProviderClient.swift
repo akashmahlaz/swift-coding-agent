@@ -469,57 +469,61 @@ nonisolated enum ProviderClient {
         var outputTokens = 0
         var reasoningChars = 0
 
+        let decoder = JSONDecoder()
         for try await line in bytes.lines {
             if Task.isCancelled { break }
             guard line.hasPrefix("data:") else { continue }
             let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
             guard let data = jsonStr.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let type = obj["type"] as? String else { continue }
+                  let event = try? decoder.decode(AnthropicSSEEventDTO.self, from: data) else { continue }
 
-            if type == "message_start",
-               let msg = obj["message"] as? [String: Any],
-               let usage = msg["usage"] as? [String: Any] {
-                inputTokens = usage["input_tokens"] as? Int ?? inputTokens
-                cachedInputTokens = usage["cache_read_input_tokens"] as? Int ?? cachedInputTokens
-                continuation.yield(.usage(input: inputTokens, cachedInput: cachedInputTokens, output: outputTokens, reasoning: reasoningChars / 4))
-            } else if type == "message_delta",
-                      let usage = obj["usage"] as? [String: Any] {
-                outputTokens = usage["output_tokens"] as? Int ?? outputTokens
-                continuation.yield(.usage(input: inputTokens, cachedInput: cachedInputTokens, output: outputTokens, reasoning: reasoningChars / 4))
-            } else if type == "content_block_start",
-                      let index = obj["index"] as? Int,
-                      let block = obj["content_block"] as? [String: Any],
-                      (block["type"] as? String) == "tool_use",
-                      let id = block["id"] as? String,
-                      let name = block["name"] as? String {
-                activeToolByBlockIndex[index] = (id, name)
-            } else if type == "content_block_delta",
-                      let delta = obj["delta"] as? [String: Any] {
-                let deltaType = delta["type"] as? String
-                if deltaType == "thinking_delta", let thinking = delta["thinking"] as? String, !thinking.isEmpty {
+            switch event.type {
+            case "message_start":
+                if let usage = event.message?.usage {
+                    inputTokens = usage.input_tokens ?? inputTokens
+                    cachedInputTokens = usage.cache_read_input_tokens ?? cachedInputTokens
+                    continuation.yield(.usage(input: inputTokens, cachedInput: cachedInputTokens, output: outputTokens, reasoning: reasoningChars / 4))
+                }
+            case "message_delta":
+                if let usage = event.usage {
+                    outputTokens = usage.output_tokens ?? outputTokens
+                    continuation.yield(.usage(input: inputTokens, cachedInput: cachedInputTokens, output: outputTokens, reasoning: reasoningChars / 4))
+                }
+            case "content_block_start":
+                if let index = event.index,
+                   let block = event.content_block,
+                   block.type == "tool_use",
+                   let id = block.id,
+                   let name = block.name {
+                    activeToolByBlockIndex[index] = (id, name)
+                }
+            case "content_block_delta":
+                guard let delta = event.delta else { continue }
+                if delta.type == "thinking_delta", let thinking = delta.thinking, !thinking.isEmpty {
                     reasoningChars += thinking.count
                     continuation.yield(.reasoning(thinking))
-                } else if let text = delta["text"] as? String {
+                } else if let text = delta.text {
                     continuation.yield(.text(text))
-                } else if deltaType == "input_json_delta",
-                          let partialJSON = delta["partial_json"] as? String,
-                          let index = obj["index"] as? Int,
-                          let active = activeToolByBlockIndex[index] {
-                    if !partialJSON.isEmpty {
-                        emittedArgsForBlockIndex.insert(index)
-                        continuation.yield(.toolCall(id: active.id, name: active.name, argumentsDelta: partialJSON))
-                    }
+                } else if delta.type == "input_json_delta",
+                          let partialJSON = delta.partial_json,
+                          let index = event.index,
+                          let active = activeToolByBlockIndex[index],
+                          !partialJSON.isEmpty {
+                    emittedArgsForBlockIndex.insert(index)
+                    continuation.yield(.toolCall(id: active.id, name: active.name, argumentsDelta: partialJSON))
                 }
-            } else if type == "content_block_stop",
-                      let index = obj["index"] as? Int {
-                if let active = activeToolByBlockIndex.removeValue(forKey: index),
+            case "content_block_stop":
+                if let index = event.index,
+                   let active = activeToolByBlockIndex.removeValue(forKey: index),
                    !emittedArgsForBlockIndex.contains(index) {
                     continuation.yield(.toolCall(id: active.id, name: active.name, argumentsDelta: "{}"))
                 }
-            } else if type == "message_stop" {
+            case "message_stop":
+                break
+            default:
                 break
             }
+            if event.type == "message_stop" { break }
         }
     }
 
@@ -805,6 +809,7 @@ nonisolated enum ProviderClient {
         var emittedArgsForToolID = Set<String>()
         var thinkParser = InlineThinkTagParser()
 
+        let decoder = JSONDecoder()
         for try await line in bytes.lines {
             if Task.isCancelled { break }
             guard line.hasPrefix("data:") else { continue }
@@ -812,30 +817,26 @@ nonisolated enum ProviderClient {
             if jsonStr == "[DONE]" { break }
 
             guard let data = jsonStr.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                  let chunk = try? decoder.decode(OpenAISSEChunkDTO.self, from: data) else { continue }
 
-            if let usage = obj["usage"] as? [String: Any] {
-                let promptTokens = usage["prompt_tokens"] as? Int ?? 0
-                let completionTokens = usage["completion_tokens"] as? Int ?? 0
-                let promptDetails = usage["prompt_tokens_details"] as? [String: Any]
-                let completionDetails = usage["completion_tokens_details"] as? [String: Any]
-                let cached = promptDetails?["cached_tokens"] as? Int ?? 0
-                let reasoning = completionDetails?["reasoning_tokens"] as? Int ?? 0
+            if let usage = chunk.usage {
+                let promptTokens = usage.prompt_tokens ?? 0
+                let completionTokens = usage.completion_tokens ?? 0
+                let cached = usage.prompt_tokens_details?.cached_tokens ?? 0
+                let reasoning = usage.completion_tokens_details?.reasoning_tokens ?? 0
                 if promptTokens > 0 || completionTokens > 0 {
                     continuation.yield(.usage(input: promptTokens, cachedInput: cached, output: completionTokens, reasoning: reasoning))
                 }
             }
 
-            guard let choices = obj["choices"] as? [[String: Any]],
-                  let delta = choices.first?["delta"] as? [String: Any] else { continue }
+            guard let delta = chunk.choices?.first?.delta else { continue }
 
             // Native reasoning_content / reasoning fields (DeepSeek, OpenRouter, Ollama, Qwen, xAI)
-            if let reasoning = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String),
-               !reasoning.isEmpty {
+            if let reasoning = delta.reasoning_content ?? delta.reasoning, !reasoning.isEmpty {
                 continuation.yield(.reasoning(reasoning))
             }
 
-            if let content = delta["content"] as? String, !content.isEmpty {
+            if let content = delta.content, !content.isEmpty {
                 let parsed = thinkParser.push(content)
                 if !parsed.reasoning.isEmpty {
                     continuation.yield(.reasoning(parsed.reasoning))
@@ -845,19 +846,19 @@ nonisolated enum ProviderClient {
                 }
             }
 
-            if let toolCallDeltas = delta["tool_calls"] as? [[String: Any]] {
+            if let toolCallDeltas = delta.tool_calls {
                 for tc in toolCallDeltas {
-                    let index = tc["index"] as? Int ?? 0
+                    let index = tc.index ?? 0
                     var current = activeToolByIndex[index] ?? (id: UUID().uuidString, name: "")
-                    if let id = tc["id"] as? String, !id.isEmpty {
+                    if let id = tc.id, !id.isEmpty {
                         current.id = id
                     }
-                    if let fn = tc["function"] as? [String: Any] {
-                        if let name = fn["name"] as? String, !name.isEmpty {
+                    if let fn = tc.function {
+                        if let name = fn.name, !name.isEmpty {
                             current.name = name
                         }
                         activeToolByIndex[index] = current
-                        let argsChunk = fn["arguments"] as? String ?? ""
+                        let argsChunk = fn.arguments ?? ""
                         if !current.name.isEmpty && !argsChunk.isEmpty {
                             emittedArgsForToolID.insert(current.id)
                             continuation.yield(.toolCall(id: current.id, name: current.name, argumentsDelta: argsChunk))
@@ -908,19 +909,88 @@ nonisolated enum ProviderClient {
     }
 
     private static func parseOpenAIOrAnthropicModels(from data: Data) -> [String] {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = obj["data"] as? [[String: Any]] else { return [] }
-        return list.compactMap { $0["id"] as? String }.sorted()
+        guard let response = try? JSONDecoder().decode(ModelListResponseDTO.self, from: data) else { return [] }
+        return response.data.map(\.id).sorted()
     }
 
     private static func parseGeminiModels(from data: Data) -> [String] {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let list = obj["models"] as? [[String: Any]] else { return [] }
-        return list.compactMap { entry -> String? in
-            guard let name = entry["name"] as? String else { return nil }
-            let methods = entry["supportedGenerationMethods"] as? [String] ?? []
+        guard let response = try? JSONDecoder().decode(GeminiModelListResponseDTO.self, from: data) else { return [] }
+        return response.models.compactMap { entry -> String? in
+            let methods = entry.supportedGenerationMethods ?? []
             guard methods.isEmpty || methods.contains("generateContent") else { return nil }
-            return name.hasPrefix("models/") ? String(name.dropFirst(7)) : name
+            return entry.name.hasPrefix("models/") ? String(entry.name.dropFirst(7)) : entry.name
         }.sorted()
     }
+}
+
+// MARK: - Strongly-Typed Codable DTOs for Provider Discovery & SSE Streaming
+
+private nonisolated struct ModelListResponseDTO: Decodable {
+    struct Item: Decodable { let id: String }
+    let data: [Item]
+}
+
+private nonisolated struct GeminiModelListResponseDTO: Decodable {
+    struct Item: Decodable {
+        let name: String
+        let supportedGenerationMethods: [String]?
+    }
+    let models: [Item]
+}
+
+private nonisolated struct AnthropicSSEEventDTO: Decodable {
+    struct Message: Decodable { let usage: Usage? }
+    struct Usage: Decodable {
+        let input_tokens: Int?
+        let cache_read_input_tokens: Int?
+        let output_tokens: Int?
+    }
+    struct ContentBlock: Decodable {
+        let type: String?
+        let id: String?
+        let name: String?
+    }
+    struct Delta: Decodable {
+        let type: String?
+        let text: String?
+        let thinking: String?
+        let partial_json: String?
+    }
+    let type: String
+    let index: Int?
+    let message: Message?
+    let usage: Usage?
+    let content_block: ContentBlock?
+    let delta: Delta?
+}
+
+private nonisolated struct OpenAISSEChunkDTO: Decodable {
+    struct Usage: Decodable {
+        struct PromptDetails: Decodable { let cached_tokens: Int? }
+        struct CompletionDetails: Decodable { let reasoning_tokens: Int? }
+        let prompt_tokens: Int?
+        let completion_tokens: Int?
+        let prompt_tokens_details: PromptDetails?
+        let completion_tokens_details: CompletionDetails?
+    }
+    struct Choice: Decodable {
+        struct Delta: Decodable {
+            struct ToolCall: Decodable {
+                struct Function: Decodable {
+                    let name: String?
+                    let arguments: String?
+                }
+                let index: Int?
+                let id: String?
+                let function: Function?
+            }
+            let content: String?
+            let reasoning: String?
+            let reasoning_content: String?
+            let tool_calls: [ToolCall]?
+        }
+        let delta: Delta?
+    }
+    let usage: Usage?
+    let choices: [Choice]?
 }

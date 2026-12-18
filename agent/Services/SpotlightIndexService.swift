@@ -110,11 +110,7 @@ final class SpotlightIndexService: NSObject {
     @discardableResult
     func rebuildIndex() async -> Int {
         guard let searchableIndex, isIndexingEnabled else { return 0 }
-        await withCheckedContinuation { continuation in
-            searchableIndex.deleteSearchableItems(withDomainIdentifiers: [Self.domainIdentifier]) { _ in
-                continuation.resume()
-            }
-        }
+        try? await searchableIndex.deleteSearchableItems(withDomainIdentifiers: [Self.domainIdentifier])
         return await syncAllThreads()
     }
 
@@ -134,11 +130,7 @@ final class SpotlightIndexService: NSObject {
 
         guard !items.isEmpty else { return 0 }
 
-        await withCheckedContinuation { continuation in
-            searchableIndex.indexSearchableItems(items) { _ in
-                continuation.resume()
-            }
-        }
+        try? await searchableIndex.indexSearchableItems(items)
         return items.count
     }
 
@@ -270,21 +262,13 @@ extension SpotlightIndexService: CSSearchableIndexDelegate {
             let staleIdentifiers = identifiers.filter { !existingIDs.contains($0) }
 
             if !staleIdentifiers.isEmpty {
-                await withCheckedContinuation { continuation in
-                    searchableIndex.deleteSearchableItems(withIdentifiers: staleIdentifiers) { _ in
-                        continuation.resume()
-                    }
-                }
+                try? await searchableIndex.deleteSearchableItems(withIdentifiers: staleIdentifiers)
             }
 
             let items = matchedThreads.map { self.makeSearchableItem(from: $0) }
             guard !items.isEmpty else { return }
 
-            await withCheckedContinuation { continuation in
-                searchableIndex.indexSearchableItems(items) { _ in
-                    continuation.resume()
-                }
-            }
+            try? await searchableIndex.indexSearchableItems(items)
         }
     }
 }

@@ -319,39 +319,19 @@ struct ThinkingRunView: View {
 
             Group {
                 if shouldBoundLiveStream {
-                    ScrollViewReader { proxy in
-                        ScrollView(.vertical) {
-                            VStack(alignment: .leading, spacing: 0) {
-                                formattedReasoningText(text)
-                                    .font(.system(size: 12.5, weight: .regular))
-                                    .italic()
-                                    .lineSpacing(3.5)
-                                    .foregroundStyle(.secondary.opacity(0.92))
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                                Color.clear
-                                    .frame(height: 1)
-                                    .id("reasoning-bottom")
-                            }
-                        }
-                        .scrollIndicators(.hidden)
-                        .frame(maxHeight: 168)
-                        .mask(
-                            VStack(spacing: 0) {
-                                Color.black
-                                LinearGradient(
-                                    colors: [.black, .clear],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                                .frame(height: 22)
-                            }
-                        )
-                        .onChange(of: text.count) { _, _ in
-                            proxy.scrollTo("reasoning-bottom", anchor: .bottom)
-                        }
+                    ScrollView(.vertical) {
+                        formattedReasoningText(text)
+                            .font(.system(size: 12.5, weight: .regular))
+                            .italic()
+                            .lineSpacing(3.5)
+                            .foregroundStyle(.secondary.opacity(0.92))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .defaultScrollAnchor(.bottom, for: .sizeChanges)
+                    .scrollEdgeEffectStyle(.soft, for: .vertical)
+                    .scrollIndicators(.hidden)
+                    .frame(maxHeight: 168)
                 } else {
                     formattedReasoningText(text)
                         .font(.system(size: 12.5, weight: .regular))

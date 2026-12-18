@@ -382,16 +382,10 @@ private struct MarkdownTableView: View {
                             .font(.system(size: 10.5, weight: .medium))
                     }
                 }
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5)
-                )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.glass)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
             .padding(6)
             .opacity(isHovered || copied ? 1 : 0)
             .animation(.easeInOut(duration: 0.15), value: isHovered)
