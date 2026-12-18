@@ -63,7 +63,7 @@ final class ChatGPTAuthService {
     private static let accessTokenAccount = "chatgpt.siwc.access_token"
     private static let refreshTokenAccount = "chatgpt.siwc.refresh_token"
     private static let idTokenAccount = "chatgpt.siwc.id_token"
-    static let chatGPTProviderName = "ChatGPT Plan"
+    nonisolated static let chatGPTProviderName = "ChatGPT Plan"
 
     private static var resourceURI: String {
         var components = URLComponents()
@@ -370,9 +370,8 @@ final class ChatGPTAuthService {
             provider.baseURL = Self.resourceURI
             provider.isEnabled = true
             provider.discoveredModels = models
-            if provider.enabledModels.isEmpty {
-                provider.enabledModels = Array(models.prefix(8))
-            }
+            let validEnabled = provider.enabledModels.filter { models.contains($0) }
+            provider.enabledModels = validEnabled.isEmpty ? Array(models.prefix(8)) : validEnabled
             if provider.modelIdentifier.isEmpty || !models.contains(provider.modelIdentifier) {
                 provider.modelIdentifier = models.first ?? "gpt-5"
             }

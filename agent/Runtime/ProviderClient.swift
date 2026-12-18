@@ -323,6 +323,16 @@ nonisolated enum ProviderClient {
                             toolCallingMode: toolCallingMode,
                             continuation: continuation
                         )
+                    case .openAI where providerName == ChatGPTAuthService.chatGPTProviderName:
+                        try await streamOpenAIResponses(
+                            baseURL: cleanBase,
+                            modelID: modelID,
+                            apiKey: trimmedKey,
+                            history: history,
+                            tools: tools,
+                            toolCallingMode: toolCallingMode,
+                            continuation: continuation
+                        )
                     case .openAI, .custom:
                         try await streamOpenAICompatible(
                             baseURL: cleanBase,
@@ -920,6 +930,219 @@ nonisolated enum ProviderClient {
         }
     }
 
+    // MARK: - OpenAI Responses API SSE (Required for Sign in with ChatGPT / SIWC)
+
+    private static func streamOpenAIResponses(
+        baseURL: String,
+        modelID: String,
+        apiKey: String,
+        history: [ChatTurn],
+        tools: [ProviderToolDefinition],
+        toolCallingMode: ProviderToolCallingMode,
+        continuation: AsyncThrowingStream<ProviderStreamEvent, Error>.Continuation
+    ) async throws {
+        guard let url = URL(string: "\(baseURL)/responses") else { throw ProviderClientError.invalidURL }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        if !apiKey.isEmpty {
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+
+        var inputItems: [[String: Any]] = []
+        for turn in history {
+            if turn.role == "tool" {
+                inputItems.append([
+                    "type": "function_call_output",
+                    "call_id": turn.toolCallID ?? UUID().uuidString,
+                    "output": turn.content,
+                ])
+                continue
+            }
+            if !turn.toolCalls.isEmpty {
+                if !turn.content.isEmpty {
+                    inputItems.append([
+                        "role": "assistant",
+                        "content": turn.content,
+                    ])
+                }
+                for call in turn.toolCalls {
+                    inputItems.append([
+                        "type": "function_call",
+                        "call_id": call.id,
+                        "name": call.name,
+                        "arguments": call.argumentsJSON,
+                    ])
+                }
+                continue
+            }
+            if turn.images.isEmpty {
+                inputItems.append([
+                    "role": turn.role,
+                    "content": turn.content,
+                ])
+            } else {
+                var parts: [[String: Any]] = []
+                if !turn.content.isEmpty {
+                    parts.append([
+                        "type": turn.role == "assistant" ? "output_text" : "input_text",
+                        "text": turn.content,
+                    ])
+                }
+                for img in turn.images {
+                    parts.append([
+                        "type": "input_image",
+                        "image_url": "data:\(img.mimeType);base64,\(img.base64)",
+                    ])
+                }
+                inputItems.append([
+                    "role": turn.role,
+                    "content": parts,
+                ])
+            }
+        }
+
+        // Official OpenAI SIWC contract: store MUST be false and stream MUST be true.
+        var body: [String: Any] = [
+            "model": modelID,
+            "store": false,
+            "stream": true,
+            "input": inputItems,
+        ]
+        if !tools.isEmpty && toolCallingMode != .disallowed {
+            body["tools"] = tools.map { tool in
+                [
+                    "type": "function",
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parametersJSON,
+                ] as [String: Any]
+            }
+            body["tool_choice"] = toolCallingMode == .required ? "required" : "auto"
+        }
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let callID = UUID()
+        let host = url.host ?? baseURL
+        let path = url.path
+        let startedAt = Date()
+        continuation.yield(.networkCallStarted(id: callID, host: host, path: path))
+
+        let metricsDelegate = ProviderTaskMetricsDelegate(
+            callID: callID,
+            host: host,
+            path: path,
+            startedAt: startedAt
+        ) { metrics in
+            continuation.yield(.networkMetricsCompleted(metrics))
+        }
+
+        let (bytes, response) = try await streamingSession.bytes(for: req, delegate: metricsDelegate)
+        let ttfbMs = max(0, Int((Date().timeIntervalSince(startedAt) * 1000).rounded()))
+        let httpStatus = (response as? HTTPURLResponse)?.statusCode
+        continuation.yield(
+            .networkConnected(
+                NetworkCallMetrics(
+                    id: callID,
+                    host: host,
+                    path: path,
+                    httpStatus: httpStatus,
+                    ttfbMs: ttfbMs,
+                    isOnDevice: false,
+                    startedAt: startedAt
+                )
+            )
+        )
+        try await validateStreamHTTP(response: response, bytes: bytes)
+
+        var activeToolByItemID: [String: (callID: String, name: String)] = [:]
+        var emittedArgsForItemID = Set<String>()
+        var receivedAnyOutput = false
+
+        let decoder = JSONDecoder()
+        for try await line in bytes.lines {
+            if Task.isCancelled { break }
+            guard line.hasPrefix("data:") else { continue }
+            let jsonStr = String(line.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+            if jsonStr == "[DONE]" { break }
+
+            guard let data = jsonStr.data(using: .utf8),
+                  let event = try? decoder.decode(OpenAIResponsesSSEEventDTO.self, from: data) else { continue }
+
+            switch event.type {
+            case "response.output_text.delta":
+                if let delta = event.delta, !delta.isEmpty {
+                    receivedAnyOutput = true
+                    continuation.yield(.text(delta))
+                }
+            case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+                if let delta = event.delta, !delta.isEmpty {
+                    continuation.yield(.reasoning(delta))
+                }
+            case "response.output_item.added":
+                if let item = event.item,
+                   item.type == "function_call",
+                   let itemID = item.id ?? item.call_id,
+                   let callID = item.call_id ?? item.id,
+                   let name = item.name, !name.isEmpty {
+                    activeToolByItemID[itemID] = (callID: callID, name: name)
+                }
+            case "response.function_call_arguments.delta":
+                if let itemID = event.item_id,
+                   let active = activeToolByItemID[itemID],
+                   let delta = event.delta, !delta.isEmpty {
+                    receivedAnyOutput = true
+                    emittedArgsForItemID.insert(itemID)
+                    continuation.yield(.toolCall(id: active.callID, name: active.name, argumentsDelta: delta))
+                }
+            case "response.output_item.done":
+                if let item = event.item,
+                   item.type == "function_call",
+                   let itemID = item.id ?? item.call_id,
+                   let active = activeToolByItemID[itemID],
+                   !emittedArgsForItemID.contains(itemID) {
+                    receivedAnyOutput = true
+                    let finalArgs = (item.arguments?.isEmpty == false) ? (item.arguments ?? "{}") : "{}"
+                    emittedArgsForItemID.insert(itemID)
+                    continuation.yield(.toolCall(id: active.callID, name: active.name, argumentsDelta: finalArgs))
+                }
+            case "response.completed":
+                if let usage = event.response?.usage {
+                    let input = usage.input_tokens ?? 0
+                    let cached = usage.input_tokens_details?.cached_tokens ?? 0
+                    let output = usage.output_tokens ?? 0
+                    let reasoning = usage.output_tokens_details?.reasoning_tokens ?? 0
+                    if input > 0 || output > 0 {
+                        continuation.yield(.usage(input: input, cachedInput: cached, output: output, reasoning: reasoning))
+                    }
+                }
+            case "response.failed":
+                let code = event.response?.error?.code ?? "response_failed"
+                let message = event.response?.error?.message ?? "OpenAI Responses stream failed."
+                throw ProviderClientError.httpError(400, "\(code): \(message)")
+            case "response.incomplete":
+                if !receivedAnyOutput {
+                    let reason = event.response?.incomplete_details?.reason ?? "incomplete"
+                    throw ProviderClientError.httpError(400, "Response incomplete: \(reason)")
+                }
+            case "error":
+                let code = event.error?.code ?? event.code ?? "stream_error"
+                let message = event.error?.message ?? event.message ?? "OpenAI stream error."
+                throw ProviderClientError.httpError(400, "\(code): \(message)")
+            default:
+                break
+            }
+        }
+
+        for (itemID, tool) in activeToolByItemID {
+            if !tool.name.isEmpty && !emittedArgsForItemID.contains(itemID) {
+                continuation.yield(.toolCall(id: tool.callID, name: tool.name, argumentsDelta: "{}"))
+            }
+        }
+    }
+
     // MARK: - Helpers
 
     private static func validateHTTP(response: URLResponse, data: Data) throws {
@@ -943,6 +1166,14 @@ nonisolated enum ProviderClient {
     }
 
     private static func parseOpenAIOrAnthropicModels(from data: Data) -> [String] {
+        // OpenAI Sign in with ChatGPT returns { "models": [{ "slug", "visibility": "list" }] } in server order.
+        if let siwc = try? JSONDecoder().decode(SIWCModelListResponseDTO.self, from: data), !siwc.models.isEmpty {
+            let listed = siwc.models
+                .filter { ($0.visibility ?? "list") == "list" }
+                .map(\.slug)
+            if !listed.isEmpty { return listed }
+            return siwc.models.map(\.slug)
+        }
         guard let response = try? JSONDecoder().decode(ModelListResponseDTO.self, from: data) else { return [] }
         return response.data.map(\.id).sorted()
     }
@@ -959,9 +1190,55 @@ nonisolated enum ProviderClient {
 
 // MARK: - Strongly-Typed Codable DTOs for Provider Discovery & SSE Streaming
 
+private nonisolated struct SIWCModelListResponseDTO: Decodable {
+    struct Item: Decodable {
+        let slug: String
+        let visibility: String?
+    }
+    let models: [Item]
+}
+
 private nonisolated struct ModelListResponseDTO: Decodable {
     struct Item: Decodable { let id: String }
     let data: [Item]
+}
+
+private nonisolated struct OpenAIResponsesSSEEventDTO: Decodable {
+    struct APIError: Decodable {
+        let code: String?
+        let message: String?
+    }
+    struct IncompleteDetails: Decodable {
+        let reason: String?
+    }
+    struct Usage: Decodable {
+        struct InputDetails: Decodable { let cached_tokens: Int? }
+        struct OutputDetails: Decodable { let reasoning_tokens: Int? }
+        let input_tokens: Int?
+        let output_tokens: Int?
+        let input_tokens_details: InputDetails?
+        let output_tokens_details: OutputDetails?
+    }
+    struct ResponsePayload: Decodable {
+        let usage: Usage?
+        let error: APIError?
+        let incomplete_details: IncompleteDetails?
+    }
+    struct OutputItem: Decodable {
+        let id: String?
+        let type: String?
+        let call_id: String?
+        let name: String?
+        let arguments: String?
+    }
+    let type: String
+    let delta: String?
+    let item_id: String?
+    let item: OutputItem?
+    let response: ResponsePayload?
+    let error: APIError?
+    let code: String?
+    let message: String?
 }
 
 private nonisolated struct GeminiModelListResponseDTO: Decodable {
