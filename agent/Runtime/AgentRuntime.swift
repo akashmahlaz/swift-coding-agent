@@ -38,6 +38,7 @@ final class AgentRuntime {
     var pendingSearchQuery: String? = nil
     var pendingNewThreadPrompt: String? = nil
     var pendingNewThreadRequestCount: Int = 0
+    var pendingExportRequestCount: Int = 0
 
     private struct LiveThreadSession {
         let session: LanguageModelSession
@@ -63,6 +64,10 @@ final class AgentRuntime {
 
     func requestSidebarSearch(query: String) {
         pendingSearchQuery = query
+    }
+
+    func requestExportActiveConversation() {
+        pendingExportRequestCount += 1
     }
 
     /// Checks the app's own code signature for `com.apple.developer.private-cloud-compute`
@@ -158,24 +163,11 @@ final class AgentRuntime {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (!trimmed.isEmpty || !attachments.isEmpty), !isGenerating else { return }
 
-        lastErrorMessage = nil
-
         if thread.messages.isEmpty || thread.title == "New Conversation" {
-            if !trimmed.isEmpty {
-                let cleanTitle = trimmed
-                    .replacingOccurrences(of: "\n", with: " ")
-                    .prefix(44)
-                thread.title = String(cleanTitle) + (trimmed.count > 44 ? "…" : "")
-            } else if let first = attachments.first {
-                thread.title = first.filename
-            }
+            updateAutoTitle(for: thread, prompt: trimmed, firstAttachmentName: attachments.first?.filename)
         }
 
-        // Capture prior history only when cold-starting a session for a persisted thread
-        let priorHistory = liveSessions[thread.id] == nil
-            ? buildHistoryEntries(from: thread.sortedMessages)
-            : []
-
+        let priorMessages = thread.sortedMessages
         let storedAttachments = attachments.map { $0.toStored() }
         let userMessage = AgentMessage(
             role: .user,
@@ -185,6 +177,111 @@ final class AgentRuntime {
         )
         thread.messages.append(userMessage)
         thread.updatedAt = Date()
+
+        streamReply(
+            for: userMessage,
+            priorMessages: priorMessages,
+            in: thread,
+            modelContext: modelContext
+        )
+    }
+
+    /// Edits a previous user message in-place, trims all subsequent messages from the thread,
+    /// resets the live `LanguageModelSession` transcript to that point, and streams a fresh reply.
+    func editAndResend(
+        userMessage: AgentMessage,
+        newContent: String,
+        in thread: AgentThread,
+        modelContext: ModelContext
+    ) {
+        let trimmed = newContent.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !isGenerating else { return }
+        guard !trimmed.isEmpty || !userMessage.attachments.isEmpty else { return }
+
+        let ordered = thread.sortedMessages
+        guard let targetIndex = ordered.firstIndex(where: { $0.id == userMessage.id }) else { return }
+
+        let priorMessages = Array(ordered.prefix(targetIndex))
+        let trailingMessages = Array(ordered.dropFirst(targetIndex + 1))
+        for stale in trailingMessages {
+            thread.messages.removeAll { $0.id == stale.id }
+            modelContext.delete(stale)
+        }
+
+        userMessage.content = trimmed
+        if targetIndex == 0 {
+            updateAutoTitle(for: thread, prompt: trimmed, firstAttachmentName: userMessage.attachments.first?.filename)
+        }
+        thread.updatedAt = Date()
+        try? modelContext.save()
+
+        resetSession(for: thread.id)
+        streamReply(
+            for: userMessage,
+            priorMessages: priorMessages,
+            in: thread,
+            modelContext: modelContext
+        )
+    }
+
+    /// Regenerates an assistant response by rewinding to the preceding user message,
+    /// rebuilding the live session transcript, and streaming a new reply.
+    func regenerate(
+        assistantMessage: AgentMessage,
+        in thread: AgentThread,
+        modelContext: ModelContext
+    ) {
+        guard !isGenerating else { return }
+        let ordered = thread.sortedMessages
+        guard let assistantIndex = ordered.firstIndex(where: { $0.id == assistantMessage.id }) else { return }
+        guard let userIndex = ordered[..<assistantIndex].lastIndex(where: { $0.role == .user }) else { return }
+
+        let userMessage = ordered[userIndex]
+        let priorMessages = Array(ordered.prefix(userIndex))
+        let trailingMessages = Array(ordered.dropFirst(userIndex + 1))
+        for stale in trailingMessages {
+            thread.messages.removeAll { $0.id == stale.id }
+            modelContext.delete(stale)
+        }
+
+        thread.updatedAt = Date()
+        try? modelContext.save()
+
+        resetSession(for: thread.id)
+        streamReply(
+            for: userMessage,
+            priorMessages: priorMessages,
+            in: thread,
+            modelContext: modelContext
+        )
+    }
+
+    private func updateAutoTitle(for thread: AgentThread, prompt: String, firstAttachmentName: String?) {
+        if !prompt.isEmpty {
+            let cleanTitle = prompt
+                .replacingOccurrences(of: "\n", with: " ")
+                .prefix(44)
+            thread.title = String(cleanTitle) + (prompt.count > 44 ? "…" : "")
+        } else if let firstAttachmentName {
+            thread.title = firstAttachmentName
+        }
+    }
+
+    private func streamReply(
+        for userMessage: AgentMessage,
+        priorMessages: [AgentMessage],
+        in thread: AgentThread,
+        modelContext: ModelContext
+    ) {
+        lastErrorMessage = nil
+
+        let trimmed = userMessage.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        let storedAttachments = userMessage.attachments
+
+        // Capture prior history only when cold-starting a session for a persisted thread
+        let priorHistory = liveSessions[thread.id] == nil
+            ? buildHistoryEntries(from: priorMessages)
+            : []
 
         let selectedModelID = thread.selectedModelID
         let assistantMessage = AgentMessage(
@@ -197,13 +294,13 @@ final class AgentRuntime {
         thread.messages.append(assistantMessage)
 
         isGenerating = true
-        activeStatusText = attachments.isEmpty ? "Streaming…" : "Analyzing image…"
+        activeStatusText = storedAttachments.isEmpty ? "Streaming…" : "Analyzing image…"
 
         let startTime = Date()
         let threadID = thread.id
         let resolvedCustom = resolveCustomProvider(for: selectedModelID, in: modelContext)
         let resolvedCoreAI = resolveCoreAIModel(for: selectedModelID, in: modelContext)
-        let imagePayloads: [(label: String, cgImage: CGImage)] = attachments.compactMap { att in
+        let imagePayloads: [(label: String, cgImage: CGImage)] = storedAttachments.compactMap { att in
             guard let cg = att.cgImage else { return nil }
             return (att.filename, cg)
         }

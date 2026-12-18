@@ -40,9 +40,12 @@
         "ENABLE_APP_SANDBOX": "YES",
         "ENABLE_OUTGOING_NETWORK_CONNECTIONS": "YES",
         "ENABLE_PREVIEWS": "YES",
-        "ENABLE_USER_SELECTED_FILES": "readonly",
+        "ENABLE_RESOURCE_ACCESS_AUDIO_INPUT": "YES",
+        "ENABLE_USER_SELECTED_FILES": "readwrite",
         "GENERATE_INFOPLIST_FILE": "YES",
         "INFOPLIST_KEY_NSHumanReadableCopyright": "",
+        "INFOPLIST_KEY_NSMicrophoneUsageDescription": "Agent uses the microphone for on-device voice dictation.",
+        "INFOPLIST_KEY_NSSpeechRecognitionUsageDescription": "Agent uses on-device Apple Speech recognition to transcribe your voice prompts.",
         "INFOPLIST_KEY_NSViewGestureRecognizerIsExclusive": "NO",
         "LD_RUNPATH_SEARCH_PATHS": [
           "$(inherited)",

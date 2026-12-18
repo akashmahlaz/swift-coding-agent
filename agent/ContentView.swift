@@ -266,6 +266,11 @@ struct ContentView: View {
                 handlePendingNewConversation()
             }
         }
+        .onChange(of: runtime.pendingExportRequestCount) { _, _ in
+            if let thread = activeThread, !thread.messages.isEmpty {
+                ConversationExportService.exportMarkdown(for: thread)
+            }
+        }
         .onContinueUserActivity(CSSearchableItemActionType) { userActivity in
             handleSpotlightItemContinuation(userActivity)
         }

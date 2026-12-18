@@ -67,6 +67,13 @@ struct agentApp: App {
                     runtime.requestNewConversation()
                 }
                 .keyboardShortcut("n", modifiers: .command)
+
+                Divider()
+
+                Button("Export Conversation as Markdown…") {
+                    runtime.requestExportActiveConversation()
+                }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
             }
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") {

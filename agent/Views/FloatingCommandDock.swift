@@ -22,7 +22,9 @@ struct FloatingCommandDock: View {
     @State private var isDropTargeted: Bool = false
     @State private var attachBounceCount: Int = 0
     @State private var isHoveringAttach: Bool = false
+    @State private var isHoveringMic: Bool = false
     @State private var hoveredAttachmentID: UUID?
+    @State private var voiceInput = VoiceInputService()
 
     private var hasContent: Bool {
         !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
@@ -65,7 +67,10 @@ struct FloatingCommandDock: View {
             .lineLimit(1...6)
             .focused($isComposerFocused)
             .onSubmit {
-                if canSend { onSend() }
+                if canSend {
+                    voiceInput.stop()
+                    onSend()
+                }
             }
             .padding(.horizontal, 4)
             .padding(.top, 2)
@@ -84,6 +89,34 @@ struct FloatingCommandDock: View {
                     }
                     .padding(.leading, 2)
                     .transition(.opacity)
+                } else if case .recording = voiceInput.state {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 7, height: 7)
+                        Text("Listening…")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.leading, 2)
+                    .transition(.opacity)
+                } else if case .preparing(let status) = voiceInput.state {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text(status)
+                            .font(.system(size: 12, weight: .regular))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.leading, 2)
+                    .transition(.opacity)
+                } else if case .error(let message) = voiceInput.state {
+                    Text(message)
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(Color.red.opacity(0.85))
+                        .lineLimit(1)
+                        .padding(.leading, 2)
+                        .transition(.opacity)
                 } else if isDropTargeted {
                     HStack(spacing: 5) {
                         Image(systemName: "photo.badge.plus")
@@ -101,6 +134,8 @@ struct FloatingCommandDock: View {
                 Spacer(minLength: 8)
 
                 ModelSelectorButton(selectedModelID: $selectedModelID)
+
+                voiceInputButton
 
                 actionButton
             }
@@ -146,6 +181,9 @@ struct FloatingCommandDock: View {
             if isHeroCentered {
                 isComposerFocused = true
             }
+        }
+        .onDisappear {
+            voiceInput.stop()
         }
     }
 
@@ -286,18 +324,10 @@ struct FloatingCommandDock: View {
     private func handleDroppedProviders(_ providers: [NSItemProvider]) -> Bool {
         var accepted = false
         for provider in providers {
-            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            if provider.canLoadObject(ofClass: URL.self) {
                 accepted = true
-                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                    let url: URL?
-                    if let data = item as? Data {
-                        url = URL(dataRepresentation: data, relativeTo: nil)
-                    } else if let directURL = item as? URL {
-                        url = directURL
-                    } else {
-                        url = nil
-                    }
-                    guard let fileURL = url,
+                _ = provider.loadObject(ofClass: URL.self) { fileURL, _ in
+                    guard let fileURL,
                           let draft = ImageAttachmentCodec.makeDraftAttachment(from: fileURL) else {
                         return
                     }
@@ -325,6 +355,55 @@ struct FloatingCommandDock: View {
         return accepted
     }
 
+    // MARK: - Native macOS 27 Voice Input Button (SpeechAnalyzer)
+
+    private var voiceInputButton: some View {
+        let isRecording = voiceInput.state.isRecording
+        let isPreparing: Bool = {
+            if case .preparing = voiceInput.state { return true }
+            return false
+        }()
+
+        return Button {
+            voiceInput.toggle(existingText: draftText) { updatedText in
+                draftText = updatedText
+            }
+        } label: {
+            Group {
+                if isPreparing {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: isRecording ? "stop.circle.fill" : "mic")
+                        .font(.system(size: isRecording ? 15 : 13.5, weight: .medium))
+                        .foregroundStyle(isRecording ? Color.red : (isHoveringMic ? .primary : .secondary))
+                        .symbolEffect(.pulse, isActive: isRecording)
+                        .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
+                }
+            }
+            .frame(width: 30, height: 30)
+            .background(
+                Circle()
+                    .fill(
+                        isRecording
+                            ? Color.red.opacity(0.12)
+                            : (isHoveringMic ? Color.primary.opacity(0.08) : Color.clear)
+                    )
+            )
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(runtime.isGenerating)
+        .opacity(runtime.isGenerating ? 0.45 : 1)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.14)) {
+                isHoveringMic = hovering
+            }
+        }
+        .help(isRecording ? "Stop dictation" : "Dictate with Apple Speech")
+        .accessibilityLabel(isRecording ? "Stop voice dictation" : "Start voice dictation")
+    }
+
     // MARK: - Interactive Liquid Glass Send / Stop Orb (SF Symbols Magic Replace)
 
     @ViewBuilder
@@ -343,7 +422,10 @@ struct FloatingCommandDock: View {
             .accessibilityLabel("Stop generating")
             .help("Stop generating")
         } else if canSend {
-            Button(action: onSend) {
+            Button {
+                voiceInput.stop()
+                onSend()
+            } label: {
                 Image(systemName: "arrow.up")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.white)

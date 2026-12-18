@@ -5,12 +5,14 @@
 
 import AppKit
 import Foundation
+import SwiftData
 import SwiftUI
 
 struct ConversationCanvasView: View {
     let thread: AgentThread
     let runtime: AgentRuntime
 
+    @Environment(\.modelContext) private var modelContext
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @State private var isPinnedToBottom: Bool = true
     @State private var isScrollable: Bool = false
@@ -23,8 +25,24 @@ struct ConversationCanvasView: View {
                     ForEach(thread.sortedMessages) { message in
                         MessageRowView(
                             message: message,
+                            isGenerating: runtime.isGenerating,
                             onPreviewAttachment: { att in
                                 previewAttachment = att
+                            },
+                            onEditAndResend: { updatedText in
+                                runtime.editAndResend(
+                                    userMessage: message,
+                                    newContent: updatedText,
+                                    in: thread,
+                                    modelContext: modelContext
+                                )
+                            },
+                            onRegenerate: {
+                                runtime.regenerate(
+                                    assistantMessage: message,
+                                    in: thread,
+                                    modelContext: modelContext
+                                )
                             }
                         )
                         .id(message.id)
@@ -151,7 +169,10 @@ private struct AttachmentPreviewSheet: View {
 
 private struct MessageRowView: View {
     let message: AgentMessage
+    let isGenerating: Bool
     let onPreviewAttachment: (StoredAttachment) -> Void
+    let onEditAndResend: (String) -> Void
+    let onRegenerate: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("responseTextScale") private var textScaleRaw: String = ResponseTextScale.standard.rawValue
@@ -160,6 +181,9 @@ private struct MessageRowView: View {
     @State private var isHovered: Bool = false
     @State private var copied: Bool = false
     @State private var isExpanded: Bool = false
+    @State private var isEditing: Bool = false
+    @State private var editDraft: String = ""
+    @FocusState private var isEditFieldFocused: Bool
 
     private var bodyFontSize: CGFloat {
         (ResponseTextScale(rawValue: textScaleRaw) ?? .standard).bodyFontSize
@@ -182,53 +206,62 @@ private struct MessageRowView: View {
         case .user:
             let attachedImages = message.attachments
             HStack {
-                Spacer(minLength: 96)
+                Spacer(minLength: isEditing ? 48 : 96)
 
-                VStack(alignment: .trailing, spacing: 8) {
+                VStack(alignment: .trailing, spacing: 6) {
                     if !attachedImages.isEmpty {
                         userAttachmentsGrid(attachedImages)
                     }
 
-                    if !message.content.isEmpty {
-                        HStack(alignment: .top, spacing: 10) {
-                            Text(message.content)
-                                .font(.system(size: bodyFontSize, weight: .regular, design: userTextDesign))
-                                .tracking(typographyStyle == .editorial ? 0.0 : -0.14)
-                                .lineSpacing(5.5)
-                                .foregroundStyle(.primary.opacity(0.92))
-                                .lineLimit(isLongUserPrompt && !isExpanded ? 5 : nil)
-                                .textSelection(.enabled)
+                    if isEditing {
+                        userInlineEditor
+                    } else {
+                        if !message.content.isEmpty {
+                            HStack(alignment: .top, spacing: 10) {
+                                Text(message.content)
+                                    .font(.system(size: bodyFontSize, weight: .regular, design: userTextDesign))
+                                    .tracking(typographyStyle == .editorial ? 0.0 : -0.14)
+                                    .lineSpacing(5.5)
+                                    .foregroundStyle(.primary.opacity(0.92))
+                                    .lineLimit(isLongUserPrompt && !isExpanded ? 5 : nil)
+                                    .textSelection(.enabled)
 
-                            if isLongUserPrompt {
-                                Button {
-                                    withAnimation(.snappy(duration: 0.22)) {
-                                        isExpanded.toggle()
+                                if isLongUserPrompt {
+                                    Button {
+                                        withAnimation(.snappy(duration: 0.22)) {
+                                            isExpanded.toggle()
+                                        }
+                                    } label: {
+                                        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                            .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
+                                            .frame(width: 22, height: 22)
+                                            .contentShape(Circle())
                                     }
-                                } label: {
-                                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(.secondary)
-                                        .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
-                                        .frame(width: 22, height: 22)
-                                        .contentShape(Circle())
+                                    .buttonStyle(.plain)
+                                    .padding(.top, 1)
+                                    .help(isExpanded ? "Collapse prompt" : "Expand prompt")
                                 }
-                                .buttonStyle(.plain)
-                                .padding(.top, 1)
-                                .help(isExpanded ? "Collapse prompt" : "Expand prompt")
                             }
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 13)
+                            .background(
+                                Color.primary.opacity(colorScheme == .dark ? 0.085 : 0.048),
+                                in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.04), lineWidth: 0.5)
+                            )
                         }
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 13)
-                        .background(
-                            Color.primary.opacity(colorScheme == .dark ? 0.085 : 0.048),
-                            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.04), lineWidth: 0.5)
-                        )
+
+                        userActionBar
                     }
                 }
+            }
+            .onHover { hovering in
+                isHovered = hovering
             }
 
         case .assistant, .system:
@@ -246,15 +279,9 @@ private struct MessageRowView: View {
                     RichMarkdownView(text: message.content)
 
                     if !message.isStreaming && !message.content.isEmpty {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 4) {
                             Button {
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(message.content, forType: .string)
-                                withAnimation(.snappy) { copied = true }
-                                Task { @MainActor in
-                                    try? await Task.sleep(for: .seconds(1.5))
-                                    withAnimation(.snappy) { copied = false }
-                                }
+                                copyMessageText()
                             } label: {
                                 HStack(spacing: 4) {
                                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
@@ -273,11 +300,28 @@ private struct MessageRowView: View {
                             .buttonStyle(.plain)
                             .help("Copy response")
 
+                            if message.role == .assistant {
+                                Button {
+                                    onRegenerate()
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 4)
+                                        .contentShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isGenerating)
+                                .opacity(isGenerating ? 0.45 : 1)
+                                .help("Regenerate response")
+                            }
+
                             if let ms = message.latencyMs {
                                 Text(String(format: "%.1fs", Double(ms) / 1000.0))
                                     .font(.system(size: 11).monospacedDigit())
                                     .foregroundStyle(.tertiary)
-                                    .padding(.trailing, 6)
+                                    .padding(.horizontal, 6)
                             }
                         }
                         .padding(.horizontal, 4)
@@ -292,6 +336,117 @@ private struct MessageRowView: View {
             .onHover { hovering in
                 isHovered = hovering
             }
+        }
+    }
+
+    private var userActionBar: some View {
+        HStack(spacing: 4) {
+            if !message.content.isEmpty {
+                Button {
+                    copyMessageText()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11, weight: .medium))
+                            .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
+                        if copied {
+                            Text("Copied")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Copy prompt")
+            }
+
+            Button {
+                editDraft = message.content
+                withAnimation(.snappy(duration: 0.2)) {
+                    isEditing = true
+                }
+                isEditFieldFocused = true
+            } label: {
+                Image(systemName: "pencil")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isGenerating)
+            .opacity(isGenerating ? 0.45 : 1)
+            .help("Edit & resend")
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .glassEffect(.regular.interactive(), in: Capsule())
+        .opacity(isHovered || copied ? 1 : 0)
+        .animation(.easeInOut(duration: 0.16), value: isHovered)
+    }
+
+    private var userInlineEditor: some View {
+        VStack(alignment: .trailing, spacing: 10) {
+            TextField("Edit prompt…", text: $editDraft, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.system(size: bodyFontSize, weight: .regular, design: userTextDesign))
+                .lineSpacing(4.5)
+                .lineLimit(1...8)
+                .focused($isEditFieldFocused)
+                .onSubmit {
+                    commitInlineEdit()
+                }
+
+            HStack(spacing: 8) {
+                Button("Cancel") {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        isEditing = false
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(Color.primary.opacity(0.07)))
+                .keyboardShortcut(.cancelAction)
+
+                Button("Send") {
+                    commitInlineEdit()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(Color.accentColor))
+                .disabled(editDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && message.attachments.isEmpty)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(minWidth: 280, maxWidth: 520)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    private func commitInlineEdit() {
+        let trimmed = editDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !message.attachments.isEmpty else { return }
+        isEditing = false
+        onEditAndResend(trimmed)
+    }
+
+    private func copyMessageText() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(message.content, forType: .string)
+        withAnimation(.snappy) { copied = true }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            withAnimation(.snappy) { copied = false }
         }
     }
 

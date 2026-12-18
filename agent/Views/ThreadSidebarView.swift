@@ -14,8 +14,11 @@ struct ThreadSidebarView: View {
     let onNewThread: () -> Void
     let onDeleteThread: (AgentThread) -> Void
 
+    @Environment(\.modelContext) private var modelContext
     @Environment(AgentRuntime.self) private var runtime
     @State private var isHoveringSettings: Bool = false
+    @State private var renamingThreadID: UUID? = nil
+    @State private var renameDraft: String = ""
 
     private var filteredThreads: [AgentThread] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -46,9 +49,7 @@ struct ThreadSidebarView: View {
                 if !pinnedThreads.isEmpty {
                     Section("Pinned") {
                         ForEach(pinnedThreads) { thread in
-                            ThreadSidebarRow(thread: thread)
-                                .tag(thread)
-                                .contextMenu { threadContextMenu(for: thread) }
+                            sidebarRow(for: thread)
                         }
                     }
                 }
@@ -66,9 +67,7 @@ struct ThreadSidebarView: View {
                         .listRowSeparator(.hidden)
                     } else {
                         ForEach(recentThreads) { thread in
-                            ThreadSidebarRow(thread: thread)
-                                .tag(thread)
-                                .contextMenu { threadContextMenu(for: thread) }
+                            sidebarRow(for: thread)
                         }
                     }
                 }
@@ -81,6 +80,38 @@ struct ThreadSidebarView: View {
             sidebarSettingsFooter
         }
         .navigationSplitViewColumnWidth(min: 224, ideal: 256, max: 320)
+    }
+
+    private func sidebarRow(for thread: AgentThread) -> some View {
+        ThreadSidebarRow(
+            thread: thread,
+            isRenaming: renamingThreadID == thread.id,
+            renameDraft: $renameDraft,
+            onBeginRename: { beginRename(thread) },
+            onCommitRename: { commitRename(for: thread) },
+            onCancelRename: { cancelRename() }
+        )
+        .tag(thread)
+        .contextMenu { threadContextMenu(for: thread) }
+    }
+
+    private func beginRename(_ thread: AgentThread) {
+        renameDraft = thread.title
+        renamingThreadID = thread.id
+    }
+
+    private func commitRename(for thread: AgentThread) {
+        let trimmed = renameDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            thread.title = trimmed
+            try? modelContext.save()
+            SpotlightIndexService.shared.index(thread: thread)
+        }
+        renamingThreadID = nil
+    }
+
+    private func cancelRename() {
+        renamingThreadID = nil
     }
 
     private var sidebarSearchField: some View {
@@ -143,8 +174,15 @@ struct ThreadSidebarView: View {
     @ViewBuilder
     private func threadContextMenu(for thread: AgentThread) -> some View {
         Button {
+            beginRename(thread)
+        } label: {
+            Label("Rename", systemImage: "pencil")
+        }
+
+        Button {
             withAnimation(.snappy) {
                 thread.isPinned.toggle()
+                try? modelContext.save()
                 SpotlightIndexService.shared.index(thread: thread)
             }
         } label: {
@@ -152,6 +190,22 @@ struct ThreadSidebarView: View {
                 thread.isPinned ? "Unpin" : "Pin",
                 systemImage: thread.isPinned ? "pin.slash" : "pin"
             )
+        }
+
+        if !thread.messages.isEmpty {
+            Divider()
+
+            Button {
+                ConversationExportService.exportMarkdown(for: thread)
+            } label: {
+                Label("Export Markdown…", systemImage: "square.and.arrow.up")
+            }
+
+            Button {
+                ConversationExportService.copyMarkdown(for: thread)
+            } label: {
+                Label("Copy as Markdown", systemImage: "doc.on.doc")
+            }
         }
 
         Divider()
@@ -166,14 +220,41 @@ struct ThreadSidebarView: View {
 
 private struct ThreadSidebarRow: View {
     let thread: AgentThread
+    let isRenaming: Bool
+    @Binding var renameDraft: String
+    let onBeginRename: () -> Void
+    let onCommitRename: () -> Void
+    let onCancelRename: () -> Void
+
+    @FocusState private var isRenameFieldFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2.5) {
             HStack(spacing: 5) {
-                Text(thread.title)
-                    .font(.system(size: 13.5, weight: .regular))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                if isRenaming {
+                    TextField("Conversation title", text: $renameDraft)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13.5, weight: .regular))
+                        .focused($isRenameFieldFocused)
+                        .onSubmit(onCommitRename)
+                        .onExitCommand(perform: onCancelRename)
+                        .onAppear {
+                            isRenameFieldFocused = true
+                        }
+                        .onChange(of: isRenameFieldFocused) { _, focused in
+                            if !focused && isRenaming {
+                                onCommitRename()
+                            }
+                        }
+                } else {
+                    Text(thread.title)
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .onTapGesture(count: 2) {
+                            onBeginRename()
+                        }
+                }
 
                 if thread.isPinned {
                     Spacer(minLength: 4)
