@@ -40,10 +40,11 @@ nonisolated enum ActiveModelRoute: Equatable, Sendable {
 nonisolated enum SessionLifecycleEvent: Sendable {
     case profileActivated(label: String)
     case promptStarted(label: String)
+    case reasoningReceived(text: String)
     case responseCompleted(label: String)
     case historyWindowedForOnDevice(originalCount: Int, keptCount: Int)
-    case toolCallStarted(id: String, name: String)
-    case toolCallCompleted(id: String, name: String)
+    case toolCallStarted(id: String, name: String, argumentsJSON: String)
+    case toolCallCompleted(id: String, name: String, outputPreview: String)
 }
 
 // MARK: - Thread-Safe Mutable Profile State
@@ -105,7 +106,7 @@ nonisolated final class ThreadProfileState: Sendable {
 ///
 /// Preserves 100% direct pass-through (`Profile {}`) with zero hidden system prompts.
 /// When the user opts into Tools, binds `AgentToolRegistry.defaultTools` natively via
-/// `DynamicInstructionsBuilder` with live `.onToolCall` / `.onToolOutput` telemetry.
+/// `DynamicInstructionsBuilder` with live `.onReasoning`, `.onToolCall`, and `.onToolOutput` telemetry.
 nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
     static let onDeviceHistoryWindowLimit = 12
 
@@ -166,7 +167,7 @@ nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
     }
 }
 
-// MARK: - Reusable Official DynamicProfileModifier (Lifecycle & Tool Telemetry)
+// MARK: - Reusable Official DynamicProfileModifier (Full Lifecycle, Reasoning & Tool Telemetry)
 
 nonisolated struct AgentLifecycleModifier: LanguageModelSession.DynamicProfileModifier {
     private static let logger = Logger(subsystem: "agent.foundationmodels", category: "DynamicProfile")
@@ -186,14 +187,44 @@ nonisolated struct AgentLifecycleModifier: LanguageModelSession.DynamicProfileMo
             .onPrompt { _ in
                 emit(.promptStarted(label: label))
             }
+            .onReasoning { reasoning in
+                let text = Self.extractText(from: reasoning.segments)
+                if !text.isEmpty {
+                    emit(.reasoningReceived(text: text))
+                }
+            }
             .onResponse { _ in
                 emit(.responseCompleted(label: label))
             }
             .onToolCall { toolCall in
-                emit(.toolCallStarted(id: toolCall.id, name: toolCall.toolName))
+                emit(
+                    .toolCallStarted(
+                        id: toolCall.id,
+                        name: toolCall.toolName,
+                        argumentsJSON: toolCall.arguments.jsonString
+                    )
+                )
             }
-            .onToolOutput { toolCall, _ in
-                emit(.toolCallCompleted(id: toolCall.id, name: toolCall.toolName))
+            .onToolOutput { toolCall, output in
+                let preview = Self.extractText(from: output.segments)
+                emit(
+                    .toolCallCompleted(
+                        id: toolCall.id,
+                        name: toolCall.toolName,
+                        outputPreview: String(preview.prefix(400))
+                    )
+                )
             }
+    }
+
+    private static func extractText(from segments: [Transcript.Segment]) -> String {
+        segments.compactMap { segment -> String? in
+            switch segment {
+            case .text(let t): return t.content
+            case .structure(let s): return s.content.jsonString
+            case .attachment: return nil
+            @unknown default: return nil
+            }
+        }.joined(separator: "\n")
     }
 }

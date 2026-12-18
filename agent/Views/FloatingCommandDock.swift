@@ -274,10 +274,35 @@ struct FloatingCommandDock: View {
         Menu {
             Button {
                 attachBounceCount += 1
-                presentAttachmentOpenPanel()
+                presentAttachmentOpenPanel(
+                    allowedTypes: DocumentAttachmentCodec.documentContentTypes,
+                    message: "Select PDF, Word (.docx), RTF, Markdown, or text documents to attach"
+                )
             } label: {
-                Label("Attach Files or Images…", systemImage: "doc.badge.plus")
+                Label("Attach PDF or Document…", systemImage: "doc.richtext")
             }
+
+            Button {
+                attachBounceCount += 1
+                presentAttachmentOpenPanel(
+                    allowedTypes: DocumentAttachmentCodec.codeContentTypes,
+                    message: "Select Swift, Python, TypeScript, JSON, CSV, YAML, or code files to attach"
+                )
+            } label: {
+                Label("Attach Code or Data File…", systemImage: "chevron.left.forwardslash.chevron.right")
+            }
+
+            Button {
+                attachBounceCount += 1
+                presentAttachmentOpenPanel(
+                    allowedTypes: [.image],
+                    message: "Select images to attach"
+                )
+            } label: {
+                Label("Attach Image…", systemImage: "photo.badge.plus")
+            }
+
+            Divider()
 
             Button {
                 attachBounceCount += 1
@@ -326,14 +351,14 @@ struct FloatingCommandDock: View {
         return pb.canReadObject(forClasses: [NSImage.self], options: nil)
     }
 
-    private func presentAttachmentOpenPanel() {
+    private func presentAttachmentOpenPanel(allowedTypes: [UTType], message: String) {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = DocumentAttachmentCodec.supportedContentTypes
+        panel.allowedContentTypes = allowedTypes
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.prompt = "Attach"
-        panel.message = "Select PDFs, code, text files, or images to attach"
+        panel.message = message
 
         guard panel.runModal() == .OK else { return }
         let loaded = panel.urls.compactMap { DocumentAttachmentCodec.makeDraftAttachment(from: $0) }

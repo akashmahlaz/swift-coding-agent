@@ -325,32 +325,47 @@ nonisolated enum ImageAttachmentCodec {
     }
 }
 
-/// Unified file attachment loader supporting images, PDFs (`PDFKit`), and code/text/CSV/JSON files.
+/// Unified file attachment loader supporting images, PDFs (`PDFKit`), Word (`.docx`), RTF, and code/text/CSV/JSON files.
 nonisolated enum DocumentAttachmentCodec {
     static let maxExtractedCharacters = 120_000
 
-    static let supportedContentTypes: [UTType] = [
-        .image,
+    static let docxContentType: UTType = UTType(filenameExtension: "docx") ?? .data
+
+    static let documentContentTypes: [UTType] = [
         .pdf,
+        docxContentType,
+        .rtf,
+        .rtfd,
         .plainText,
         .utf8PlainText,
+        UTType(filenameExtension: "md") ?? .plainText,
+        UTType(filenameExtension: "markdown") ?? .plainText,
+        .html,
+    ]
+
+    static let codeContentTypes: [UTType] = [
         .sourceCode,
+        .plainText,
+        .utf8PlainText,
         .json,
         .commaSeparatedText,
         .tabSeparatedText,
         .yaml,
         .xml,
-        .html,
         .shellScript,
         .propertyList,
-        UTType(filenameExtension: "md") ?? .plainText,
         UTType(filenameExtension: "swift") ?? .sourceCode,
         UTType(filenameExtension: "ts") ?? .sourceCode,
         UTType(filenameExtension: "tsx") ?? .sourceCode,
+        UTType(filenameExtension: "jsx") ?? .sourceCode,
         UTType(filenameExtension: "py") ?? .sourceCode,
         UTType(filenameExtension: "rs") ?? .sourceCode,
-        UTType(filenameExtension: "toml") ?? .plainText
+        UTType(filenameExtension: "go") ?? .sourceCode,
+        UTType(filenameExtension: "toml") ?? .plainText,
+        UTType(filenameExtension: "sql") ?? .plainText,
     ]
+
+    static let supportedContentTypes: [UTType] = documentContentTypes + codeContentTypes + [.image]
 
     static func makeDraftAttachment(from url: URL) -> DraftAttachment? {
         let accessed = url.startAccessingSecurityScopedResource()
@@ -365,6 +380,12 @@ nonisolated enum DocumentAttachmentCodec {
             return makePDFAttachment(from: url)
         }
 
+        if ext == "docx" || ext == "rtf" || ext == "rtfd" {
+            if let rich = makeRichDocumentAttachment(from: url, ext: ext) {
+                return rich
+            }
+        }
+
         if utType?.conforms(to: .image) == true {
             return ImageAttachmentCodec.makeDraftAttachment(from: url)
         }
@@ -374,6 +395,48 @@ nonisolated enum DocumentAttachmentCodec {
         }
 
         return ImageAttachmentCodec.makeDraftAttachment(from: url)
+    }
+
+    private static func makeRichDocumentAttachment(from url: URL, ext: String) -> DraftAttachment? {
+        let docType: NSAttributedString.DocumentType
+        let mime: String
+        switch ext {
+        case "docx":
+            docType = .officeOpenXML
+            mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        case "rtfd":
+            docType = .rtfd
+            mime = "application/rtfd"
+        default:
+            docType = .rtf
+            mime = "application/rtf"
+        }
+
+        guard let attributed = try? NSAttributedString(
+            url: url,
+            options: [.documentType: docType],
+            documentAttributes: nil
+        ) else {
+            return nil
+        }
+
+        var text = attributed.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        if text.count > maxExtractedCharacters {
+            text = String(text.prefix(maxExtractedCharacters)) + "\n\n[Truncated after \(maxExtractedCharacters) characters.]"
+        }
+
+        let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? nil
+        let name = url.lastPathComponent.isEmpty ? "Document.\(ext)" : url.lastPathComponent
+        return DraftAttachment(
+            kind: .document,
+            filename: name,
+            mimeType: mime,
+            imageData: Data(),
+            extractedText: text,
+            pageCount: nil,
+            byteCount: fileSize
+        )
     }
 
     private static func makePDFAttachment(from url: URL) -> DraftAttachment? {
@@ -510,6 +573,9 @@ final class AgentMessage {
     @Attribute(.externalStorage)
     var attachmentsData: Data = Data()
 
+    @Attribute(.externalStorage)
+    var traceData: Data = Data()
+
     var thread: AgentThread?
 
     @Relationship(deleteRule: .cascade, inverse: \ToolExecutionEvent.message)
@@ -527,6 +593,16 @@ final class AgentMessage {
         }
         set {
             attachmentsData = (try? JSONEncoder().encode(newValue)) ?? Data()
+        }
+    }
+
+    var executionTrace: ExecutionTrace? {
+        get {
+            guard !traceData.isEmpty else { return nil }
+            return try? JSONDecoder().decode(ExecutionTrace.self, from: traceData)
+        }
+        set {
+            traceData = newValue.flatMap { try? JSONEncoder().encode($0) } ?? Data()
         }
     }
 

@@ -282,7 +282,9 @@ private struct MessageRowView: View {
 
         case .assistant, .system:
             VStack(alignment: .leading, spacing: 10) {
-                if !message.sortedToolEvents.isEmpty {
+                if let trace = message.executionTrace, trace.hasContent {
+                    ExecutionTraceView(trace: trace, isStreaming: message.isStreaming)
+                } else if !message.sortedToolEvents.isEmpty {
                     HStack(spacing: 6) {
                         ForEach(message.sortedToolEvents) { event in
                             HStack(spacing: 5) {
@@ -290,10 +292,10 @@ private struct MessageRowView: View {
                                     ProgressView()
                                         .controlSize(.mini)
                                 } else {
-                                    Image(systemName: event.status == .failed ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                                    Image(systemName: event.status == .denied ? "xmark.circle.fill" : "checkmark.circle.fill")
                                         .font(.system(size: 10.5, weight: .medium))
                                         .symbolRenderingMode(.hierarchical)
-                                        .foregroundStyle(event.status == .failed ? Color.orange : Color.secondary)
+                                        .foregroundStyle(event.status == .denied ? Color.orange : Color.secondary)
                                 }
                                 Text(event.summary)
                                     .font(.system(size: 11.5, weight: .medium))
@@ -310,13 +312,15 @@ private struct MessageRowView: View {
                 }
 
                 if message.content.isEmpty && message.isStreaming {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
+                    if message.executionTrace?.hasContent != true {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
 
-                        Text("Thinking…")
-                            .font(.system(size: bodyFontSize, weight: .regular, design: userTextDesign))
-                            .foregroundStyle(.secondary)
+                            Text("Connecting…")
+                                .font(.system(size: bodyFontSize, weight: .regular, design: userTextDesign))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 } else {
                     RichMarkdownView(text: message.content)

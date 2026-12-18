@@ -9,8 +9,9 @@ import FoundationModels
 /// Native macOS 27 `FoundationModels.LanguageModel` conformance for all external & local providers
 /// (Claude, Gemini, OpenAI, Ollama, LM Studio, MLX Server, OpenRouter, and 200+ OpenAI-compatible APIs).
 ///
-/// Declares `.vision` capability so Apple's unified `LanguageModelSession` routes `Attachment`
-/// image segments and native `FoundationModels.Tool` calls directly into `ExternalLanguageModelExecutor`.
+/// Declares `.vision`, `.toolCalling`, and `.reasoning` capabilities so Apple's unified
+/// `LanguageModelSession` routes multimodal `Attachment` segments, native `FoundationModels.Tool`
+/// invocations, and live `.reasoning` / `Usage` events directly through `ExternalLanguageModelExecutor`.
 nonisolated struct ExternalLanguageModel: LanguageModel, Equatable {
     typealias Executor = ExternalLanguageModelExecutor
 
@@ -28,7 +29,7 @@ nonisolated struct ExternalLanguageModel: LanguageModel, Equatable {
         modelID: String,
         keychainAccount: String?
     ) {
-        self.capabilities = LanguageModelCapabilities([.vision])
+        self.capabilities = LanguageModelCapabilities([.vision, .toolCalling, .reasoning])
         self.executorConfiguration = ExternalLanguageModelExecutor.Configuration(
             kind: kind,
             providerName: providerName,
@@ -40,8 +41,8 @@ nonisolated struct ExternalLanguageModel: LanguageModel, Equatable {
 }
 
 /// Native macOS 27 `FoundationModels.LanguageModelExecutor` that bridges `LanguageModelSession`
-/// requests, multimodal `Attachment` segments, native `Tool` definitions/calls, and transcripts
-/// to `ProviderClient` SSE streaming.
+/// requests, multimodal `Attachment` segments, native `Tool` definitions/calls, live `.reasoning`
+/// streams, `Usage` telemetry, and `URLSessionTaskMetrics` to `ProviderClient` SSE streaming.
 nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
     struct Configuration: Hashable, Sendable {
         let kind: ProviderKind
@@ -88,6 +89,22 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         for try await event in stream {
             try Task.checkCancellation()
             switch event {
+            case .networkCallStarted(let id, let host, let path):
+                ExecutionTraceBus.shared.emit(.networkCallStarted(id: id, host: host, path: path))
+
+            case .networkConnected(let metrics):
+                ExecutionTraceBus.shared.emit(.networkConnected(metrics))
+
+            case .networkMetricsCompleted(let metrics):
+                ExecutionTraceBus.shared.emit(.networkMetricsCompleted(metrics))
+
+            case .reasoning(let delta):
+                guard !delta.isEmpty else { continue }
+                let estimatedTokens = max(1, delta.count / 4)
+                await channel.send(
+                    .reasoning(action: .appendText(delta, tokenCount: estimatedTokens))
+                )
+
             case .text(let delta):
                 guard !delta.isEmpty else { continue }
                 let estimatedTokens = max(1, delta.count / 4)
@@ -103,6 +120,16 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                             id: id,
                             name: name,
                             action: .appendArguments(argsDelta, tokenCount: estimatedTokens)
+                        )
+                    )
+                )
+
+            case .usage(let input, let cachedInput, let output, let reasoning):
+                await channel.send(
+                    .response(
+                        action: .updateUsage(
+                            input: .init(totalTokenCount: input, cachedTokenCount: cachedInput),
+                            output: .init(totalTokenCount: output, reasoningTokenCount: reasoning)
                         )
                     )
                 )

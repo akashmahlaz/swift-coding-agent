@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import os
 
 nonisolated struct ChatImagePayload: Sendable {
     let mimeType: String
@@ -23,8 +24,13 @@ nonisolated struct ProviderToolDefinition: @unchecked Sendable {
 }
 
 nonisolated enum ProviderStreamEvent: Sendable {
+    case networkCallStarted(id: UUID, host: String, path: String)
+    case networkConnected(NetworkCallMetrics)
+    case networkMetricsCompleted(NetworkCallMetrics)
+    case reasoning(String)
     case text(String)
     case toolCall(id: String, name: String, argumentsDelta: String)
+    case usage(input: Int, cachedInput: Int, output: Int, reasoning: Int)
 }
 
 nonisolated struct ChatTurn: Sendable {
@@ -72,6 +78,113 @@ nonisolated enum ProviderClientError: LocalizedError {
         case .httpError(let code, let detail):
             return "HTTP \(code): \(detail)"
         }
+    }
+}
+
+// MARK: - Official Apple URLSessionTaskDelegate for Real Millisecond Network Telemetry
+
+private nonisolated final class ProviderTaskMetricsDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let callID: UUID
+    private let host: String
+    private let path: String
+    private let startedAt: Date
+    private let onMetrics: @Sendable (NetworkCallMetrics) -> Void
+
+    init(
+        callID: UUID,
+        host: String,
+        path: String,
+        startedAt: Date,
+        onMetrics: @escaping @Sendable (NetworkCallMetrics) -> Void
+    ) {
+        self.callID = callID
+        self.host = host
+        self.path = path
+        self.startedAt = startedAt
+        self.onMetrics = onMetrics
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didFinishCollecting metrics: URLSessionTaskMetrics
+    ) {
+        let tx = metrics.transactionMetrics.last
+        let httpStatus = (tx?.response as? HTTPURLResponse)?.statusCode
+            ?? (task.response as? HTTPURLResponse)?.statusCode
+
+        func msBetween(_ start: Date?, _ end: Date?) -> Int? {
+            guard let start, let end else { return nil }
+            return max(0, Int((end.timeIntervalSince(start) * 1000).rounded()))
+        }
+
+        let collected = NetworkCallMetrics(
+            id: callID,
+            host: host,
+            path: path,
+            httpStatus: httpStatus,
+            networkProtocol: tx?.networkProtocolName,
+            dnsMs: msBetween(tx?.domainLookupStartDate, tx?.domainLookupEndDate),
+            tcpMs: msBetween(tx?.connectStartDate, tx?.connectEndDate),
+            tlsMs: msBetween(tx?.secureConnectionStartDate, tx?.secureConnectionEndDate),
+            ttfbMs: msBetween(tx?.requestStartDate, tx?.responseStartDate),
+            totalMs: max(0, Int((metrics.taskInterval.duration * 1000).rounded())),
+            isOnDevice: false,
+            startedAt: startedAt
+        )
+        onMetrics(collected)
+    }
+}
+
+// MARK: - Lightweight <think>...</think> Inline Reasoning Splitter (DeepSeek / Qwen / Ollama)
+
+private nonisolated struct InlineThinkTagParser {
+    private var insideThink = false
+    private var buffer = ""
+
+    mutating func push(_ chunk: String) -> (reasoning: String, text: String) {
+        buffer += chunk
+        var reasoningOut = ""
+        var textOut = ""
+
+        while !buffer.isEmpty {
+            if insideThink {
+                if let closeRange = buffer.range(of: "</think>") {
+                    reasoningOut += buffer[..<closeRange.lowerBound]
+                    buffer.removeSubrange(..<closeRange.upperBound)
+                    insideThink = false
+                } else {
+                    let safeCount = max(0, buffer.count - 8)
+                    if safeCount > 0 {
+                        let splitIdx = buffer.index(buffer.startIndex, offsetBy: safeCount)
+                        reasoningOut += buffer[..<splitIdx]
+                        buffer.removeSubrange(..<splitIdx)
+                    }
+                    break
+                }
+            } else {
+                if let openRange = buffer.range(of: "<think>") {
+                    textOut += buffer[..<openRange.lowerBound]
+                    buffer.removeSubrange(..<openRange.upperBound)
+                    insideThink = true
+                } else {
+                    let safeCount = max(0, buffer.count - 7)
+                    if safeCount > 0 {
+                        let splitIdx = buffer.index(buffer.startIndex, offsetBy: safeCount)
+                        textOut += buffer[..<splitIdx]
+                        buffer.removeSubrange(..<splitIdx)
+                    }
+                    break
+                }
+            }
+        }
+        return (reasoningOut, textOut)
+    }
+
+    mutating func flush() -> (reasoning: String, text: String) {
+        let remaining = buffer
+        buffer = ""
+        return insideThink ? (remaining, "") : ("", remaining)
     }
 }
 
@@ -152,7 +265,7 @@ nonisolated enum ProviderClient {
         }
     }
 
-    // MARK: - Direct Streaming (Zero System Prompt, Vision + Native Tool Calling Ready)
+    // MARK: - Direct Streaming (Zero System Prompt, Vision + Native Tool Calling + Full Telemetry)
 
     static func stream(
         kind: ProviderKind,
@@ -216,7 +329,7 @@ nonisolated enum ProviderClient {
         }
     }
 
-    // MARK: - Anthropic SSE (Text + Vision + Native Tool Use)
+    // MARK: - Anthropic SSE (Text + Thinking + Vision + Native Tool Use + Usage)
 
     private static func streamAnthropic(
         baseURL: String,
@@ -300,10 +413,44 @@ nonisolated enum ProviderClient {
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        let callID = UUID()
+        let host = url.host ?? baseURL
+        let path = url.path
+        let startedAt = Date()
+        continuation.yield(.networkCallStarted(id: callID, host: host, path: path))
+
+        let metricsDelegate = ProviderTaskMetricsDelegate(
+            callID: callID,
+            host: host,
+            path: path,
+            startedAt: startedAt
+        ) { metrics in
+            continuation.yield(.networkMetricsCompleted(metrics))
+        }
+
+        let (bytes, response) = try await URLSession.shared.bytes(for: req, delegate: metricsDelegate)
+        let ttfbMs = max(0, Int((Date().timeIntervalSince(startedAt) * 1000).rounded()))
+        let httpStatus = (response as? HTTPURLResponse)?.statusCode
+        continuation.yield(
+            .networkConnected(
+                NetworkCallMetrics(
+                    id: callID,
+                    host: host,
+                    path: path,
+                    httpStatus: httpStatus,
+                    ttfbMs: ttfbMs,
+                    isOnDevice: false,
+                    startedAt: startedAt
+                )
+            )
+        )
         try await validateStreamHTTP(response: response, bytes: bytes)
 
         var activeToolByBlockIndex: [Int: (id: String, name: String)] = [:]
+        var inputTokens = 0
+        var cachedInputTokens = 0
+        var outputTokens = 0
+        var reasoningChars = 0
 
         for try await line in bytes.lines {
             if Task.isCancelled { break }
@@ -313,18 +460,32 @@ nonisolated enum ProviderClient {
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let type = obj["type"] as? String else { continue }
 
-            if type == "content_block_start",
-               let index = obj["index"] as? Int,
-               let block = obj["content_block"] as? [String: Any],
-               (block["type"] as? String) == "tool_use",
-               let id = block["id"] as? String,
-               let name = block["name"] as? String {
+            if type == "message_start",
+               let msg = obj["message"] as? [String: Any],
+               let usage = msg["usage"] as? [String: Any] {
+                inputTokens = usage["input_tokens"] as? Int ?? inputTokens
+                cachedInputTokens = usage["cache_read_input_tokens"] as? Int ?? cachedInputTokens
+                continuation.yield(.usage(input: inputTokens, cachedInput: cachedInputTokens, output: outputTokens, reasoning: reasoningChars / 4))
+            } else if type == "message_delta",
+                      let usage = obj["usage"] as? [String: Any] {
+                outputTokens = usage["output_tokens"] as? Int ?? outputTokens
+                continuation.yield(.usage(input: inputTokens, cachedInput: cachedInputTokens, output: outputTokens, reasoning: reasoningChars / 4))
+            } else if type == "content_block_start",
+                      let index = obj["index"] as? Int,
+                      let block = obj["content_block"] as? [String: Any],
+                      (block["type"] as? String) == "tool_use",
+                      let id = block["id"] as? String,
+                      let name = block["name"] as? String {
                 activeToolByBlockIndex[index] = (id, name)
             } else if type == "content_block_delta",
                       let delta = obj["delta"] as? [String: Any] {
-                if let text = delta["text"] as? String {
+                let deltaType = delta["type"] as? String
+                if deltaType == "thinking_delta", let thinking = delta["thinking"] as? String, !thinking.isEmpty {
+                    reasoningChars += thinking.count
+                    continuation.yield(.reasoning(thinking))
+                } else if let text = delta["text"] as? String {
                     continuation.yield(.text(text))
-                } else if (delta["type"] as? String) == "input_json_delta",
+                } else if deltaType == "input_json_delta",
                           let partialJSON = delta["partial_json"] as? String,
                           let index = obj["index"] as? Int,
                           let active = activeToolByBlockIndex[index] {
@@ -337,7 +498,7 @@ nonisolated enum ProviderClient {
         }
     }
 
-    // MARK: - Google Gemini SSE (Text + Vision + Native Function Calling)
+    // MARK: - Google Gemini SSE (Text + Thoughts + Vision + Native Function Calling + Usage)
 
     private static func streamGemini(
         baseURL: String,
@@ -419,7 +580,37 @@ nonisolated enum ProviderClient {
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        let callID = UUID()
+        let host = url.host ?? baseURL
+        let path = url.path
+        let startedAt = Date()
+        continuation.yield(.networkCallStarted(id: callID, host: host, path: path))
+
+        let metricsDelegate = ProviderTaskMetricsDelegate(
+            callID: callID,
+            host: host,
+            path: path,
+            startedAt: startedAt
+        ) { metrics in
+            continuation.yield(.networkMetricsCompleted(metrics))
+        }
+
+        let (bytes, response) = try await URLSession.shared.bytes(for: req, delegate: metricsDelegate)
+        let ttfbMs = max(0, Int((Date().timeIntervalSince(startedAt) * 1000).rounded()))
+        let httpStatus = (response as? HTTPURLResponse)?.statusCode
+        continuation.yield(
+            .networkConnected(
+                NetworkCallMetrics(
+                    id: callID,
+                    host: host,
+                    path: path,
+                    httpStatus: httpStatus,
+                    ttfbMs: ttfbMs,
+                    isOnDevice: false,
+                    startedAt: startedAt
+                )
+            )
+        )
         try await validateStreamHTTP(response: response, bytes: bytes)
 
         for try await line in bytes.lines {
@@ -427,14 +618,29 @@ nonisolated enum ProviderClient {
             guard line.hasPrefix("data: ") else { continue }
             let jsonStr = String(line.dropFirst(6))
             guard let data = jsonStr.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let candidates = obj["candidates"] as? [[String: Any]],
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+
+            if let usage = obj["usageMetadata"] as? [String: Any] {
+                let input = usage["promptTokenCount"] as? Int ?? 0
+                let cached = usage["cachedContentTokenCount"] as? Int ?? 0
+                let output = usage["candidatesTokenCount"] as? Int ?? 0
+                let thoughts = usage["thoughtsTokenCount"] as? Int ?? 0
+                if input > 0 || output > 0 || thoughts > 0 {
+                    continuation.yield(.usage(input: input, cachedInput: cached, output: output, reasoning: thoughts))
+                }
+            }
+
+            guard let candidates = obj["candidates"] as? [[String: Any]],
                   let content = candidates.first?["content"] as? [String: Any],
                   let parts = content["parts"] as? [[String: Any]] else { continue }
 
             for part in parts {
-                if let text = part["text"] as? String {
-                    continuation.yield(.text(text))
+                if let text = part["text"] as? String, !text.isEmpty {
+                    if (part["thought"] as? Bool) == true {
+                        continuation.yield(.reasoning(text))
+                    } else {
+                        continuation.yield(.text(text))
+                    }
                 } else if let fnCall = part["functionCall"] as? [String: Any],
                           let name = fnCall["name"] as? String {
                     let argsObj = fnCall["args"] as? [String: Any] ?? [:]
@@ -446,7 +652,7 @@ nonisolated enum ProviderClient {
         }
     }
 
-    // MARK: - OpenAI & Custom OpenAI-Compatible SSE (Text + Vision + Native Tool Calling)
+    // MARK: - OpenAI & Custom OpenAI-Compatible SSE (Text + Reasoning + Vision + Tools + Usage)
 
     private static func streamOpenAICompatible(
         baseURL: String,
@@ -510,6 +716,7 @@ nonisolated enum ProviderClient {
         var body: [String: Any] = [
             "model": modelID,
             "stream": true,
+            "stream_options": ["include_usage": true],
             "messages": messagesPayload,
         ]
         if !tools.isEmpty {
@@ -526,10 +733,41 @@ nonisolated enum ProviderClient {
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: req)
+        let callID = UUID()
+        let host = url.host ?? baseURL
+        let path = url.path
+        let startedAt = Date()
+        continuation.yield(.networkCallStarted(id: callID, host: host, path: path))
+
+        let metricsDelegate = ProviderTaskMetricsDelegate(
+            callID: callID,
+            host: host,
+            path: path,
+            startedAt: startedAt
+        ) { metrics in
+            continuation.yield(.networkMetricsCompleted(metrics))
+        }
+
+        let (bytes, response) = try await URLSession.shared.bytes(for: req, delegate: metricsDelegate)
+        let ttfbMs = max(0, Int((Date().timeIntervalSince(startedAt) * 1000).rounded()))
+        let httpStatus = (response as? HTTPURLResponse)?.statusCode
+        continuation.yield(
+            .networkConnected(
+                NetworkCallMetrics(
+                    id: callID,
+                    host: host,
+                    path: path,
+                    httpStatus: httpStatus,
+                    ttfbMs: ttfbMs,
+                    isOnDevice: false,
+                    startedAt: startedAt
+                )
+            )
+        )
         try await validateStreamHTTP(response: response, bytes: bytes)
 
         var activeToolByIndex: [Int: (id: String, name: String)] = [:]
+        var thinkParser = InlineThinkTagParser()
 
         for try await line in bytes.lines {
             if Task.isCancelled { break }
@@ -538,12 +776,37 @@ nonisolated enum ProviderClient {
             if jsonStr == "[DONE]" { break }
 
             guard let data = jsonStr.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let choices = obj["choices"] as? [[String: Any]],
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+
+            if let usage = obj["usage"] as? [String: Any] {
+                let promptTokens = usage["prompt_tokens"] as? Int ?? 0
+                let completionTokens = usage["completion_tokens"] as? Int ?? 0
+                let promptDetails = usage["prompt_tokens_details"] as? [String: Any]
+                let completionDetails = usage["completion_tokens_details"] as? [String: Any]
+                let cached = promptDetails?["cached_tokens"] as? Int ?? 0
+                let reasoning = completionDetails?["reasoning_tokens"] as? Int ?? 0
+                if promptTokens > 0 || completionTokens > 0 {
+                    continuation.yield(.usage(input: promptTokens, cachedInput: cached, output: completionTokens, reasoning: reasoning))
+                }
+            }
+
+            guard let choices = obj["choices"] as? [[String: Any]],
                   let delta = choices.first?["delta"] as? [String: Any] else { continue }
 
-            if let content = delta["content"] as? String {
-                continuation.yield(.text(content))
+            // Native reasoning_content / reasoning fields (DeepSeek, OpenRouter, Ollama, Qwen, xAI)
+            if let reasoning = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String),
+               !reasoning.isEmpty {
+                continuation.yield(.reasoning(reasoning))
+            }
+
+            if let content = delta["content"] as? String, !content.isEmpty {
+                let parsed = thinkParser.push(content)
+                if !parsed.reasoning.isEmpty {
+                    continuation.yield(.reasoning(parsed.reasoning))
+                }
+                if !parsed.text.isEmpty {
+                    continuation.yield(.text(parsed.text))
+                }
             }
 
             if let toolCallDeltas = delta["tool_calls"] as? [[String: Any]] {
@@ -567,6 +830,14 @@ nonisolated enum ProviderClient {
                     }
                 }
             }
+        }
+
+        let flushed = thinkParser.flush()
+        if !flushed.reasoning.isEmpty {
+            continuation.yield(.reasoning(flushed.reasoning))
+        }
+        if !flushed.text.isEmpty {
+            continuation.yield(.text(flushed.text))
         }
     }
 

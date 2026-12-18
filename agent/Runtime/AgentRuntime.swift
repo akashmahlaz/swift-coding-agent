@@ -58,6 +58,10 @@ final class AgentRuntime {
     private var liveSessions: [UUID: LiveThreadSession] = [:]
     private var activeAssistantMessage: AgentMessage?
     private var activeToolEventsByCallID: [String: ToolExecutionEvent] = [:]
+    private var activeToolStartDates: [String: Date] = [:]
+    private var activeTrace: ExecutionTrace?
+    private var reasoningStartedAt: Date?
+    private var firstOutputTokenAt: Date?
 
     init() {
         AgentToolApprovalBridge.shared.configure(runtime: self)
@@ -144,6 +148,7 @@ final class AgentRuntime {
         activeTask = nil
         isGenerating = false
         activeStatusText = ""
+        ExecutionTraceBus.shared.setObserver(nil)
         if let pending = pendingApproval {
             pending.resolve(false)
             pendingApproval = nil
@@ -282,6 +287,41 @@ final class AgentRuntime {
         }
     }
 
+    private func persistActiveTrace() {
+        guard let msg = activeAssistantMessage, let trace = activeTrace else { return }
+        msg.executionTrace = trace
+    }
+
+    private func handleTraceBusEvent(_ event: ExecutionTraceBusEvent) {
+        guard var trace = activeTrace else { return }
+        switch event {
+        case .networkCallStarted(let id, let host, let path):
+            trace.phaseLabel = "Connecting to \(host)…"
+            activeStatusText = "Connecting to \(host)…"
+            let pending = NetworkCallMetrics(id: id, host: host, path: path, isOnDevice: false)
+            trace.networkCalls.append(pending)
+
+        case .networkConnected(let metrics):
+            if let idx = trace.networkCalls.firstIndex(where: { $0.id == metrics.id }) {
+                trace.networkCalls[idx] = metrics
+            } else {
+                trace.networkCalls.append(metrics)
+            }
+            let ttfbLabel = metrics.ttfbMs.map { " · \($0) ms" } ?? ""
+            trace.phaseLabel = "Connected to \(metrics.host)\(ttfbLabel)"
+            activeStatusText = trace.phaseLabel
+
+        case .networkMetricsCompleted(let metrics):
+            if let idx = trace.networkCalls.firstIndex(where: { $0.id == metrics.id }) {
+                trace.networkCalls[idx] = metrics
+            } else {
+                trace.networkCalls.append(metrics)
+            }
+        }
+        activeTrace = trace
+        persistActiveTrace()
+    }
+
     private func streamReply(
         for userMessage: AgentMessage,
         priorMessages: [AgentMessage],
@@ -308,18 +348,42 @@ final class AgentRuntime {
         )
         thread.messages.append(assistantMessage)
 
+        let startTime = Date()
+        let activeToolCount = toolsEnabled ? AgentToolRegistry.defaultTools.count : 0
+
         isGenerating = true
         activeAssistantMessage = assistantMessage
         activeToolEventsByCallID = [:]
+        activeToolStartDates = [:]
+        reasoningStartedAt = nil
+        firstOutputTokenAt = nil
+
+        let initialPhase: String
         if storedAttachments.isEmpty {
-            activeStatusText = "Streaming…"
+            initialPhase = "Preparing request…"
         } else if storedAttachments.contains(where: { !$0.isImage }) {
-            activeStatusText = "Reading attachments…"
+            initialPhase = "Reading attachments…"
         } else {
-            activeStatusText = "Analyzing image…"
+            initialPhase = "Analyzing image…"
+        }
+        activeStatusText = initialPhase
+
+        activeTrace = ExecutionTrace(
+            modelLabel: selectedModelID,
+            phaseLabel: initialPhase,
+            usage: TokenUsageMetrics(
+                activeToolCount: activeToolCount,
+                attachmentCount: storedAttachments.count
+            )
+        )
+        persistActiveTrace()
+
+        ExecutionTraceBus.shared.setObserver { [weak self] busEvent in
+            Task { @MainActor [weak self] in
+                self?.handleTraceBusEvent(busEvent)
+            }
         }
 
-        let startTime = Date()
         let threadID = thread.id
         let resolvedCustom = resolveCustomProvider(for: selectedModelID, in: modelContext)
         let resolvedCoreAI = resolveCoreAIModel(for: selectedModelID, in: modelContext)
@@ -338,12 +402,26 @@ final class AgentRuntime {
         activeTask = Task { [weak self] in
             guard let self else { return }
             defer {
+                let totalMs = max(1, Int((Date().timeIntervalSince(startTime) * 1000).rounded()))
+                if var finalTrace = self.activeTrace {
+                    finalTrace.totalDurationMs = totalMs
+                    finalTrace.phaseLabel = ""
+                    if finalTrace.reasoningDurationMs == nil, let rStart = self.reasoningStartedAt {
+                        finalTrace.reasoningDurationMs = max(1, Int((Date().timeIntervalSince(rStart) * 1000).rounded()))
+                    }
+                    assistantMessage.executionTrace = finalTrace
+                }
+                ExecutionTraceBus.shared.setObserver(nil)
                 self.isGenerating = false
                 self.activeStatusText = ""
                 self.activeAssistantMessage = nil
                 self.activeToolEventsByCallID = [:]
+                self.activeToolStartDates = [:]
+                self.activeTrace = nil
+                self.reasoningStartedAt = nil
+                self.firstOutputTokenAt = nil
                 assistantMessage.isStreaming = false
-                assistantMessage.latencyMs = Int(Date().timeIntervalSince(startTime) * 1000)
+                assistantMessage.latencyMs = totalMs
                 thread.updatedAt = Date()
                 try? modelContext.save()
                 SpotlightIndexService.shared.index(thread: thread)
@@ -394,6 +472,23 @@ final class AgentRuntime {
                     targetRoute = .onDevice
                 }
 
+                if var trace = self.activeTrace {
+                    trace.modelLabel = targetRoute.displayLabel
+                    if targetRoute.isOnDevice {
+                        trace.phaseLabel = "Running on Apple Silicon…"
+                        trace.networkCalls = [
+                            NetworkCallMetrics(
+                                host: "Apple Silicon",
+                                path: "On-Device",
+                                isOnDevice: true,
+                                startedAt: startTime
+                            )
+                        ]
+                    }
+                    self.activeTrace = trace
+                    self.persistActiveTrace()
+                }
+
                 // Single live macOS 27 LanguageModelSession per thread backed by AgentDynamicProfile
                 let session = self.dynamicSession(
                     for: threadID,
@@ -418,7 +513,74 @@ final class AgentRuntime {
 
                 for try await partial in stream {
                     if Task.isCancelled { break }
-                    assistantMessage.content = partial.content
+                    let now = Date()
+
+                    // 1. Live macOS 27 Transcript Reasoning Extraction
+                    let liveReasoning = Self.extractReasoningText(from: partial.transcriptEntries)
+                    if !liveReasoning.isEmpty {
+                        if self.reasoningStartedAt == nil {
+                            self.reasoningStartedAt = now
+                        }
+                        if var trace = self.activeTrace {
+                            trace.reasoningText = liveReasoning
+                            if partial.content.isEmpty {
+                                let elapsed = max(1, Int((now.timeIntervalSince(self.reasoningStartedAt ?? startTime) * 1000).rounded()))
+                                trace.reasoningDurationMs = elapsed
+                                trace.phaseLabel = "Thinking… \(String(format: "%.1fs", Double(elapsed) / 1000.0))"
+                                self.activeStatusText = trace.phaseLabel
+                            }
+                            self.activeTrace = trace
+                        }
+                    }
+
+                    // 2. Live Text Content + On-Device TTFB / Reasoning Completion
+                    if !partial.content.isEmpty {
+                        if self.firstOutputTokenAt == nil {
+                            self.firstOutputTokenAt = now
+                            if let rStart = self.reasoningStartedAt, self.activeTrace?.reasoningDurationMs == nil || self.activeTrace?.phaseLabel.hasPrefix("Thinking") == true {
+                                self.activeTrace?.reasoningDurationMs = max(1, Int((now.timeIntervalSince(rStart) * 1000).rounded()))
+                            }
+                            if targetRoute.isOnDevice,
+                               var trace = self.activeTrace,
+                               !trace.networkCalls.isEmpty {
+                                trace.networkCalls[0].ttfbMs = max(1, Int((now.timeIntervalSince(startTime) * 1000).rounded()))
+                                self.activeTrace = trace
+                            }
+                        }
+                        assistantMessage.content = partial.content
+                    }
+
+                    // 3. Live macOS 27 LanguageModelSession.Usage + Real Tokens/Second
+                    let sdkUsage = partial.usage
+                    if var trace = self.activeTrace {
+                        var usage = trace.usage ?? TokenUsageMetrics(
+                            activeToolCount: activeToolCount,
+                            attachmentCount: storedAttachments.count
+                        )
+                        if sdkUsage.input.totalTokenCount > 0 {
+                            usage.inputTokens = sdkUsage.input.totalTokenCount
+                        }
+                        if sdkUsage.input.cachedTokenCount > 0 {
+                            usage.cachedInputTokens = sdkUsage.input.cachedTokenCount
+                        }
+                        let estimatedOut = max(sdkUsage.output.totalTokenCount, partial.content.count / 4)
+                        usage.outputTokens = estimatedOut
+                        if sdkUsage.output.reasoningTokenCount > 0 {
+                            usage.reasoningTokens = sdkUsage.output.reasoningTokenCount
+                        } else if !trace.reasoningText.isEmpty {
+                            usage.reasoningTokens = max(1, trace.reasoningText.count / 4)
+                        }
+                        if let firstOut = self.firstOutputTokenAt, estimatedOut > 2 {
+                            let dt = max(0.05, now.timeIntervalSince(firstOut))
+                            let tps = Double(estimatedOut) / dt
+                            usage.tokensPerSecond = tps
+                            trace.phaseLabel = String(format: "Streaming · %.0f tok/s", tps)
+                            self.activeStatusText = trace.phaseLabel
+                        }
+                        trace.usage = usage
+                        self.activeTrace = trace
+                        self.persistActiveTrace()
+                    }
                 }
             } catch is CancellationError {
                 if assistantMessage.content.isEmpty {
@@ -429,6 +591,26 @@ final class AgentRuntime {
                 assistantMessage.content = "Error: \(error.localizedDescription)"
             }
         }
+    }
+
+    private static func extractReasoningText(from entries: ArraySlice<Transcript.Entry>) -> String {
+        var parts: [String] = []
+        for entry in entries {
+            if case .reasoning(let reasoning) = entry {
+                let text = reasoning.segments.compactMap { seg -> String? in
+                    switch seg {
+                    case .text(let t): return t.content
+                    case .structure(let s): return s.content.jsonString
+                    case .attachment: return nil
+                    @unknown default: return nil
+                    }
+                }.joined(separator: "\n")
+                if !text.isEmpty {
+                    parts.append(text)
+                }
+            }
+        }
+        return parts.joined(separator: "\n\n")
     }
 
     private func dynamicSession(
@@ -452,16 +634,31 @@ final class AgentRuntime {
                     self.activeProfileLabel = label
                 case .promptStarted:
                     break
+                case .reasoningReceived(let text):
+                    if var trace = self.activeTrace {
+                        if self.reasoningStartedAt == nil {
+                            self.reasoningStartedAt = Date()
+                        }
+                        if text.count >= trace.reasoningText.count {
+                            trace.reasoningText = text
+                        }
+                        self.activeTrace = trace
+                        self.persistActiveTrace()
+                    }
                 case .responseCompleted:
                     break
                 case .historyWindowedForOnDevice(_, let kept):
                     if self.isGenerating {
                         self.activeStatusText = "On-Device (last \(kept) turns)…"
                     }
-                case .toolCallStarted(let callID, let name):
+                case .toolCallStarted(let callID, let name, let argumentsJSON):
+                    let runningLabel = AgentToolRegistry.runningStatus(for: name)
                     if self.isGenerating {
-                        self.activeStatusText = AgentToolRegistry.runningStatus(for: name)
+                        self.activeStatusText = runningLabel
                     }
+                    let now = Date()
+                    self.activeToolStartDates[callID] = now
+
                     if let msg = self.activeAssistantMessage {
                         let toolEvent = ToolExecutionEvent(
                             toolName: name,
@@ -472,9 +669,38 @@ final class AgentRuntime {
                         msg.toolEvents.append(toolEvent)
                         self.activeToolEventsByCallID[callID] = toolEvent
                     }
-                case .toolCallCompleted(let callID, _):
+
+                    if var trace = self.activeTrace {
+                        trace.phaseLabel = runningLabel
+                        let step = TraceStep(
+                            id: callID,
+                            kind: .tool,
+                            title: AgentToolRegistry.displayTitle(for: name),
+                            detail: argumentsJSON,
+                            startedAt: now,
+                            status: .running
+                        )
+                        trace.steps.append(step)
+                        self.activeTrace = trace
+                        self.persistActiveTrace()
+                    }
+
+                case .toolCallCompleted(let callID, _, let outputPreview):
+                    let elapsedMs: Int? = self.activeToolStartDates[callID].map {
+                        max(1, Int((Date().timeIntervalSince($0) * 1000).rounded()))
+                    }
                     if let toolEvent = self.activeToolEventsByCallID[callID] {
                         toolEvent.status = .completed
+                    }
+                    if var trace = self.activeTrace {
+                        if let idx = trace.steps.firstIndex(where: { $0.id == callID }) {
+                            trace.steps[idx].status = .completed
+                            trace.steps[idx].durationMs = elapsedMs
+                            trace.steps[idx].outputPreview = outputPreview
+                        }
+                        trace.phaseLabel = "Streaming…"
+                        self.activeTrace = trace
+                        self.persistActiveTrace()
                     }
                     if self.isGenerating {
                         self.activeStatusText = "Streaming…"
