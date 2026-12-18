@@ -45,9 +45,10 @@ struct agentApp: App {
     }()
 
     var body: some Scene {
-        WindowGroup(id: "main-agent-window") {
+        Window("Agent", id: "main-agent-window") {
             ContentView()
                 .environment(runtime)
+                .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
                 .onAppear {
                     AgentAppBridge.shared.configure(
                         modelContainer: sharedModelContainer,
@@ -61,6 +62,12 @@ struct agentApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1120, height: 760)
         .commands {
+            CommandGroup(replacing: .newItem) {
+                Button("New Conversation") {
+                    runtime.requestNewConversation()
+                }
+                .keyboardShortcut("n", modifiers: .command)
+            }
             CommandGroup(replacing: .appSettings) {
                 Button("Settings…") {
                     runtime.openSettings(tab: "general")
