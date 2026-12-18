@@ -81,7 +81,7 @@ struct AmbientAuraView: View {
     private var paletteColors: [Color] {
         let edge = colorScheme == .dark ? Color.clear : Color.clear
         switch providerKind {
-        case .appleOnDevice, .applePrivateCloud:
+        case .appleOnDevice, .applePrivateCloud, .coreAI:
             // Deep midnight sapphire & iris in dark mode; luminous sky-violet mist in light mode
             let c1 = colorScheme == .dark
                 ? Color(red: 0.14, green: 0.28, blue: 0.72)

@@ -79,7 +79,7 @@ struct ProviderLogoView: View {
         case .anthropic: return "LogoClaude"
         case .googleGemini: return "LogoGemini"
         case .openAI: return "LogoOpenAI"
-        case .appleOnDevice, .applePrivateCloud, .custom: return nil
+        case .appleOnDevice, .applePrivateCloud, .coreAI, .custom: return nil
         }
     }
 }

@@ -4,14 +4,17 @@
 //
 
 import AppKit
+import CoreAI
 import Foundation
 import SwiftData
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum SettingsPaneID: String, CaseIterable, Identifiable {
     case general = "general"
     case appearance = "appearance"
     case providers = "providers"
+    case coreAI = "core_ai"
     case privacy = "privacy"
 
     var id: String { rawValue }
@@ -21,6 +24,7 @@ enum SettingsPaneID: String, CaseIterable, Identifiable {
         case .general: return "General"
         case .appearance: return "Appearance"
         case .providers: return "Providers"
+        case .coreAI: return "Core AI"
         case .privacy: return "Privacy & Data"
         }
     }
@@ -30,6 +34,7 @@ enum SettingsPaneID: String, CaseIterable, Identifiable {
         case .general: return "slider.horizontal.3"
         case .appearance: return "paintbrush"
         case .providers: return "cpu"
+        case .coreAI: return "memorychip"
         case .privacy: return "lock.shield"
         }
     }
@@ -39,6 +44,7 @@ enum SettingsPaneID: String, CaseIterable, Identifiable {
         case .general: return ["general", "default", "model", "thinking", "reasoning", "direct", "spotlight", "search", "index"]
         case .appearance: return ["appearance", "theme", "dark", "light", "font", "text", "size", "code"]
         case .providers: return ["providers", "api", "key", "claude", "anthropic", "gemini", "google", "openai", "gpt", "ollama", "lm studio", "mlx", "openrouter", "groq", "deepseek", "custom", "endpoint", "models"]
+        case .coreAI: return ["core ai", "coreai", "aimodel", "aimodelc", "neural engine", "apple silicon", "local", "specialize", "cache"]
         case .privacy: return ["privacy", "data", "keychain", "security", "system prompt", "history", "clear"]
         }
     }
@@ -108,6 +114,8 @@ struct SettingsView: View {
                         AppearanceSettingsPane()
                     case .providers:
                         ProvidersSettingsPane()
+                    case .coreAI:
+                        CoreAISettingsPane()
                     case .privacy:
                         PrivacySettingsPane()
                     }
@@ -165,7 +173,7 @@ struct SettingsView: View {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 2) {
                     let group1 = matchingPanes.filter { $0 == .general || $0 == .appearance }
-                    let group2 = matchingPanes.filter { $0 == .providers }
+                    let group2 = matchingPanes.filter { $0 == .providers || $0 == .coreAI }
                     let group3 = matchingPanes.filter { $0 == .privacy }
 
                     ForEach(group1) { pane in
@@ -1670,3 +1678,308 @@ private struct PrivacySettingsPane: View {
         }
     }
 }
+
+// MARK: - Core AI Settings Pane (macOS 27 On-Device .aimodel / .aimodelc Runtime)
+
+private struct CoreAISettingsPane: View {
+    @Environment(\.modelContext) private var modelContext
+    @Query(sort: \LocalCoreAIModel.createdAt, order: .reverse) private var coreAIModels: [LocalCoreAIModel]
+
+    @State private var specializingIDs: Set<UUID> = []
+    @State private var statusMessage: String? = nil
+    @State private var statusIsError: Bool = false
+
+    private var architectureName: String {
+        CoreAIRuntimeService.deviceArchitectureName
+    }
+
+    private var computeUnits: [String] {
+        CoreAIRuntimeService.availableComputeUnitNames
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 28) {
+                // 1. Apple Silicon Hardware Telemetry
+                VStack(alignment: .leading, spacing: 0) {
+                    SettingsSectionHeader(title: "Apple Silicon Runtime")
+
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 8) {
+                                Text("Device architecture")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                SettingsInlineBadge(text: architectureName)
+                            }
+                            Text("Core AI compiles `.aimodel` and `.aimodelc` bundles specifically for this Mac’s silicon.")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer(minLength: 16)
+
+                        HStack(spacing: 6) {
+                            ForEach(computeUnits, id: \.self) { unit in
+                                SettingsInlineBadge(text: unit)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 14)
+                }
+
+                // 2. Local .aimodel Library
+                VStack(alignment: .leading, spacing: 0) {
+                    SettingsSectionHeader(
+                        title: "On-device models",
+                        trailing: AnyView(
+                            SettingsActionPillButton(title: "Import .aimodel…") {
+                                importCoreAIModel()
+                            }
+                        )
+                    )
+
+                    if let statusMessage {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(statusIsError ? Color.red : Color.green)
+                                .frame(width: 6, height: 6)
+                            Text(statusMessage)
+                                .font(.system(size: 12))
+                                .foregroundStyle(statusIsError ? AnyShapeStyle(Color.red) : AnyShapeStyle(.secondary))
+                        }
+                        .padding(.bottom, 10)
+                    }
+
+                    if coreAIModels.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "memorychip")
+                                .font(.system(size: 22))
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundStyle(.tertiary)
+                            Text("No Core AI models imported")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(.primary)
+                            Text("Import a `.aimodel` or compiled `.aimodelc` bundle to specialize it for Apple Silicon and run it locally.")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 380)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 28)
+                    } else {
+                        ForEach(Array(coreAIModels.enumerated()), id: \.element.id) { index, record in
+                            coreAIModelRow(record)
+                            if index < coreAIModels.count - 1 {
+                                Divider().opacity(0.45)
+                            }
+                        }
+                    }
+                }
+
+                // 3. Specialization Cache
+                VStack(alignment: .leading, spacing: 0) {
+                    SettingsSectionHeader(title: "Specialization cache")
+
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Compiled model cache")
+                                .font(.system(size: 13.5, weight: .medium))
+                            Text("Clears cached Apple Silicon executables in `AIModelCache.default`. Models will re-specialize on next load.")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer(minLength: 16)
+
+                        SettingsActionPillButton(title: "Clear cache", role: .destructive) {
+                            do {
+                                try CoreAIRuntimeService.clearAllCaches()
+                                for record in coreAIModels {
+                                    record.specializationBookmarkData = nil
+                                    record.isSpecialized = false
+                                }
+                                try? modelContext.save()
+                                statusIsError = false
+                                statusMessage = "Cleared Core AI specialization cache"
+                            } catch {
+                                statusIsError = true
+                                statusMessage = error.localizedDescription
+                            }
+                        }
+                    }
+                    .padding(.vertical, 14)
+                }
+            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 22)
+        }
+        .scrollEdgeEffectStyle(.soft, for: .vertical)
+    }
+
+    private func coreAIModelRow(_ record: LocalCoreAIModel) -> some View {
+        let isBusy = specializingIDs.contains(record.id)
+        let functionsText = record.functionNames.isEmpty
+            ? record.filePath
+            : "Functions: \(record.functionNames.joined(separator: ", "))"
+
+        return HStack(alignment: .center, spacing: 14) {
+            Image(systemName: "cpu")
+                .font(.system(size: 17, weight: .medium))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(.secondary)
+                .frame(width: 24, height: 24)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 7) {
+                    Text(record.name.isEmpty ? "Core AI Model" : record.name)
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    if record.isSpecialized {
+                        SettingsInlineBadge(text: "Specialized · \(record.lastSpecializedArchitecture)")
+                    } else {
+                        SettingsInlineBadge(text: "Unspecialized")
+                    }
+                }
+
+                Text(functionsText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 12)
+
+            Picker("", selection: Binding(
+                get: { record.computePreference },
+                set: { newPref in
+                    record.computePreference = newPref
+                    record.isSpecialized = false
+                    record.specializationBookmarkData = nil
+                    try? modelContext.save()
+                }
+            )) {
+                ForEach(CoreAIComputePreference.allCases) { pref in
+                    Text(pref.title).tag(pref)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 118)
+
+            if isBusy {
+                ProgressView()
+                    .controlSize(.mini)
+                    .frame(width: 78)
+            } else {
+                SettingsActionPillButton(title: record.isSpecialized ? "Re-run" : "Specialize") {
+                    specializeModel(record)
+                }
+            }
+
+            Button(role: .destructive) {
+                removeCoreAIModel(record)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 26, height: 26)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Remove model")
+        }
+        .padding(.vertical, 12)
+    }
+
+    private func importCoreAIModel() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Core AI Model"
+        panel.message = "Select a .aimodel or compiled .aimodelc package."
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.treatsFilePackagesAsDirectories = false
+
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        let ext = url.pathExtension.lowercased()
+        guard ext == "aimodel" || ext == "aimodelc" else {
+            statusIsError = true
+            statusMessage = "Please select a .aimodel or .aimodelc package."
+            return
+        }
+
+        let bookmark = (try? url.bookmarkData(
+            options: [.withSecurityScope],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )) ?? Data()
+
+        let inspection = try? CoreAIRuntimeService.inspectAsset(at: url)
+        let record = LocalCoreAIModel(
+            name: inspection?.displayName ?? url.deletingPathExtension().lastPathComponent,
+            filePath: url.path,
+            securityBookmarkData: bookmark,
+            author: inspection?.author ?? "",
+            license: inspection?.license ?? "",
+            modelDescription: inspection?.modelDescription ?? "",
+            functionNames: inspection?.functionNames ?? [],
+            computeTypes: inspection?.computeTypes ?? [],
+            storageTypes: inspection?.storageTypes ?? [],
+            computePreference: .automatic
+        )
+
+        modelContext.insert(record)
+        try? modelContext.save()
+        statusIsError = false
+        statusMessage = "Imported \(record.name)"
+    }
+
+    private func specializeModel(_ record: LocalCoreAIModel) {
+        specializingIDs.insert(record.id)
+        statusMessage = nil
+
+        let secBookmark = record.securityBookmarkData
+        let path = record.filePath
+        let pref = record.computePreference
+        let recordID = record.id
+
+        Task {
+            do {
+                let result = try await CoreAIRuntimeService.specialize(
+                    securityBookmarkData: secBookmark,
+                    fallbackPath: path,
+                    computePreference: pref
+                )
+                record.specializationBookmarkData = result.bookmarkData
+                record.functionNames = result.functionNames
+                record.lastSpecializedArchitecture = result.architectureName
+                record.lastSpecializedAt = Date()
+                record.isSpecialized = true
+                try? modelContext.save()
+
+                statusIsError = false
+                statusMessage = "Specialized \(record.name) for \(result.architectureName) in \(result.elapsedMs) ms"
+            } catch {
+                statusIsError = true
+                statusMessage = "Specialization failed: \(error.localizedDescription)"
+            }
+            specializingIDs.remove(recordID)
+        }
+    }
+
+    private func removeCoreAIModel(_ record: LocalCoreAIModel) {
+        CoreAIRuntimeService.clearCache(
+            specializationBookmarkData: record.specializationBookmarkData,
+            securityBookmarkData: record.securityBookmarkData,
+            fallbackPath: record.filePath
+        )
+        modelContext.delete(record)
+        try? modelContext.save()
+        statusIsError = false
+        statusMessage = "Removed \(record.name)"
+    }
+}
+

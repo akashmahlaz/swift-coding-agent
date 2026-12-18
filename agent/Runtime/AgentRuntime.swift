@@ -202,6 +202,7 @@ final class AgentRuntime {
         let startTime = Date()
         let threadID = thread.id
         let resolvedCustom = resolveCustomProvider(for: selectedModelID, in: modelContext)
+        let resolvedCoreAI = resolveCoreAIModel(for: selectedModelID, in: modelContext)
         let imagePayloads: [(label: String, cgImage: CGImage)] = attachments.compactMap { att in
             guard let cg = att.cgImage else { return nil }
             return (att.filename, cg)
@@ -233,6 +234,16 @@ final class AgentRuntime {
                         return
                     }
                     targetRoute = .privateCloud
+                } else if selectedModelID.hasPrefix("coreai."), let coreAIRecord = resolvedCoreAI {
+                    let coreAIModel = CoreAILanguageModel(
+                        recordID: coreAIRecord.id,
+                        modelName: coreAIRecord.name,
+                        filePath: coreAIRecord.filePath,
+                        securityBookmarkData: coreAIRecord.securityBookmarkData,
+                        specializationBookmarkData: coreAIRecord.specializationBookmarkData,
+                        computePreference: coreAIRecord.computePreference
+                    )
+                    targetRoute = .coreAI(coreAIModel)
                 } else if selectedModelID.hasPrefix("custom."), let resolved = resolvedCustom {
                     let externalModel = ExternalLanguageModel(
                         kind: resolved.provider.kind,
@@ -334,6 +345,19 @@ final class AgentRuntime {
         if selectedModelID == "apple.private_cloud" {
             return Self.hasPrivateCloudEntitlement ? .privateCloud : nil
         }
+        if selectedModelID.hasPrefix("coreai."),
+           let coreAIRecord = resolveCoreAIModel(for: selectedModelID, in: modelContext) {
+            return .coreAI(
+                CoreAILanguageModel(
+                    recordID: coreAIRecord.id,
+                    modelName: coreAIRecord.name,
+                    filePath: coreAIRecord.filePath,
+                    securityBookmarkData: coreAIRecord.securityBookmarkData,
+                    specializationBookmarkData: coreAIRecord.specializationBookmarkData,
+                    computePreference: coreAIRecord.computePreference
+                )
+            )
+        }
         if selectedModelID.hasPrefix("custom."),
            let resolved = resolveCustomProvider(for: selectedModelID, in: modelContext) {
             return .external(
@@ -347,6 +371,18 @@ final class AgentRuntime {
             )
         }
         return .onDevice
+    }
+
+    private func resolveCoreAIModel(
+        for selectedModelID: String,
+        in modelContext: ModelContext
+    ) -> LocalCoreAIModel? {
+        guard selectedModelID.hasPrefix("coreai.") else { return nil }
+        let uuidPart = String(selectedModelID.dropFirst(7))
+        guard let targetID = UUID(uuidString: uuidPart) else { return nil }
+        let descriptor = FetchDescriptor<LocalCoreAIModel>()
+        guard let all = try? modelContext.fetch(descriptor) else { return nil }
+        return all.first(where: { $0.id == targetID })
     }
 
     private func buildHistoryEntries(from messages: [AgentMessage]) -> [Transcript.Entry] {

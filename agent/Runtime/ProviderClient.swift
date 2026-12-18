@@ -114,7 +114,7 @@ nonisolated enum ProviderClient {
                     models: ids
                 )
 
-            case .appleOnDevice, .applePrivateCloud:
+            case .appleOnDevice, .applePrivateCloud, .coreAI:
                 return ProviderConnectionResult(isConnected: true, message: "Built-in Apple Intelligence", models: [])
             }
         } catch {
@@ -149,7 +149,7 @@ nonisolated enum ProviderClient {
                         try await streamGemini(baseURL: cleanBase, modelID: modelID, apiKey: trimmedKey, history: history, continuation: continuation)
                     case .openAI, .custom:
                         try await streamOpenAICompatible(baseURL: cleanBase, modelID: modelID, apiKey: trimmedKey, history: history, continuation: continuation)
-                    case .appleOnDevice, .applePrivateCloud:
+                    case .appleOnDevice, .applePrivateCloud, .coreAI:
                         break
                     }
                     continuation.finish()

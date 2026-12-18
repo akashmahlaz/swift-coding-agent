@@ -107,6 +107,7 @@ nonisolated enum AppTypographyStyle: String, CaseIterable, Identifiable, Sendabl
 nonisolated enum ProviderKind: String, CaseIterable, Identifiable, Codable, Sendable {
     case appleOnDevice = "apple_on_device"
     case applePrivateCloud = "apple_private_cloud"
+    case coreAI = "core_ai"
     case anthropic = "anthropic"
     case googleGemini = "google_gemini"
     case openAI = "openai"
@@ -118,6 +119,7 @@ nonisolated enum ProviderKind: String, CaseIterable, Identifiable, Codable, Send
         switch self {
         case .appleOnDevice: return "On-Device"
         case .applePrivateCloud: return "Private Cloud"
+        case .coreAI: return "Core AI"
         case .anthropic: return "Claude"
         case .googleGemini: return "Gemini"
         case .openAI: return "OpenAI"
@@ -129,6 +131,7 @@ nonisolated enum ProviderKind: String, CaseIterable, Identifiable, Codable, Send
         switch self {
         case .appleOnDevice: return "Apple Foundation Model · 8K context"
         case .applePrivateCloud: return "Apple Private Cloud Compute · 32K context"
+        case .coreAI: return "Apple Silicon Core AI · Local .aimodel"
         case .anthropic: return "Anthropic Messages API"
         case .googleGemini: return "Google Gemini API"
         case .openAI: return "OpenAI Chat Completions API"
@@ -138,7 +141,7 @@ nonisolated enum ProviderKind: String, CaseIterable, Identifiable, Codable, Send
 
     var privacyLabel: String {
         switch self {
-        case .appleOnDevice: return "On-Device"
+        case .appleOnDevice, .coreAI: return "On-Device"
         case .applePrivateCloud: return "Apple Private Cloud"
         case .anthropic, .googleGemini, .openAI: return "External Cloud API"
         case .custom: return "Custom Endpoint"
@@ -153,14 +156,14 @@ nonisolated enum ProviderKind: String, CaseIterable, Identifiable, Codable, Send
         switch self {
         case .anthropic, .googleGemini, .openAI:
             return true
-        case .appleOnDevice, .applePrivateCloud, .custom:
+        case .appleOnDevice, .applePrivateCloud, .coreAI, .custom:
             return false
         }
     }
 
     var defaultBaseURL: String {
         switch self {
-        case .appleOnDevice, .applePrivateCloud: return ""
+        case .appleOnDevice, .applePrivateCloud, .coreAI: return ""
         case .anthropic: return "https://api.anthropic.com/v1"
         case .googleGemini: return "https://generativelanguage.googleapis.com/v1beta"
         case .openAI: return "https://api.openai.com/v1"
@@ -172,6 +175,7 @@ nonisolated enum ProviderKind: String, CaseIterable, Identifiable, Codable, Send
         switch self {
         case .appleOnDevice: return "apple.on_device"
         case .applePrivateCloud: return "apple.private_cloud"
+        case .coreAI: return "coreai.local"
         case .anthropic: return "claude-sonnet-4-5"
         case .googleGemini: return "gemini-2.5-pro"
         case .openAI: return "gpt-4.1"

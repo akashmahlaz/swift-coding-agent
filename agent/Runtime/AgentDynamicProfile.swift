@@ -13,6 +13,7 @@ import os
 nonisolated enum ActiveModelRoute: Equatable, Sendable {
     case onDevice
     case privateCloud
+    case coreAI(CoreAILanguageModel)
     case external(ExternalLanguageModel)
 
     var displayLabel: String {
@@ -21,6 +22,8 @@ nonisolated enum ActiveModelRoute: Equatable, Sendable {
             return "On-Device"
         case .privateCloud:
             return "Private Cloud"
+        case .coreAI(let model):
+            return model.modelName
         case .external(let model):
             return model.executorConfiguration.providerName
         }
@@ -114,6 +117,11 @@ nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
             Profile {}
                 .model(PrivateCloudComputeLanguageModel())
                 .modifier(AgentLifecycleModifier(profileLabel: "Private Cloud", onEvent: onEvent))
+
+        case .coreAI(let coreAIModel):
+            Profile {}
+                .model(coreAIModel)
+                .modifier(AgentLifecycleModifier(profileLabel: coreAIModel.modelName, onEvent: onEvent))
 
         case .external(let externalModel):
             Profile {}

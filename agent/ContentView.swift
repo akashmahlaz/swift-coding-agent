@@ -76,6 +76,7 @@ struct ContentView: View {
     private func activeProviderKind(for thread: AgentThread) -> ProviderKind {
         let id = thread.selectedModelID
         if id == "apple.private_cloud" { return .applePrivateCloud }
+        if id.hasPrefix("coreai.") { return .coreAI }
         if id.hasPrefix("custom.") {
             let uuidPart = String(id.dropFirst(7)).components(separatedBy: "::").first ?? ""
             if let uuid = UUID(uuidString: uuidPart),
@@ -380,5 +381,5 @@ struct ContentView: View {
 #Preview {
     ContentView()
         .environment(AgentRuntime())
-        .modelContainer(for: [AgentThread.self, AgentMessage.self, ToolExecutionEvent.self, CustomProvider.self], inMemory: true)
+        .modelContainer(for: [AgentThread.self, AgentMessage.self, ToolExecutionEvent.self, CustomProvider.self, LocalCoreAIModel.self], inMemory: true)
 }

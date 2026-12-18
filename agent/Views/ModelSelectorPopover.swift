@@ -10,12 +10,14 @@ import SwiftUI
 private enum ProviderChipFilter: Hashable, Identifiable {
     case all
     case apple
+    case coreAI
     case provider(UUID)
 
     var id: String {
         switch self {
         case .all: return "all"
         case .apple: return "apple"
+        case .coreAI: return "coreai"
         case .provider(let uuid): return "provider.\(uuid.uuidString)"
         }
     }
@@ -44,6 +46,7 @@ struct ModelSelectorButton: View {
     @Binding var selectedModelID: String
     @Environment(AgentRuntime.self) private var runtime
     @Query(sort: \CustomProvider.createdAt, order: .reverse) private var customProviders: [CustomProvider]
+    @Query(sort: \LocalCoreAIModel.createdAt, order: .reverse) private var coreAIModels: [LocalCoreAIModel]
 
     @State private var isPopoverPresented: Bool = false
     @State private var isHoveringTrigger: Bool = false
@@ -54,6 +57,7 @@ struct ModelSelectorButton: View {
 
     private var allSelectableModels: [SelectableModel] {
         var list = SelectableModel.builtInAppleModels
+        list.append(contentsOf: coreAIModels.map(\.asSelectableModel))
         for provider in readyProviders {
             list.append(contentsOf: provider.activeSelectableModels)
         }
@@ -81,6 +85,18 @@ struct ModelSelectorButton: View {
                 fallbackSymbol: "apple.logo"
             )
         ]
+
+        if !coreAIModels.isEmpty {
+            chips.append(
+                ProviderChipItem(
+                    filter: .coreAI,
+                    title: "Core AI",
+                    providerKind: .coreAI,
+                    logoAssetName: nil,
+                    fallbackSymbol: "cpu"
+                )
+            )
+        }
 
         for provider in readyProviders {
             guard !provider.activeSelectableModels.isEmpty else { continue }
@@ -126,7 +142,19 @@ struct ModelSelectorButton: View {
             models: SelectableModel.builtInAppleModels
         ))
 
-        // 3. Connected providers (most recently configured first)
+        // 3. Imported Core AI (.aimodel / .aimodelc) local models
+        if !coreAIModels.isEmpty {
+            result.append(ModelSelectorGroup(
+                id: "coreai",
+                title: "Core AI",
+                providerKind: .coreAI,
+                logoAssetName: nil,
+                fallbackSymbol: "cpu",
+                models: coreAIModels.map(\.asSelectableModel)
+            ))
+        }
+
+        // 4. Connected providers (most recently configured first)
         for provider in readyProviders {
             let models = provider.activeSelectableModels
             guard !models.isEmpty else { continue }
@@ -213,6 +241,8 @@ private struct ModelSelectorPopoverContent: View {
             scoped = groups
         case .apple:
             scoped = groups.filter { $0.id == "apple" }
+        case .coreAI:
+            scoped = groups.filter { $0.id == "coreai" }
         case .provider(let uuid):
             scoped = groups.filter { $0.id == "provider.\(uuid.uuidString)" }
         }

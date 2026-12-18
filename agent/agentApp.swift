@@ -3,6 +3,7 @@
 //  agent
 //
 
+import AppIntents
 import Foundation
 import SwiftData
 import SwiftUI
@@ -17,6 +18,7 @@ struct agentApp: App {
             AgentMessage.self,
             ToolExecutionEvent.self,
             CustomProvider.self,
+            LocalCoreAIModel.self,
         ])
         let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
 
