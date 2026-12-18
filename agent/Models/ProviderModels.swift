@@ -398,6 +398,19 @@ final class CustomProvider {
         }
     }
 
+    var enabledModelSet: Set<String> {
+        let enabled = enabledModels
+        if enabled.isEmpty {
+            let trimmed = modelIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? [] : [trimmed]
+        }
+        return Set(enabled)
+    }
+
+    var starredModelSet: Set<String> {
+        Set(starredModels)
+    }
+
     /// The effective list of models exposed to the chat Model Selector (starred first).
     var effectiveActiveModelIDs: [String] {
         let enabled = enabledModels
@@ -408,6 +421,9 @@ final class CustomProvider {
             let trimmed = modelIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
             baseList = trimmed.isEmpty ? [] : [trimmed]
         }
+        if starredModelsRaw.isEmpty {
+            return baseList
+        }
         let starredSet = Set(starredModels)
         let starred = baseList.filter { starredSet.contains($0) }
         let unstarred = baseList.filter { !starredSet.contains($0) }
@@ -415,7 +431,7 @@ final class CustomProvider {
     }
 
     func isModelEnabled(_ modelID: String) -> Bool {
-        if enabledModels.isEmpty {
+        if enabledModelsRaw.isEmpty {
             return modelID == modelIdentifier
         }
         return enabledModels.contains(modelID)
@@ -443,7 +459,8 @@ final class CustomProvider {
     }
 
     func isModelStarred(_ modelID: String) -> Bool {
-        starredModels.contains(modelID)
+        guard !starredModelsRaw.isEmpty else { return false }
+        return starredModels.contains(modelID)
     }
 
     func toggleStar(for modelID: String) {
@@ -461,11 +478,32 @@ final class CustomProvider {
 
     var isReadyForUse: Bool {
         guard isEnabled else { return false }
-        let hasModel = !effectiveActiveModelIDs.isEmpty
+        let hasModel = !enabledModelsRaw.isEmpty || !modelIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if kind.requiresAPIKey {
             return hasStoredAPIKey && hasModel
         }
         return !baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && hasModel
+    }
+
+    /// O(1) lookup for the active model pill without allocating hundreds of `SelectableModel` values.
+    func selectableModel(forCompositeID compositeID: String) -> SelectableModel? {
+        let prefix = "custom.\(id.uuidString)::"
+        guard compositeID.hasPrefix(prefix), isReadyForUse else { return nil }
+        let modelID = String(compositeID.dropFirst(prefix.count))
+        guard !modelID.isEmpty else { return nil }
+        let displayProvider = name.isEmpty ? kind.displayName : name
+        return SelectableModel(
+            id: compositeID,
+            providerKind: kind,
+            title: modelID,
+            subtitle: displayProvider,
+            tierBadge: nil,
+            isConfigured: true,
+            isStarred: false,
+            customProviderID: id,
+            logoAssetName: resolvedLogoAssetName,
+            fallbackSymbol: isLocalEndpoint ? "desktopcomputer" : "cpu"
+        )
     }
 
     var resolvedLogoAssetName: String? {

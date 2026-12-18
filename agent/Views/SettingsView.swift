@@ -820,14 +820,15 @@ private struct ProviderDetailPane: View {
     @State private var modelSearch: String = ""
 
     private var allKnownModels: [String] {
+        var seen = Set<String>()
         var combined: [String] = []
-        for id in provider.enabledModels where !combined.contains(id) {
+        for id in provider.enabledModels where seen.insert(id).inserted {
             combined.append(id)
         }
-        if !provider.modelIdentifier.isEmpty, !combined.contains(provider.modelIdentifier) {
+        if !provider.modelIdentifier.isEmpty, seen.insert(provider.modelIdentifier).inserted {
             combined.append(provider.modelIdentifier)
         }
-        for id in provider.discoveredModels where !combined.contains(id) {
+        for id in provider.discoveredModels where seen.insert(id).inserted {
             combined.append(id)
         }
         let query = modelSearch.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -837,7 +838,7 @@ private struct ProviderDetailPane: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 24) {
+            LazyVStack(alignment: .leading, spacing: 24) {
                 // Back breadcrumb + header
                 VStack(alignment: .leading, spacing: 14) {
                     Button(action: onBack) {
@@ -1048,20 +1049,24 @@ private struct ProviderDetailPane: View {
                     .padding(.top, 12)
                 }
 
-                // Models section (per-model toggles + star pinning)
-                VStack(alignment: .leading, spacing: 0) {
+                // Models section (virtualized LazyVStack + O(1) Set lookups for 400+ models)
+                let models = allKnownModels
+                let enabledSet = provider.enabledModelSet
+                let starredSet = provider.starredModelSet
+                let allEnabled = !models.isEmpty && models.allSatisfy { enabledSet.contains($0) }
+
+                LazyVStack(alignment: .leading, spacing: 0) {
                     SettingsSectionHeader(
                         title: "Models",
                         trailing: AnyView(
                             HStack(spacing: 8) {
-                                if allKnownModels.count > 1 {
-                                    let allEnabled = allKnownModels.allSatisfy { provider.isModelEnabled($0) }
+                                if models.count > 1 {
                                     SettingsActionPillButton(title: allEnabled ? "Disable all" : "Enable all") {
                                         if allEnabled {
                                             provider.enabledModels = []
                                         } else {
-                                            provider.enabledModels = allKnownModels
-                                            if provider.modelIdentifier.isEmpty, let first = allKnownModels.first {
+                                            provider.enabledModels = models
+                                            if provider.modelIdentifier.isEmpty, let first = models.first {
                                                 provider.modelIdentifier = first
                                             }
                                         }
@@ -1086,12 +1091,12 @@ private struct ProviderDetailPane: View {
                         )
                     )
 
-                    if allKnownModels.count > 6 {
+                    if models.count > 6 || !modelSearch.isEmpty {
                         HStack(spacing: 8) {
                             Image(systemName: "magnifyingglass")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(.secondary)
-                            TextField("Filter \(provider.discoveredModels.count) models…", text: $modelSearch)
+                            TextField("Filter \(models.count) models…", text: $modelSearch)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 12.5))
                         }
@@ -1101,13 +1106,15 @@ private struct ProviderDetailPane: View {
                         .padding(.bottom, 10)
                     }
 
-                    if allKnownModels.isEmpty {
+                    if models.isEmpty {
                         Text("Click \"Verify & fetch models\" or enter a model ID above to expose models in the chat selector.")
                             .font(.system(size: 12.5))
                             .foregroundStyle(.secondary)
                             .padding(.vertical, 12)
                     } else {
-                        ForEach(Array(allKnownModels.enumerated()), id: \.element) { index, modelID in
+                        ForEach(models, id: \.self) { modelID in
+                            let isStarred = starredSet.contains(modelID)
+                            let isModelOn = enabledSet.contains(modelID)
                             HStack(spacing: 12) {
                                 Button {
                                     withAnimation(.snappy(duration: 0.2)) {
@@ -1115,11 +1122,10 @@ private struct ProviderDetailPane: View {
                                         try? modelContext.save()
                                     }
                                 } label: {
-                                    Image(systemName: provider.isModelStarred(modelID) ? "star.fill" : "star")
+                                    Image(systemName: isStarred ? "star.fill" : "star")
                                         .font(.system(size: 12.5))
                                         .symbolRenderingMode(.hierarchical)
-                                        .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
-                                        .foregroundStyle(provider.isModelStarred(modelID) ? Color.orange : Color.secondary.opacity(0.45))
+                                        .foregroundStyle(isStarred ? Color.orange : Color.secondary.opacity(0.45))
                                 }
                                 .buttonStyle(.plain)
                                 .help("Pin to top of Model Selector")
@@ -1132,7 +1138,7 @@ private struct ProviderDetailPane: View {
                                 Spacer()
 
                                 Toggle("", isOn: Binding(
-                                    get: { provider.isModelEnabled(modelID) },
+                                    get: { isModelOn },
                                     set: { newValue in
                                         provider.setModel(modelID, enabled: newValue)
                                         try? modelContext.save()
@@ -1144,9 +1150,7 @@ private struct ProviderDetailPane: View {
                             }
                             .padding(.vertical, 9)
 
-                            if index < allKnownModels.count - 1 {
-                                Divider().opacity(0.4)
-                            }
+                            Divider().opacity(0.4)
                         }
                     }
                 }

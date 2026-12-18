@@ -55,17 +55,22 @@ struct ModelSelectorButton: View {
         customProviders.filter(\.isReadyForUse)
     }
 
-    private var allSelectableModels: [SelectableModel] {
-        var list = SelectableModel.builtInAppleModels
-        list.append(contentsOf: coreAIModels.map(\.asSelectableModel))
-        for provider in readyProviders {
-            list.append(contentsOf: provider.activeSelectableModels)
-        }
-        return list
-    }
-
     private var activeModel: SelectableModel {
-        allSelectableModels.first(where: { $0.id == selectedModelID }) ?? SelectableModel.builtInAppleModels[0]
+        if let builtIn = SelectableModel.builtInAppleModels.first(where: { $0.id == selectedModelID }) {
+            return builtIn
+        }
+        if selectedModelID.hasPrefix("coreai."),
+           let coreAI = coreAIModels.first(where: { "coreai.\($0.id.uuidString)" == selectedModelID }) {
+            return coreAI.asSelectableModel
+        }
+        if selectedModelID.hasPrefix("custom.") {
+            for provider in readyProviders {
+                if let matched = provider.selectableModel(forCompositeID: selectedModelID) {
+                    return matched
+                }
+            }
+        }
+        return SelectableModel.builtInAppleModels[0]
     }
 
     private var providerChips: [ProviderChipItem] {
@@ -354,7 +359,11 @@ private struct ModelSelectorPopoverContent: View {
                         .padding(.vertical, 28)
                     } else {
                         ForEach(visibleGroups) { group in
-                            VStack(alignment: .leading, spacing: 3) {
+                            Section {
+                                ForEach(group.models) { model in
+                                    modelRow(model, groupID: group.id)
+                                }
+                            } header: {
                                 // Show section headers when viewing "All" (skip redundant header when filtered to 1 provider)
                                 if selectedFilter == .all {
                                     HStack(spacing: 6) {
@@ -377,12 +386,8 @@ private struct ModelSelectorPopoverContent: View {
                                             .foregroundStyle(.secondary)
                                     }
                                     .padding(.horizontal, 10)
-                                    .padding(.top, 4)
+                                    .padding(.top, 8)
                                     .padding(.bottom, 2)
-                                }
-
-                                ForEach(group.models) { model in
-                                    modelRow(model, groupID: group.id)
                                 }
                             }
                         }
