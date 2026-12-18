@@ -21,6 +21,7 @@ struct FloatingCommandDock: View {
     @FocusState private var isComposerFocused: Bool
     @State private var isDropTargeted: Bool = false
     @State private var attachBounceCount: Int = 0
+    @State private var isHoveringAttach: Bool = false
     @State private var hoveredAttachmentID: UUID?
 
     private var hasContent: Bool {
@@ -230,16 +231,24 @@ struct FloatingCommandDock: View {
             }
         } label: {
             Image(systemName: "plus")
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(isHoveringAttach ? .primary : .secondary)
                 .symbolEffect(.bounce, value: attachBounceCount)
                 .frame(width: 30, height: 30)
+                .background(
+                    Circle()
+                        .fill(isHoveringAttach ? Color.primary.opacity(0.08) : Color.clear)
+                )
                 .contentShape(Circle())
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .glassEffect(.regular.interactive(), in: Circle())
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.14)) {
+                isHoveringAttach = hovering
+            }
+        }
         .help("Attach images (or drag & drop onto composer)")
         .accessibilityLabel("Attach images")
     }
@@ -330,10 +339,10 @@ struct FloatingCommandDock: View {
                     .foregroundStyle(.primary)
                     .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
                     .frame(width: 32, height: 32)
+                    .background(Circle().fill(Color.primary.opacity(0.11)))
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .glassEffect(.regular.interactive(), in: Circle())
             .accessibilityLabel("Stop generating")
             .help("Stop generating")
         } else if canSend {
@@ -343,10 +352,10 @@ struct FloatingCommandDock: View {
                     .foregroundStyle(.white)
                     .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
                     .frame(width: 32, height: 32)
+                    .background(Circle().fill(Color.accentColor))
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .glassEffect(.regular.tint(.accentColor).interactive(), in: Circle())
             .keyboardShortcut(.return, modifiers: [.command])
             .accessibilityLabel("Send message")
             .help("Send (⌘Return)")
