@@ -60,6 +60,9 @@ struct ShimmerLabel: View {
                 let phase = context.date.timeIntervalSinceReferenceDate
                     .truncatingRemainder(dividingBy: period) / period
                 let sweep = CGFloat(phase) * 2.4 - 0.7
+                let stop0 = min(1, max(0, sweep - 0.25))
+                let stop1 = min(1, max(stop0, sweep))
+                let stop2 = min(1, max(stop1, sweep + 0.25))
 
                 Text(text)
                     .font(font)
@@ -67,9 +70,9 @@ struct ShimmerLabel: View {
                     .overlay {
                         LinearGradient(
                             stops: [
-                                .init(color: .clear, location: max(0, sweep - 0.25)),
-                                .init(color: .primary.opacity(0.72), location: min(1, max(0, sweep))),
-                                .init(color: .clear, location: min(1, sweep + 0.25)),
+                                .init(color: .clear, location: stop0),
+                                .init(color: .primary.opacity(0.72), location: stop1),
+                                .init(color: .clear, location: stop2),
                             ],
                             startPoint: .leading,
                             endPoint: .trailing

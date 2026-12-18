@@ -124,15 +124,22 @@ nonisolated struct ConversationEntityQuery: EntityStringQuery, Sendable {
         await MainActor.run {
             guard let container = AgentAppBridge.shared.modelContainer else { return [] }
             let context = ModelContext(container)
-            var descriptor = FetchDescriptor<AgentThread>(
-                sortBy: [
-                    SortDescriptor(\AgentThread.isPinned, order: .reverse),
-                    SortDescriptor(\AgentThread.updatedAt, order: .reverse)
-                ]
+            var pinnedDescriptor = FetchDescriptor<AgentThread>(
+                predicate: #Predicate<AgentThread> { $0.isPinned },
+                sortBy: [SortDescriptor(\AgentThread.updatedAt, order: .reverse)]
             )
-            descriptor.fetchLimit = 25
-            guard let threads = try? context.fetch(descriptor) else { return [] }
-            return Array(threads.filter { !$0.messages.isEmpty }.prefix(10)).map { ConversationEntity(thread: $0) }
+            pinnedDescriptor.fetchLimit = 15
+
+            var recentDescriptor = FetchDescriptor<AgentThread>(
+                predicate: #Predicate<AgentThread> { !$0.isPinned },
+                sortBy: [SortDescriptor(\AgentThread.updatedAt, order: .reverse)]
+            )
+            recentDescriptor.fetchLimit = 15
+
+            let pinned = (try? context.fetch(pinnedDescriptor)) ?? []
+            let recent = (try? context.fetch(recentDescriptor)) ?? []
+            let combined = (pinned + recent).filter { !$0.messages.isEmpty }
+            return Array(combined.prefix(10)).map { ConversationEntity(thread: $0) }
         }
     }
 }
