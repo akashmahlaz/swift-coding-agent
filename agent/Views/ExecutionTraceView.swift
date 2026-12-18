@@ -8,7 +8,7 @@ import SwiftUI
 
 // MARK: - Active Progress Pulse Dot (MUVX Copilot-style, Apple-Native SwiftUI)
 
-/// Minimal 12×12pt live progress dot: solid accent core with a soft expanding halo.
+/// Minimal 14×14pt live progress dot: solid accent core with a soft expanding halo.
 /// Respects macOS Reduce Motion automatically.
 struct ActivePulseDot: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -20,7 +20,7 @@ struct ActivePulseDot: View {
                 Circle()
                     .fill(Color.accentColor.opacity(0.28))
                     .frame(width: 7, height: 7)
-                    .scaleEffect(isAnimating ? 2.1 : 0.95)
+                    .scaleEffect(isAnimating ? 2.0 : 0.95)
                     .opacity(isAnimating ? 0 : 0.85)
                     .animation(
                         .easeOut(duration: 1.45).repeatForever(autoreverses: false),
@@ -94,7 +94,7 @@ struct InlineWorkingLine: View {
     let label: String
 
     var body: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: 8) {
             ActivePulseDot()
             ShimmerLabel(
                 text: label.isEmpty ? "Working…" : label,
@@ -107,16 +107,19 @@ struct InlineWorkingLine: View {
     }
 }
 
-// MARK: - Inline ThinkingRunView (Zero Box / Zero Card — 1-Line Trigger + 1pt Vertical Rail)
+// MARK: - Inline ThinkingRunView (Apple macOS 27 HIG Content Layer + MUVX Copilot Pattern)
 
-/// Interleaved inline thinking & tool-execution run modeled on MUVX Copilot's `ThinkingRun`.
-/// - Zero background card or border: sits directly on the conversation canvas.
-/// - Auto-opens while active (streaming reasoning or executing tools) and auto-collapses into a
-///   quiet 1-line summary (`Thought · 1.8s`, `Searched the web for "…"`, `Finished with 3 steps`)
-///   the moment this run completes or text begins streaming.
-/// - Expanded view renders a continuous 1pt vertical rail with a centered 6pt dot on the rail
-///   for each reasoning block, clean per-tool rows with expandable Input/Output rails, and a
-///   whisper-quiet telemetry line (real `URLSessionTaskMetrics` ms + `Usage` tokens).
+/// Interleaved inline thinking & tool-execution run:
+/// - Zero background card or Liquid Glass in the content layer (Apple macOS 27 HIG).
+/// - Strict 2-column internal alignment grid starting flush at `x = 0` (zero negative padding or
+///   negative offsets): a fixed `14pt` leading gutter holds the pulse dot / checkmark, the
+///   centered `1pt` vertical rail (`x = 7pt`), and centered `6pt` reasoning dots; content aligns
+///   cleanly at `x = 22pt` (`14pt` gutter + `8pt` spacing).
+/// - Auto-opens while active and deterministically auto-collapses the instant text begins
+///   streaming or the run finishes.
+/// - Long live-streaming reasoning is softly bounded (`maxHeight: 168`) and auto-scrolls smoothly
+///   so it never pushes the conversation viewport off-screen; manually expanding a finished thought
+///   reveals the full selectable reasoning text.
 struct ThinkingRunView: View {
     let segments: [ThinkingRunSegment]
     let isActive: Bool
@@ -129,6 +132,9 @@ struct ThinkingRunView: View {
     @State private var userOverrodeOpen: Bool = false
     @State private var expandedToolIDs: Set<String> = []
     @State private var isHovered: Bool = false
+
+    private let gutterWidth: CGFloat = 14
+    private let columnSpacing: CGFloat = 8
 
     init(
         segments: [ThinkingRunSegment],
@@ -198,27 +204,33 @@ struct ThinkingRunView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            // 1-Line Borderless Inline Trigger
+        VStack(alignment: .leading, spacing: 6) {
+            // 1-Line Flush Borderless Trigger (Starts strictly at x = 0, zero negative padding)
             Button {
-                withAnimation(.snappy(duration: 0.2)) {
+                withAnimation(.snappy(duration: 0.22)) {
                     userOverrodeOpen = true
                     isOpen.toggle()
                 }
             } label: {
-                HStack(spacing: 6) {
-                    if isActive {
-                        ActivePulseDot()
-                    } else {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary.opacity(0.8))
-                            .frame(width: 14, height: 14)
+                HStack(spacing: columnSpacing) {
+                    ZStack {
+                        if isActive {
+                            ActivePulseDot()
+                        } else {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(isHovered ? Color.primary.opacity(0.8) : Color.secondary.opacity(0.8))
+                        }
                     }
+                    .frame(width: gutterWidth, height: 14)
 
                     Text(headerTitle.primary)
                         .font(.system(size: 13, weight: isActive ? .medium : .regular))
-                        .foregroundStyle(isActive ? AnyShapeStyle(.primary.opacity(0.86)) : AnyShapeStyle(.secondary))
+                        .foregroundStyle(
+                            isActive || isHovered
+                                ? AnyShapeStyle(.primary.opacity(0.88))
+                                : AnyShapeStyle(.secondary)
+                        )
                         .lineLimit(1)
 
                     if let detail = headerTitle.detail {
@@ -232,33 +244,29 @@ struct ThinkingRunView: View {
 
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(isHovered ? .secondary : .tertiary)
                         .rotationEffect(.degrees(isOpen ? 90 : 0))
                         .animation(.snappy(duration: 0.18), value: isOpen)
                 }
-                .padding(.horizontal, 5)
-                .padding(.vertical, 3)
-                .background(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.primary.opacity(isHovered ? (colorScheme == .dark ? 0.06 : 0.04) : 0))
-                )
+                .padding(.vertical, 2)
+                .padding(.trailing, 6)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .onHover { hovering in
                 isHovered = hovering
             }
-            .padding(.leading, -5)
 
-            // Expanded 1pt Vertical Rail Timeline
+            // Expanded 1pt Vertical Rail Timeline (100% inside x >= 0)
             if isOpen {
-                HStack(alignment: .top, spacing: 0) {
-                    // Continuous 1pt rail centered directly beneath the 14pt progress dot (x = 7pt)
+                ZStack(alignment: .topLeading) {
+                    // Continuous 1pt rail centered inside the 14pt leading gutter (x = 7.0pt)
                     Rectangle()
-                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.12))
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.11))
                         .frame(width: 1)
-                        .padding(.leading, 6.5)
-                        .padding(.vertical, 3)
+                        .frame(maxHeight: .infinity)
+                        .padding(.leading, (gutterWidth - 1) / 2)
+                        .padding(.vertical, 6)
 
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(Array(segments.enumerated()), id: \.element.id) { index, segment in
@@ -281,18 +289,22 @@ struct ThinkingRunView: View {
                             quietTelemetryRailRow(summary)
                         }
                     }
-                    .padding(.leading, 14)
                     .padding(.vertical, 2)
                 }
+                .fixedSize(horizontal: false, vertical: true)
                 .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .onAppear {
+            if !isActive && !userOverrodeOpen && isOpen {
+                isOpen = false
             }
         }
         .onChange(of: isActive) { wasActive, nowActive in
             if wasActive && !nowActive {
-                if !userOverrodeOpen {
-                    withAnimation(.snappy(duration: 0.22)) {
-                        isOpen = false
-                    }
+                userOverrodeOpen = false
+                withAnimation(.snappy(duration: 0.24)) {
+                    isOpen = false
                 }
             } else if !wasActive && nowActive {
                 userOverrodeOpen = false
@@ -303,23 +315,64 @@ struct ThinkingRunView: View {
         }
     }
 
-    // MARK: - Reasoning Row (6pt Dot Centered Directly on the 1pt Rail)
+    // MARK: - Reasoning Row (6pt Dot Centered Inside the 14pt Gutter — Zero Negative Offsets)
 
     private func reasoningRailRow(text: String, isStreamingSegment: Bool) -> some View {
-        ZStack(alignment: .topLeading) {
-            // 6pt dot centered on the 1pt rail: rail is at -14.5pt relative to this content column
-            Circle()
-                .fill(isStreamingSegment ? Color.accentColor : Color.secondary.opacity(0.55))
-                .frame(width: 6, height: 6)
-                .offset(x: -17.5, y: 5.5)
+        let shouldBoundLiveStream = isStreamingSegment && text.count > 420
 
-            formattedReasoningText(text)
-                .font(.system(size: 12.5, weight: .regular))
-                .italic()
-                .lineSpacing(3.5)
-                .foregroundStyle(.secondary.opacity(0.92))
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+        return HStack(alignment: .top, spacing: columnSpacing) {
+            ZStack {
+                Circle()
+                    .fill(isStreamingSegment ? Color.accentColor : Color.secondary.opacity(0.55))
+                    .frame(width: 6, height: 6)
+            }
+            .frame(width: gutterWidth, height: 18)
+
+            Group {
+                if shouldBoundLiveStream {
+                    ScrollViewReader { proxy in
+                        ScrollView(.vertical) {
+                            VStack(alignment: .leading, spacing: 0) {
+                                formattedReasoningText(text)
+                                    .font(.system(size: 12.5, weight: .regular))
+                                    .italic()
+                                    .lineSpacing(3.5)
+                                    .foregroundStyle(.secondary.opacity(0.92))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                                Color.clear
+                                    .frame(height: 1)
+                                    .id("reasoning-bottom")
+                            }
+                        }
+                        .scrollIndicators(.hidden)
+                        .frame(maxHeight: 168)
+                        .mask(
+                            VStack(spacing: 0) {
+                                Color.black
+                                LinearGradient(
+                                    colors: [.black, .clear],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                                .frame(height: 22)
+                            }
+                        )
+                        .onChange(of: text.count) { _, _ in
+                            proxy.scrollTo("reasoning-bottom", anchor: .bottom)
+                        }
+                    }
+                } else {
+                    formattedReasoningText(text)
+                        .font(.system(size: 12.5, weight: .regular))
+                        .italic()
+                        .lineSpacing(3.5)
+                        .foregroundStyle(.secondary.opacity(0.92))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
         }
     }
 
@@ -335,7 +388,7 @@ struct ThinkingRunView: View {
         return Text(trimmed)
     }
 
-    // MARK: - Tool Step Row (Static Icon + Shimmering Active Label + Nested JSON Rail)
+    // MARK: - Tool Step Row (Aligned to the 14pt Rail Gutter + Nested JSON Rail)
 
     private func toolRailRow(_ step: TraceStep) -> some View {
         let isRunning = step.status == .running
@@ -343,98 +396,108 @@ struct ThinkingRunView: View {
         let isDetailOpen = expandedToolIDs.contains(step.id)
         let hasInspectableData = (step.detail?.isEmpty == false && step.detail != "{}") || (step.outputPreview?.isEmpty == false)
 
-        return VStack(alignment: .leading, spacing: 4) {
-            Button {
-                guard hasInspectableData else { return }
-                withAnimation(.snappy(duration: 0.18)) {
-                    if isDetailOpen {
-                        expandedToolIDs.remove(step.id)
-                    } else {
-                        expandedToolIDs.insert(step.id)
-                    }
-                }
-            } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: isDenied ? "exclamationmark.circle" : AgentToolRegistry.symbolName(for: step.toolName))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(isDenied ? Color.orange : Color.secondary.opacity(0.8))
-                        .frame(width: 14, alignment: .center)
-
-                    if isRunning {
-                        ShimmerLabel(
-                            text: step.runningTitle,
-                            isActive: true,
-                            font: .system(size: 12.5, weight: .regular)
-                        )
-                        .lineLimit(1)
-                    } else {
-                        Text(step.title)
-                            .font(.system(size: 12.5, weight: .regular))
-                            .foregroundStyle(isDenied ? Color.orange : Color.secondary)
-                            .lineLimit(1)
-                    }
-
-                    if let ms = step.durationMs, !isRunning {
-                        Text(formatCompactDuration(ms: ms))
-                            .font(.system(size: 11, design: .monospaced).monospacedDigit())
-                            .foregroundStyle(.tertiary)
-                    }
-
-                    Spacer(minLength: 4)
-
-                    if hasInspectableData {
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.quaternary)
-                            .rotationEffect(.degrees(isDetailOpen ? 90 : 0))
-                    }
-                }
-                .padding(.vertical, 1.5)
-                .contentShape(Rectangle())
+        return HStack(alignment: .top, spacing: columnSpacing) {
+            // Subtle dot on the main rail aligned with the tool row
+            ZStack {
+                Circle()
+                    .fill(isRunning ? Color.accentColor : (isDenied ? Color.orange : Color.secondary.opacity(0.45)))
+                    .frame(width: 5, height: 5)
             }
-            .buttonStyle(.plain)
+            .frame(width: gutterWidth, height: 18)
 
-            if isDetailOpen && hasInspectableData {
-                HStack(alignment: .top, spacing: 0) {
-                    Rectangle()
-                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.10))
-                        .frame(width: 1)
-                        .padding(.leading, 6.5)
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        if let detail = step.detail, !detail.isEmpty, detail != "{}" {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("INPUT")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .tracking(0.5)
-                                    .foregroundStyle(.tertiary)
-                                Text(detail)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                                    .lineLimit(6)
-                            }
-                        }
-
-                        if let output = step.outputPreview, !output.isEmpty {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("OUTPUT")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .tracking(0.5)
-                                    .foregroundStyle(.tertiary)
-                                Text(output)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                                    .lineLimit(8)
-                            }
+            VStack(alignment: .leading, spacing: 4) {
+                Button {
+                    guard hasInspectableData else { return }
+                    withAnimation(.snappy(duration: 0.18)) {
+                        if isDetailOpen {
+                            expandedToolIDs.remove(step.id)
+                        } else {
+                            expandedToolIDs.insert(step.id)
                         }
                     }
-                    .padding(.leading, 12)
-                    .padding(.vertical, 2)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: isDenied ? "exclamationmark.circle" : AgentToolRegistry.symbolName(for: step.toolName))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(isDenied ? Color.orange : Color.secondary.opacity(0.8))
+                            .frame(width: 14, alignment: .center)
+
+                        if isRunning {
+                            ShimmerLabel(
+                                text: step.runningTitle,
+                                isActive: true,
+                                font: .system(size: 12.5, weight: .regular)
+                            )
+                            .lineLimit(1)
+                        } else {
+                            Text(step.title)
+                                .font(.system(size: 12.5, weight: .regular))
+                                .foregroundStyle(isDenied ? Color.orange : Color.secondary)
+                                .lineLimit(1)
+                        }
+
+                        if let ms = step.durationMs, !isRunning {
+                            Text(formatCompactDuration(ms: ms))
+                                .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if hasInspectableData {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.quaternary)
+                                .rotationEffect(.degrees(isDetailOpen ? 90 : 0))
+                        }
+                    }
+                    .padding(.vertical, 1)
+                    .contentShape(Rectangle())
                 }
-                .transition(.opacity)
+                .buttonStyle(.plain)
+
+                if isDetailOpen && hasInspectableData {
+                    HStack(alignment: .top, spacing: 0) {
+                        Rectangle()
+                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.10))
+                            .frame(width: 1)
+                            .padding(.leading, 6.5)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            if let detail = step.detail, !detail.isEmpty, detail != "{}" {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("INPUT")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .tracking(0.5)
+                                        .foregroundStyle(.tertiary)
+                                    Text(detail)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                        .lineLimit(6)
+                                }
+                            }
+
+                            if let output = step.outputPreview, !output.isEmpty {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("OUTPUT")
+                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .tracking(0.5)
+                                        .foregroundStyle(.tertiary)
+                                    Text(output)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                        .lineLimit(8)
+                                }
+                            }
+                        }
+                        .padding(.leading, 12)
+                        .padding(.vertical, 2)
+                    }
+                    .transition(.opacity)
+                }
             }
         }
     }
@@ -472,11 +535,13 @@ struct ThinkingRunView: View {
     }
 
     private func quietTelemetryRailRow(_ summary: String) -> some View {
-        ZStack(alignment: .topLeading) {
-            Circle()
-                .fill(Color.secondary.opacity(0.35))
-                .frame(width: 4.5, height: 4.5)
-                .offset(x: -16.75, y: 4.5)
+        HStack(alignment: .center, spacing: columnSpacing) {
+            ZStack {
+                Circle()
+                    .fill(Color.secondary.opacity(0.35))
+                    .frame(width: 4.5, height: 4.5)
+            }
+            .frame(width: gutterWidth, height: 14)
 
             Text(summary)
                 .font(.system(size: 11, design: .monospaced).monospacedDigit())

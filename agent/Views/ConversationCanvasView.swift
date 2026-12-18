@@ -306,18 +306,23 @@ private struct MessageRowView: View {
 
                 // Exact chronological interleaved rendering: thinking runs & text appear where they occurred
                 ForEach(Array(renderGroups.enumerated()), id: \.element.id) { index, group in
+                    let hasFollowingText = renderGroups[(index + 1)...].contains {
+                        if case .text(_, let t) = $0 { return !t.isEmpty }
+                        return false
+                    }
                     let isLastGroup = message.isStreaming && index == renderGroups.count - 1
                     switch group {
                     case .thinkingRun(_, let segments):
-                        let hasRunningTool = segments.contains { seg in
+                        let hasRunningTool = message.isStreaming && segments.contains { seg in
                             if case .tools(_, let steps) = seg {
                                 return steps.contains(where: { $0.status == .running })
                             }
                             return false
                         }
+                        let isRunActive = message.isStreaming && !hasFollowingText && (isLastGroup || hasRunningTool)
                         ThinkingRunView(
                             segments: segments,
-                            isActive: isLastGroup || hasRunningTool,
+                            isActive: isRunActive,
                             networkCalls: trace?.networkCalls ?? [],
                             usage: trace?.usage,
                             showTelemetryFooter: index == lastThinkingRunIndex

@@ -345,7 +345,7 @@ nonisolated struct ExecutionTrace: Codable, Hashable, Sendable {
             }
         }
 
-        // 1. Coalesce adjacent parts of the same kind (deduping tools in-place by ID)
+        // 1. Coalesce adjacent parts of the same kind (deduping tools by ID and duplicate reasoning text)
         enum RawSegment {
             case reasoning(id: String, text: String, durationMs: Int?)
             case tools(id: String, steps: [TraceStep])
@@ -354,12 +354,16 @@ nonisolated struct ExecutionTrace: Codable, Hashable, Sendable {
 
         var rawSegments: [RawSegment] = []
         var seenToolIDs = Set<String>()
+        var seenReasoningNormalized = Set<String>()
 
         for part in sourceParts {
             switch part {
             case .reasoning(let id, let text, let durationMs):
-                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-                rawSegments.append(.reasoning(id: id, text: text, durationMs: durationMs))
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                guard !seenReasoningNormalized.contains(trimmed) else { continue }
+                seenReasoningNormalized.insert(trimmed)
+                rawSegments.append(.reasoning(id: id, text: trimmed, durationMs: durationMs))
 
             case .tool(let step):
                 guard !seenToolIDs.contains(step.id) else { continue }
@@ -388,7 +392,7 @@ nonisolated struct ExecutionTrace: Codable, Hashable, Sendable {
 
         func flushPendingRun() {
             guard !pendingRun.isEmpty else { return }
-            let runID = "run-\(runIndex)-\(pendingRun.first?.id ?? "empty")"
+            let runID = "run-\(runIndex)"
             runIndex += 1
             groups.append(.thinkingRun(id: runID, segments: pendingRun))
             pendingRun = []

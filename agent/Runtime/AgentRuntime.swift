@@ -61,6 +61,8 @@ final class AgentRuntime {
     private var activeToolStartDates: [String: Date] = [:]
     private var activeTrace: ExecutionTrace?
     private var reasoningStartedAt: Date?
+    private var reasoningStartDates: [String: Date] = [:]
+    private var finalizedReasoningIDs: Set<String> = []
     private var firstOutputTokenAt: Date?
 
     init() {
@@ -356,6 +358,8 @@ final class AgentRuntime {
         activeToolEventsByCallID = [:]
         activeToolStartDates = [:]
         reasoningStartedAt = nil
+        reasoningStartDates = [:]
+        finalizedReasoningIDs = []
         firstOutputTokenAt = nil
 
         let initialPhase: String
@@ -409,6 +413,10 @@ final class AgentRuntime {
                     if finalTrace.reasoningDurationMs == nil, let rStart = self.reasoningStartedAt {
                         finalTrace.reasoningDurationMs = max(1, Int((Date().timeIntervalSince(rStart) * 1000).rounded()))
                     }
+                    for idx in finalTrace.steps.indices where finalTrace.steps[idx].status == .running {
+                        finalTrace.steps[idx].status = .completed
+                        finalTrace.upsertTool(finalTrace.steps[idx])
+                    }
                     assistantMessage.executionTrace = finalTrace
                 }
                 ExecutionTraceBus.shared.setObserver(nil)
@@ -419,6 +427,8 @@ final class AgentRuntime {
                 self.activeToolStartDates = [:]
                 self.activeTrace = nil
                 self.reasoningStartedAt = nil
+                self.reasoningStartDates = [:]
+                self.finalizedReasoningIDs = []
                 self.firstOutputTokenAt = nil
                 assistantMessage.isStreaming = false
                 assistantMessage.latencyMs = totalMs
@@ -596,8 +606,8 @@ final class AgentRuntime {
         }
     }
 
-    /// Synchronizes `trace.orderedParts` from macOS 27 `Transcript.Entry` in strict chronological order,
-    /// preserving exact interleaving of reasoning, tool calls, and assistant text segments.
+    /// Synchronizes `trace.orderedParts` from macOS 27 `Transcript.Entry` as the single authoritative
+    /// source of truth, preserving exact chronological interleaving of reasoning, tools, and text.
     private func syncOrderedParts(
         from entries: ArraySlice<Transcript.Entry>,
         fallbackContent: String,
@@ -606,8 +616,9 @@ final class AgentRuntime {
         turnStart: Date
     ) {
         var sawResponseEntry = false
+        let entryList = Array(entries)
 
-        for entry in entries {
+        for (index, entry) in entryList.enumerated() {
             switch entry {
             case .reasoning(let reasoning):
                 let text = Self.extractSegmentsText(reasoning.segments)
@@ -615,8 +626,21 @@ final class AgentRuntime {
                 if self.reasoningStartedAt == nil {
                     self.reasoningStartedAt = now
                 }
-                let elapsed = max(1, Int((now.timeIntervalSince(self.reasoningStartedAt ?? turnStart) * 1000).rounded()))
-                trace.upsertReasoning(id: reasoning.id, text: text, durationMs: elapsed)
+                if self.reasoningStartDates[reasoning.id] == nil {
+                    self.reasoningStartDates[reasoning.id] = now
+                }
+                let hasSubsequentEntry = index < entryList.count - 1
+                let durationMs: Int?
+                if self.finalizedReasoningIDs.contains(reasoning.id) {
+                    durationMs = nil
+                } else {
+                    let start = self.reasoningStartDates[reasoning.id] ?? turnStart
+                    durationMs = max(1, Int((now.timeIntervalSince(start) * 1000).rounded()))
+                    if hasSubsequentEntry {
+                        self.finalizedReasoningIDs.insert(reasoning.id)
+                    }
+                }
+                trace.upsertReasoning(id: reasoning.id, text: text, durationMs: durationMs)
 
             case .toolCalls(let calls):
                 for call in calls {
@@ -653,6 +677,10 @@ final class AgentRuntime {
                 let text = Self.extractSegmentsText(response.segments)
                 if !text.isEmpty {
                     sawResponseEntry = true
+                    trace.orderedParts.removeAll {
+                        if case .text(let id, _) = $0 { return id == "response-main" }
+                        return false
+                    }
                     trace.upsertText(id: response.id, text: text)
                 }
 
@@ -714,19 +742,10 @@ final class AgentRuntime {
                     self.activeProfileLabel = label
                 case .promptStarted:
                     break
-                case .reasoningReceived(let text):
-                    if var trace = self.activeTrace {
-                        if self.reasoningStartedAt == nil {
-                            self.reasoningStartedAt = Date()
-                        }
-                        if text.count >= trace.reasoningText.count {
-                            trace.reasoningText = text
-                        }
-                        let elapsed = max(1, Int((Date().timeIntervalSince(self.reasoningStartedAt ?? Date()) * 1000).rounded()))
-                        trace.upsertReasoning(id: "profile-reasoning", text: text, durationMs: elapsed)
-                        self.activeTrace = trace
-                        self.persistActiveTrace()
-                    }
+                case .reasoningReceived:
+                    // Reasoning is synced strictly from `partial.transcriptEntries` (single source of truth)
+                    // to preserve exact chronological order and prevent duplicate reasoning blocks.
+                    break
                 case .responseCompleted:
                     break
                 case .historyWindowedForOnDevice(_, let kept):
