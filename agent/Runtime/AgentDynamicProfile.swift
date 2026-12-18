@@ -140,7 +140,7 @@ extension SessionPropertyValues {
 /// to keep completed steps intact if an error occurs mid-turn.
 nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
     static let onDeviceHistoryWindowLimit = 12
-    static let maxToolCallsPerTurn = 8
+    static let maxToolCallsPerTurn = 25
 
     let state: ThreadProfileState
     let onEvent: @Sendable (SessionLifecycleEvent) -> Void
@@ -234,12 +234,6 @@ nonisolated struct AgentLifecycleModifier: LanguageModelSession.DynamicProfileMo
                 turnToolCallCount.wrappedValue = 0
                 repeatedToolLoopDetected.wrappedValue = false
                 emit(.promptStarted(label: label))
-            }
-            .onReasoning { reasoning in
-                let text = Self.extractText(from: reasoning.segments)
-                if !text.isEmpty {
-                    emit(.reasoningReceived(text: text))
-                }
             }
             .onResponse { _ in
                 emit(.responseCompleted(label: label))
