@@ -12,6 +12,7 @@ struct FloatingCommandDock: View {
     @Binding var draftText: String
     @Binding var attachments: [DraftAttachment]
     @Binding var selectedModelID: String
+    @Binding var workspaceURL: URL?
     let runtime: AgentRuntime
     var isHeroCentered: Bool = false
     let onSend: () -> Void
@@ -90,6 +91,10 @@ struct FloatingCommandDock: View {
             HStack(alignment: .center, spacing: 8) {
                 attachMenuButton
 
+                if let folderURL = workspaceURL {
+                    workspaceFolderPill(folderURL)
+                }
+
                 if runtime.isGenerating {
                     HStack(spacing: 6) {
                         ProgressView()
@@ -135,7 +140,7 @@ struct FloatingCommandDock: View {
                             .font(.system(size: 12, weight: .medium))
                             .symbolRenderingMode(.hierarchical)
                             .foregroundStyle(Color.accentColor)
-                        Text("Drop files or images to attach")
+                        Text("Drop a folder, files, or images")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(Color.accentColor)
                     }
@@ -259,8 +264,85 @@ struct FloatingCommandDock: View {
 
     // MARK: - Attach Button (Native Open Panel + Clipboard Paste)
 
+    private func workspaceFolderPill(_ url: URL) -> some View {
+        let folderName = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+        return HStack(spacing: 5) {
+            Button {
+                pickWorkspaceFolder()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 11, weight: .medium))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(Color.accentColor)
+                    Text(folderName)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .buttonStyle(.plain)
+            .help("Active project folder: \(url.path) (Click to switch)")
+
+            Button {
+                withAnimation(.snappy(duration: 0.18)) {
+                    workspaceURL = nil
+                }
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 14, height: 14)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Clear active project folder")
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4.5)
+        .frame(maxWidth: 180)
+        .background(
+            Capsule()
+                .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06))
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+        )
+        .transition(.scale(scale: 0.9).combined(with: .opacity))
+    }
+
+    private func pickWorkspaceFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Project Folder"
+        panel.prompt = "Set Folder"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = workspaceURL ?? FileManager.default.homeDirectoryForCurrentUser
+        panel.begin { response in
+            guard response == .OK, let selected = panel.url else { return }
+            Task { @MainActor in
+                withAnimation(.snappy(duration: 0.2)) {
+                    workspaceURL = selected
+                }
+            }
+        }
+    }
+
     private var attachMenuButton: some View {
         Menu {
+            Button {
+                attachBounceCount += 1
+                pickWorkspaceFolder()
+            } label: {
+                Label(workspaceURL == nil ? "Set Project Folder…" : "Switch Project Folder…", systemImage: "folder.badge.plus")
+            }
+
+            Divider()
+
             Button {
                 attachBounceCount += 1
                 activeImportTypes = DocumentAttachmentCodec.documentContentTypes
@@ -360,8 +442,17 @@ struct FloatingCommandDock: View {
             if provider.canLoadObject(ofClass: URL.self) {
                 accepted = true
                 _ = provider.loadObject(ofClass: URL.self) { fileURL, _ in
-                    guard let fileURL,
-                          let draft = DocumentAttachmentCodec.makeDraftAttachment(from: fileURL) else {
+                    guard let fileURL else { return }
+                    let isDirectory = (try? fileURL.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? fileURL.hasDirectoryPath
+                    if isDirectory {
+                        Task { @MainActor in
+                            withAnimation(.snappy(duration: 0.2)) {
+                                workspaceURL = fileURL
+                            }
+                        }
+                        return
+                    }
+                    guard let draft = DocumentAttachmentCodec.makeDraftAttachment(from: fileURL) else {
                         return
                     }
                     Task { @MainActor in

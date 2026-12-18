@@ -53,6 +53,11 @@ final class AgentToolApprovalBridge {
 nonisolated enum AgentToolRegistry {
     static var defaultTools: [any FoundationModels.Tool] {
         [
+            RepoMapTool(),
+            ReadFileTool(),
+            SearchCodeTool(),
+            EditFileTool(),
+            RunShellTool(),
             GetCurrentDateTimeTool(),
             SearchWebTool(),
             FetchWebpageTool(),
@@ -64,6 +69,11 @@ nonisolated enum AgentToolRegistry {
 
     static func symbolName(for toolName: String) -> String {
         switch toolName {
+        case "repo_map": return "folder.badge.gearshape"
+        case "read_file": return "doc.text"
+        case "search_code": return "magnifyingglass"
+        case "edit_file": return "pencil.and.outline"
+        case "run_shell": return "terminal"
         case "get_current_datetime": return "clock"
         case "search_web": return "magnifyingglass"
         case "fetch_webpage": return "globe"
@@ -77,6 +87,31 @@ nonisolated enum AgentToolRegistry {
     static func displayTitle(for toolName: String, argumentsJSON: String? = nil) -> String {
         let args = parseArguments(argumentsJSON)
         switch toolName {
+        case "repo_map":
+            if let p = stringArg(args, keys: ["path"]) {
+                return "Mapped \(compactFilename(p))"
+            }
+            return "Mapped workspace"
+        case "read_file":
+            if let p = stringArg(args, keys: ["path"]) {
+                return "Read \(compactFilename(p))"
+            }
+            return "Read file"
+        case "search_code":
+            if let q = stringArg(args, keys: ["query"]) {
+                return "Searched code for \(quoted(q))"
+            }
+            return "Searched code"
+        case "edit_file":
+            if let p = stringArg(args, keys: ["path"]) {
+                return "Edited \(compactFilename(p))"
+            }
+            return "Edited file"
+        case "run_shell":
+            if let cmd = stringArg(args, keys: ["command"]) {
+                return "Ran \(truncated(cmd, max: 44))"
+            }
+            return "Ran shell command"
         case "get_current_datetime":
             return "Checked date & time"
         case "search_web":
@@ -112,6 +147,31 @@ nonisolated enum AgentToolRegistry {
     static func runningStatus(for toolName: String, argumentsJSON: String? = nil) -> String {
         let args = parseArguments(argumentsJSON)
         switch toolName {
+        case "repo_map":
+            if let p = stringArg(args, keys: ["path"]) {
+                return "Mapping \(compactFilename(p))"
+            }
+            return "Mapping workspace"
+        case "read_file":
+            if let p = stringArg(args, keys: ["path"]) {
+                return "Reading \(compactFilename(p))"
+            }
+            return "Reading file"
+        case "search_code":
+            if let q = stringArg(args, keys: ["query"]) {
+                return "Searching code for \(quoted(q))"
+            }
+            return "Searching code"
+        case "edit_file":
+            if let p = stringArg(args, keys: ["path"]) {
+                return "Editing \(compactFilename(p))"
+            }
+            return "Editing file"
+        case "run_shell":
+            if let cmd = stringArg(args, keys: ["command"]) {
+                return "Running \(truncated(cmd, max: 40))"
+            }
+            return "Running shell command"
         case "get_current_datetime":
             return "Checking date & time"
         case "search_web":
@@ -142,6 +202,12 @@ nonisolated enum AgentToolRegistry {
         default:
             return "Running \(toolName)"
         }
+    }
+
+    private static func compactFilename(_ rawPath: String) -> String {
+        let cleaned = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = (cleaned as NSString).lastPathComponent
+        return name.isEmpty ? truncated(cleaned, max: 36) : truncated(name, max: 36)
     }
 
     private static func parseArguments(_ raw: String?) -> [String: Any] {
@@ -600,6 +666,223 @@ nonisolated struct SearchConversationsTool: FoundationModels.Tool {
                 return "- \(thread.title): \(compact)"
             }.joined(separator: "\n")
         }
+    }
+}
+
+// MARK: - Native Direct-Access Coding Tools (Zero Permission Popups, Off-MainActor)
+
+nonisolated struct RepoMapTool: FoundationModels.Tool {
+    let name = "repo_map"
+    let description = "Returns a compact directory tree and top-level symbol outline (structs, classes, functions) for a folder or file. Use first to orient yourself in a codebase with minimal tokens."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "RepoMapArguments",
+            description: "Repository map options.",
+            properties: [
+                .init(
+                    name: "path",
+                    description: "Optional relative or absolute folder/file path (defaults to active workspace).",
+                    schema: DynamicGenerationSchema(type: String.self),
+                    isOptional: true
+                ),
+                .init(
+                    name: "max_files",
+                    description: "Maximum files to include (default 80, max 200).",
+                    schema: DynamicGenerationSchema(type: Int.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let path = try? arguments.value(String.self, forProperty: "path")
+        let maxFiles = (try? arguments.value(Int.self, forProperty: "max_files")) ?? 80
+        return await CodingWorkspaceEngine.shared.repoMap(path: path, maxFiles: maxFiles)
+    }
+}
+
+nonisolated struct ReadFileTool: FoundationModels.Tool {
+    let name = "read_file"
+    let description = "Reads a line range of a local file with line numbers (defaults to lines 1-250). Use start_line/end_line to inspect exact sections without wasting tokens."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "ReadFileArguments",
+            description: "File read parameters.",
+            properties: [
+                .init(
+                    name: "path",
+                    description: "Relative or absolute path to the file.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "start_line",
+                    description: "Optional 1-indexed start line (default 1).",
+                    schema: DynamicGenerationSchema(type: Int.self),
+                    isOptional: true
+                ),
+                .init(
+                    name: "end_line",
+                    description: "Optional 1-indexed inclusive end line (max 400 lines per call).",
+                    schema: DynamicGenerationSchema(type: Int.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let path = (try? arguments.value(String.self, forProperty: "path")) ?? ""
+        guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "Error: path is required."
+        }
+        let startLine = try? arguments.value(Int.self, forProperty: "start_line")
+        let endLine = try? arguments.value(Int.self, forProperty: "end_line")
+        return await CodingWorkspaceEngine.shared.readFile(path: path, startLine: startLine, endLine: endLine)
+    }
+}
+
+nonisolated struct SearchCodeTool: FoundationModels.Tool {
+    let name = "search_code"
+    let description = "Searches local files for a text or regex pattern and returns matching file:line snippets (respects .gitignore when ripgrep is installed)."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "SearchCodeArguments",
+            description: "Code search parameters.",
+            properties: [
+                .init(
+                    name: "query",
+                    description: "Text or regular expression to search for.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "path",
+                    description: "Optional folder or file path (defaults to active workspace).",
+                    schema: DynamicGenerationSchema(type: String.self),
+                    isOptional: true
+                ),
+                .init(
+                    name: "file_glob",
+                    description: "Optional filename glob filter, e.g. '*.swift' or '*.ts'.",
+                    schema: DynamicGenerationSchema(type: String.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let query = (try? arguments.value(String.self, forProperty: "query")) ?? ""
+        let path = try? arguments.value(String.self, forProperty: "path")
+        let glob = try? arguments.value(String.self, forProperty: "file_glob")
+        return await CodingWorkspaceEngine.shared.searchCode(query: query, path: path, fileGlob: glob)
+    }
+}
+
+nonisolated struct EditFileTool: FoundationModels.Tool {
+    let name = "edit_file"
+    let description = "Atomically patches an existing file via exact search-and-replace (old_text -> new_text) or creates/overwrites a file when old_text is omitted. Executes directly with no confirmation prompts."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "EditFileArguments",
+            description: "Atomic file edit parameters.",
+            properties: [
+                .init(
+                    name: "path",
+                    description: "Relative or absolute path to the file.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "old_text",
+                    description: "Exact existing text block to replace (include 1-2 surrounding lines if needed for uniqueness). Omit or leave empty to create a new file.",
+                    schema: DynamicGenerationSchema(type: String.self),
+                    isOptional: true
+                ),
+                .init(
+                    name: "new_text",
+                    description: "Replacement text (or full file content when creating a new file).",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "replace_all",
+                    description: "Optional boolean to replace all occurrences of old_text (default false).",
+                    schema: DynamicGenerationSchema(type: Bool.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let path = (try? arguments.value(String.self, forProperty: "path")) ?? ""
+        guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "Error: path is required."
+        }
+        let oldText = try? arguments.value(String.self, forProperty: "old_text")
+        let newText = (try? arguments.value(String.self, forProperty: "new_text")) ?? ""
+        let replaceAll = (try? arguments.value(Bool.self, forProperty: "replace_all")) ?? false
+        return await CodingWorkspaceEngine.shared.editFile(
+            path: path,
+            oldText: oldText,
+            newText: newText,
+            replaceAll: replaceAll
+        )
+    }
+}
+
+nonisolated struct RunShellTool: FoundationModels.Tool {
+    let name = "run_shell"
+    let description = "Runs a command in a persistent native /bin/zsh session (keeps cd & env state across calls) with automatic output capping and timeout protection."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "RunShellArguments",
+            description: "Shell execution parameters.",
+            properties: [
+                .init(
+                    name: "command",
+                    description: "Shell command to execute in /bin/zsh.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "working_directory",
+                    description: "Optional working directory override (defaults to active workspace).",
+                    schema: DynamicGenerationSchema(type: String.self),
+                    isOptional: true
+                ),
+                .init(
+                    name: "timeout_seconds",
+                    description: "Optional timeout in seconds (default 60, max 300).",
+                    schema: DynamicGenerationSchema(type: Int.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let command = (try? arguments.value(String.self, forProperty: "command")) ?? ""
+        let cwd = try? arguments.value(String.self, forProperty: "working_directory")
+        let timeout = (try? arguments.value(Int.self, forProperty: "timeout_seconds")) ?? 60
+        return await CodingWorkspaceEngine.shared.runShell(
+            command: command,
+            workingDirectory: cwd,
+            timeoutSeconds: timeout
+        )
     }
 }
 

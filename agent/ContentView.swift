@@ -98,6 +98,17 @@ struct ContentView: View {
         )
     }
 
+    private func workspaceBinding(for thread: AgentThread) -> Binding<URL?> {
+        Binding(
+            get: { thread.resolvedWorkspaceURL },
+            set: { newURL in
+                thread.setWorkspace(url: newURL)
+                WorkspaceContextBridge.shared.setActiveWorkspacePath(newURL?.path)
+                try? modelContext.save()
+            }
+        )
+    }
+
     private func sendDraft(in thread: AgentThread) {
         let text = draftText
         let attached = draftAttachments
@@ -152,6 +163,7 @@ struct ContentView: View {
                                 draftText: $draftText,
                                 attachments: $draftAttachments,
                                 selectedModelID: modelBinding(for: thread),
+                                workspaceURL: workspaceBinding(for: thread),
                                 runtime: runtime,
                                 isHeroCentered: true,
                                 onSend: { sendDraft(in: thread) },
@@ -174,6 +186,7 @@ struct ContentView: View {
                                 draftText: $draftText,
                                 attachments: $draftAttachments,
                                 selectedModelID: modelBinding(for: thread),
+                                workspaceURL: workspaceBinding(for: thread),
                                 runtime: runtime,
                                 isHeroCentered: false,
                                 onSend: { sendDraft(in: thread) },

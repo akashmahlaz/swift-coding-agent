@@ -201,6 +201,7 @@ final class AgentRuntime {
     /// Prewarms Apple's official `LanguageModelSession` KV cache & model resources ahead of user input
     /// for local On-Device and Core AI routes to eliminate cold-start TTFT.
     func prewarmSession(for thread: AgentThread, modelContext: ModelContext) {
+        WorkspaceContextBridge.shared.setActiveWorkspacePath(thread.resolvedWorkspaceURL?.path)
         guard !isGenerating else { return }
         guard let route = resolveModelRoute(for: thread.selectedModelID, in: modelContext) else { return }
         switch route {
@@ -458,6 +459,8 @@ final class AgentRuntime {
         }
 
         let threadID = thread.id
+        let activeWorkspacePath = thread.resolvedWorkspaceURL?.path
+        WorkspaceContextBridge.shared.setActiveWorkspacePath(activeWorkspacePath)
         let resolvedCustom = resolveCustomProvider(for: selectedModelID, in: modelContext)
         let resolvedCoreAI = resolveCoreAIModel(for: selectedModelID, in: modelContext)
         let imagePayloads: [(label: String, cgImage: CGImage)] = storedAttachments.compactMap { att in
@@ -466,10 +469,17 @@ final class AgentRuntime {
         }
         let documentContextBlocks: [String] = storedAttachments.compactMap(\.promptContextBlock)
         let composedPromptText: String = {
-            if documentContextBlocks.isEmpty { return trimmed }
-            let filesSection = documentContextBlocks.joined(separator: "\n\n")
-            if trimmed.isEmpty { return filesSection }
-            return filesSection + "\n\n" + trimmed
+            var sections: [String] = []
+            if priorMessages.isEmpty, let cwd = activeWorkspacePath, !cwd.isEmpty {
+                sections.append("<workspace cwd=\"\(cwd)\" />")
+            }
+            if !documentContextBlocks.isEmpty {
+                sections.append(documentContextBlocks.joined(separator: "\n\n"))
+            }
+            if !trimmed.isEmpty {
+                sections.append(trimmed)
+            }
+            return sections.joined(separator: "\n\n")
         }()
 
         activeTask = Task { [weak self] in

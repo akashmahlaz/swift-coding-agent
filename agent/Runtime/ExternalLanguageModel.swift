@@ -160,8 +160,19 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
     }
 
     private static func extractChatTurns(from transcript: Transcript) -> [ChatTurn] {
+        // Keep the latest 6 tool outputs in full and compact older large outputs (> 600 chars)
+        // into crisp 1-line stubs so multi-step coding sessions never snowball token costs.
+        let entries = Array(transcript)
+        let toolOutputIndices = entries.indices.filter { idx in
+            if case .toolOutput = entries[idx] { return true }
+            return false
+        }
+        let fullOutputCutoffIndex: Int = toolOutputIndices.count > 6
+            ? toolOutputIndices[toolOutputIndices.count - 6]
+            : 0
+
         var turns: [ChatTurn] = []
-        for entry in transcript {
+        for (idx, entry) in entries.enumerated() {
             switch entry {
             case .prompt(let prompt):
                 let (text, images) = extractContent(from: prompt.segments)
@@ -185,11 +196,19 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                     turns.append(ChatTurn(role: "assistant", content: "", toolCalls: mapped))
                 }
             case .toolOutput(let output):
-                let (text, _) = extractContent(from: output.segments)
+                let (rawText, _) = extractContent(from: output.segments)
+                let content: String
+                if idx < fullOutputCutoffIndex && rawText.count > 600 {
+                    let firstLine = rawText.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
+                    let preview = firstLine.count > 120 ? String(firstLine.prefix(120)) + "…" : firstLine
+                    content = "[Compacted earlier \(output.toolName) output (\(rawText.count) chars): \(preview)]"
+                } else {
+                    content = rawText
+                }
                 turns.append(
                     ChatTurn(
                         role: "tool",
-                        content: text,
+                        content: content,
                         toolCallID: output.id,
                         toolName: output.toolName
                     )

@@ -418,20 +418,45 @@ nonisolated enum ProviderClient {
             return ["role": turn.role, "content": blocks]
         }
 
+        // Anthropic Prompt Caching: mark the last content block of the latest message turn
+        // with ephemeral cache_control so multi-turn coding histories reuse ~90% of input tokens.
+        var cachedMessagesPayload = messagesPayload
+        if let lastIndex = cachedMessagesPayload.indices.last {
+            var lastMsg = cachedMessagesPayload[lastIndex]
+            if let text = lastMsg["content"] as? String {
+                lastMsg["content"] = [
+                    [
+                        "type": "text",
+                        "text": text,
+                        "cache_control": ["type": "ephemeral"],
+                    ]
+                ]
+            } else if var blocks = lastMsg["content"] as? [[String: Any]], let lastBlockIdx = blocks.indices.last {
+                blocks[lastBlockIdx]["cache_control"] = ["type": "ephemeral"]
+                lastMsg["content"] = blocks
+            }
+            cachedMessagesPayload[lastIndex] = lastMsg
+        }
+
         var body: [String: Any] = [
             "model": modelID,
-            "max_tokens": 4096,
+            "max_tokens": 8192,
             "stream": true,
-            "messages": messagesPayload,
+            "messages": cachedMessagesPayload,
         ]
         if !tools.isEmpty && toolCallingMode != .disallowed {
-            body["tools"] = tools.map { tool in
+            var mappedTools: [[String: Any]] = tools.map { tool in
                 [
                     "name": tool.name,
                     "description": tool.description,
                     "input_schema": tool.parametersJSON,
                 ] as [String: Any]
             }
+            // Cache the entire tool schema block once across all turns of the coding session
+            if let lastToolIdx = mappedTools.indices.last {
+                mappedTools[lastToolIdx]["cache_control"] = ["type": "ephemeral"]
+            }
+            body["tools"] = mappedTools
             body["tool_choice"] = [
                 "type": toolCallingMode == .required ? "any" : "auto"
             ]

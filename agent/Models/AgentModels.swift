@@ -552,6 +552,10 @@ final class AgentThread {
     var isPinned: Bool = false
     var profileRawValue: String = AgentProfileKind.onDevice.rawValue
     var selectedModelID: String = "apple.on_device"
+    var workspacePath: String? = nil
+
+    @Attribute(.externalStorage)
+    var workspaceBookmarkData: Data? = nil
 
     @Relationship(deleteRule: .cascade, inverse: \AgentMessage.thread)
     var messages: [AgentMessage] = []
@@ -559,6 +563,51 @@ final class AgentThread {
     var profile: AgentProfileKind {
         get { AgentProfileKind(rawValue: profileRawValue) ?? .onDevice }
         set { profileRawValue = newValue.rawValue }
+    }
+
+    /// Resolves the thread's default working directory using Apple's non-sandboxed bookmark
+    /// (tracks APFS folder renames/moves automatically with zero popups), falling back to `workspacePath`.
+    var resolvedWorkspaceURL: URL? {
+        if let data = workspaceBookmarkData {
+            var isStale = false
+            if let resolved = try? URL(
+                resolvingBookmarkData: data,
+                options: [.withoutUI, .withoutMounting],
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale
+            ) {
+                if isStale, let fresh = try? resolved.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
+                    workspaceBookmarkData = fresh
+                }
+                if workspacePath != resolved.path {
+                    workspacePath = resolved.path
+                }
+                return resolved
+            }
+        }
+        guard let workspacePath, !workspacePath.isEmpty else { return nil }
+        return URL(fileURLWithPath: workspacePath, isDirectory: true)
+    }
+
+    var workspaceDisplayName: String? {
+        guard let url = resolvedWorkspaceURL else { return nil }
+        let name = url.lastPathComponent
+        return name.isEmpty ? url.path : name
+    }
+
+    func setWorkspace(url: URL?) {
+        guard let url else {
+            workspacePath = nil
+            workspaceBookmarkData = nil
+            return
+        }
+        let standardized = url.standardizedFileURL
+        workspacePath = standardized.path
+        workspaceBookmarkData = try? standardized.bookmarkData(
+            options: [],
+            includingResourceValuesForKeys: nil,
+            relativeTo: nil
+        )
     }
 
     var sortedMessages: [AgentMessage] {
@@ -569,7 +618,8 @@ final class AgentThread {
         title: String = "New Conversation",
         profile: AgentProfileKind = .onDevice,
         selectedModelID: String = "apple.on_device",
-        isPinned: Bool = false
+        isPinned: Bool = false,
+        workspacePath: String? = nil
     ) {
         self.id = UUID()
         self.title = title
@@ -578,6 +628,8 @@ final class AgentThread {
         self.isPinned = isPinned
         self.profileRawValue = profile.rawValue
         self.selectedModelID = selectedModelID
+        self.workspacePath = workspacePath
+        self.workspaceBookmarkData = nil
         self.messages = []
     }
 }
