@@ -22,6 +22,7 @@ struct FloatingCommandDock: View {
     @State private var isDropTargeted: Bool = false
     @State private var attachBounceCount: Int = 0
     @State private var isHoveringAttach: Bool = false
+    @State private var isHoveringTools: Bool = false
     @State private var isHoveringMic: Bool = false
     @State private var hoveredAttachmentID: UUID?
     @State private var voiceInput = VoiceInputService()
@@ -57,7 +58,7 @@ struct FloatingCommandDock: View {
             }
 
             TextField(
-                attachments.isEmpty ? "Ask anything…" : "Ask about these images…",
+                attachments.isEmpty ? "Ask anything…" : "Ask about these files…",
                 text: $draftText,
                 axis: .vertical
             )
@@ -119,11 +120,11 @@ struct FloatingCommandDock: View {
                         .transition(.opacity)
                 } else if isDropTargeted {
                     HStack(spacing: 5) {
-                        Image(systemName: "photo.badge.plus")
+                        Image(systemName: "doc.badge.plus")
                             .font(.system(size: 12, weight: .medium))
                             .symbolRenderingMode(.hierarchical)
                             .foregroundStyle(Color.accentColor)
-                        Text("Drop images to attach")
+                        Text("Drop files or images to attach")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(Color.accentColor)
                     }
@@ -132,6 +133,8 @@ struct FloatingCommandDock: View {
                 }
 
                 Spacer(minLength: 8)
+
+                toolsToggleButton
 
                 ModelSelectorButton(selectedModelID: $selectedModelID)
 
@@ -194,7 +197,7 @@ struct FloatingCommandDock: View {
             HStack(spacing: 8) {
                 ForEach(attachments) { item in
                     ZStack(alignment: .topTrailing) {
-                        if let nsImage = item.nsImage {
+                        if item.isImage, let nsImage = item.nsImage {
                             Image(nsImage: nsImage)
                                 .resizable()
                                 .aspectRatio(contentMode: .fill)
@@ -204,6 +207,36 @@ struct FloatingCommandDock: View {
                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                                         .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.6)
                                 )
+                        } else {
+                            HStack(spacing: 8) {
+                                Image(systemName: item.symbolName)
+                                    .font(.system(size: 15, weight: .medium))
+                                    .symbolRenderingMode(.hierarchical)
+                                    .foregroundStyle(item.kind == .pdf ? Color.red.opacity(0.85) : Color.accentColor)
+                                    .frame(width: 24, height: 24)
+
+                                VStack(alignment: .leading, spacing: 1.5) {
+                                    Text(item.filename)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(item.compactMetaLabel)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .frame(maxWidth: 196, alignment: .leading)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.6)
+                            )
                         }
 
                         Button {
@@ -241,9 +274,9 @@ struct FloatingCommandDock: View {
         Menu {
             Button {
                 attachBounceCount += 1
-                presentImageOpenPanel()
+                presentAttachmentOpenPanel()
             } label: {
-                Label("Choose Images…", systemImage: "photo.on.rectangle.angled")
+                Label("Attach Files or Images…", systemImage: "doc.badge.plus")
             }
 
             Button {
@@ -284,8 +317,8 @@ struct FloatingCommandDock: View {
                 isHoveringAttach = hovering
             }
         }
-        .help("Attach images (or drag & drop onto composer)")
-        .accessibilityLabel("Attach images")
+        .help("Attach PDFs, code, text, or images (or drag & drop)")
+        .accessibilityLabel("Attach files or images")
     }
 
     private var clipboardHasImage: Bool {
@@ -293,17 +326,17 @@ struct FloatingCommandDock: View {
         return pb.canReadObject(forClasses: [NSImage.self], options: nil)
     }
 
-    private func presentImageOpenPanel() {
+    private func presentAttachmentOpenPanel() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image]
+        panel.allowedContentTypes = DocumentAttachmentCodec.supportedContentTypes
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.prompt = "Attach"
-        panel.message = "Select images to attach to your prompt"
+        panel.message = "Select PDFs, code, text files, or images to attach"
 
         guard panel.runModal() == .OK else { return }
-        let loaded = panel.urls.compactMap { ImageAttachmentCodec.makeDraftAttachment(from: $0) }
+        let loaded = panel.urls.compactMap { DocumentAttachmentCodec.makeDraftAttachment(from: $0) }
         guard !loaded.isEmpty else { return }
         withAnimation(.snappy(duration: 0.22)) {
             attachments.append(contentsOf: loaded)
@@ -328,7 +361,7 @@ struct FloatingCommandDock: View {
                 accepted = true
                 _ = provider.loadObject(ofClass: URL.self) { fileURL, _ in
                     guard let fileURL,
-                          let draft = ImageAttachmentCodec.makeDraftAttachment(from: fileURL) else {
+                          let draft = DocumentAttachmentCodec.makeDraftAttachment(from: fileURL) else {
                         return
                     }
                     Task { @MainActor in
@@ -353,6 +386,45 @@ struct FloatingCommandDock: View {
             }
         }
         return accepted
+    }
+
+    // MARK: - Opt-In Autonomous Agent Tools Toggle
+
+    private var toolsToggleButton: some View {
+        Button {
+            withAnimation(.snappy(duration: 0.18)) {
+                runtime.toolsEnabled.toggle()
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "wrench.and.screwdriver")
+                    .font(.system(size: 12, weight: .medium))
+                if runtime.toolsEnabled {
+                    Text("Tools")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+            }
+            .foregroundStyle(runtime.toolsEnabled ? Color.accentColor : (isHoveringTools ? .primary : .secondary))
+            .padding(.horizontal, runtime.toolsEnabled ? 9 : 0)
+            .frame(minWidth: 30, minHeight: 30)
+            .background(
+                Capsule()
+                    .fill(
+                        runtime.toolsEnabled
+                            ? Color.accentColor.opacity(0.14)
+                            : (isHoveringTools ? Color.primary.opacity(0.08) : Color.clear)
+                    )
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.14)) {
+                isHoveringTools = hovering
+            }
+        }
+        .help(runtime.toolsEnabled ? "Agent Tools On (Web, Fetch, Math, Chats) — click to disable" : "Enable Agent Tools (Web Search, Fetch, Math, Past Chats)")
+        .accessibilityLabel(runtime.toolsEnabled ? "Disable Agent Tools" : "Enable Agent Tools")
     }
 
     // MARK: - Native macOS 27 Voice Input Button (SpeechAnalyzer)

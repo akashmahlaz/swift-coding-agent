@@ -42,27 +42,36 @@ nonisolated enum SessionLifecycleEvent: Sendable {
     case promptStarted(label: String)
     case responseCompleted(label: String)
     case historyWindowedForOnDevice(originalCount: Int, keptCount: Int)
+    case toolCallStarted(id: String, name: String)
+    case toolCallCompleted(id: String, name: String)
 }
 
 // MARK: - Thread-Safe Mutable Profile State
 
 /// Lock-protected state shared between `AgentRuntime` and a thread's live `AgentDynamicProfile`.
-/// Updating `route` takes effect automatically on the very next `LanguageModelSession` request
-/// without tearing down or recreating the session.
+/// Updating `route` or `toolsEnabled` takes effect automatically on the very next `LanguageModelSession`
+/// request without tearing down or recreating the session.
 nonisolated final class ThreadProfileState: Sendable {
     private struct Storage: Sendable {
         var route: ActiveModelRoute
+        var toolsEnabled: Bool
         var switchCount: Int = 0
     }
 
     private let lock: OSAllocatedUnfairLock<Storage>
 
-    init(initialRoute: ActiveModelRoute) {
-        self.lock = OSAllocatedUnfairLock(initialState: Storage(route: initialRoute))
+    init(initialRoute: ActiveModelRoute, toolsEnabled: Bool = false) {
+        self.lock = OSAllocatedUnfairLock(
+            initialState: Storage(route: initialRoute, toolsEnabled: toolsEnabled)
+        )
     }
 
     var currentRoute: ActiveModelRoute {
         lock.withLock { $0.route }
+    }
+
+    var toolsEnabled: Bool {
+        lock.withLock { $0.toolsEnabled }
     }
 
     var switchCount: Int {
@@ -77,46 +86,63 @@ nonisolated final class ThreadProfileState: Sendable {
             }
         }
     }
+
+    func updateToolsEnabled(_ enabled: Bool) {
+        lock.withLock { storage in
+            storage.toolsEnabled = enabled
+        }
+    }
 }
 
-// MARK: - Official macOS 27 DynamicProfile (Zero Hidden System Prompt)
+// MARK: - Official macOS 27 DynamicProfile (Zero Hidden System Prompt + Opt-In Tools)
 
 /// Declarative macOS 27 `LanguageModelSession.DynamicProfile` that keeps ONE single live
 /// `LanguageModelSession` per conversation thread while dynamically switching between:
 /// - Apple On-Device (`SystemLanguageModel.default`) with automatic sliding-window `.historyTransform`
-///   to protect On-Device's smaller context window without losing global transcript history
 /// - Apple Private Cloud Compute (`PrivateCloudComputeLanguageModel`)
+/// - Local Core AI (`.aimodel` / `.aimodelc`)
 /// - Any of the 200+ connected cloud or local providers (`ExternalLanguageModel`)
 ///
-/// Uses `Profile {}` (`EmptyDynamicInstructions`) to preserve 100% direct pass-through
-/// with zero hidden system prompts or injected instructions.
+/// Preserves 100% direct pass-through (`Profile {}`) with zero hidden system prompts.
+/// When the user opts into Tools, binds `AgentToolRegistry.defaultTools` natively via
+/// `DynamicInstructionsBuilder` with live `.onToolCall` / `.onToolOutput` telemetry.
 nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
-    /// Maximum recent transcript entries forwarded to Apple's On-Device model to prevent
-    /// context-window overflow when switching from a long cloud conversation to On-Device.
     static let onDeviceHistoryWindowLimit = 12
 
     let state: ThreadProfileState
     let onEvent: @Sendable (SessionLifecycleEvent) -> Void
 
     var body: some LanguageModelSession.DynamicProfile {
+        let activeTools: [any FoundationModels.Tool] = state.toolsEnabled
+            ? AgentToolRegistry.defaultTools
+            : []
+
         switch state.currentRoute {
         case .onDevice:
-            Profile {}
-                .model(SystemLanguageModel.default)
-                .historyTransform { entries in
-                    let limit = Self.onDeviceHistoryWindowLimit
-                    if entries.count > limit {
-                        onEvent(.historyWindowedForOnDevice(originalCount: entries.count, keptCount: limit))
-                        return Array(entries.suffix(limit))
-                    }
-                    return entries
+            Profile {
+                if !activeTools.isEmpty {
+                    activeTools
                 }
-                .modifier(AgentLifecycleModifier(profileLabel: "On-Device", onEvent: onEvent))
+            }
+            .model(SystemLanguageModel.default)
+            .historyTransform { entries in
+                let limit = Self.onDeviceHistoryWindowLimit
+                if entries.count > limit {
+                    onEvent(.historyWindowedForOnDevice(originalCount: entries.count, keptCount: limit))
+                    return Array(entries.suffix(limit))
+                }
+                return entries
+            }
+            .modifier(AgentLifecycleModifier(profileLabel: "On-Device", onEvent: onEvent))
 
         case .privateCloud:
-            Profile {}
-                .model(PrivateCloudComputeLanguageModel())
-                .modifier(AgentLifecycleModifier(profileLabel: "Private Cloud", onEvent: onEvent))
+            Profile {
+                if !activeTools.isEmpty {
+                    activeTools
+                }
+            }
+            .model(PrivateCloudComputeLanguageModel())
+            .modifier(AgentLifecycleModifier(profileLabel: "Private Cloud", onEvent: onEvent))
 
         case .coreAI(let coreAIModel):
             Profile {}
@@ -124,22 +150,24 @@ nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
                 .modifier(AgentLifecycleModifier(profileLabel: coreAIModel.modelName, onEvent: onEvent))
 
         case .external(let externalModel):
-            Profile {}
-                .model(externalModel)
-                .modifier(
-                    AgentLifecycleModifier(
-                        profileLabel: externalModel.executorConfiguration.providerName,
-                        onEvent: onEvent
-                    )
+            Profile {
+                if !activeTools.isEmpty {
+                    activeTools
+                }
+            }
+            .model(externalModel)
+            .modifier(
+                AgentLifecycleModifier(
+                    profileLabel: externalModel.executorConfiguration.providerName,
+                    onEvent: onEvent
                 )
+            )
         }
     }
 }
 
-// MARK: - Reusable Official DynamicProfileModifier (Lifecycle Telemetry)
+// MARK: - Reusable Official DynamicProfileModifier (Lifecycle & Tool Telemetry)
 
-/// Composable `LanguageModelSession.DynamicProfileModifier` that observes profile activation,
-/// prompt submission, and response completion without injecting any instructions into the prompt.
 nonisolated struct AgentLifecycleModifier: LanguageModelSession.DynamicProfileModifier {
     private static let logger = Logger(subsystem: "agent.foundationmodels", category: "DynamicProfile")
 
@@ -160,6 +188,12 @@ nonisolated struct AgentLifecycleModifier: LanguageModelSession.DynamicProfileMo
             }
             .onResponse { _ in
                 emit(.responseCompleted(label: label))
+            }
+            .onToolCall { toolCall in
+                emit(.toolCallStarted(id: toolCall.id, name: toolCall.toolName))
+            }
+            .onToolOutput { toolCall, _ in
+                emit(.toolCallCompleted(id: toolCall.id, name: toolCall.toolName))
             }
     }
 }

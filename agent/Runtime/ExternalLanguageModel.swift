@@ -10,7 +10,7 @@ import FoundationModels
 /// (Claude, Gemini, OpenAI, Ollama, LM Studio, MLX Server, OpenRouter, and 200+ OpenAI-compatible APIs).
 ///
 /// Declares `.vision` capability so Apple's unified `LanguageModelSession` routes `Attachment`
-/// image segments directly into `ExternalLanguageModelExecutor` alongside full `Transcript` continuity.
+/// image segments and native `FoundationModels.Tool` calls directly into `ExternalLanguageModelExecutor`.
 nonisolated struct ExternalLanguageModel: LanguageModel, Equatable {
     typealias Executor = ExternalLanguageModelExecutor
 
@@ -40,7 +40,8 @@ nonisolated struct ExternalLanguageModel: LanguageModel, Equatable {
 }
 
 /// Native macOS 27 `FoundationModels.LanguageModelExecutor` that bridges `LanguageModelSession`
-/// requests, multimodal `Attachment` segments, and transcripts to `ProviderClient` SSE streaming.
+/// requests, multimodal `Attachment` segments, native `Tool` definitions/calls, and transcripts
+/// to `ProviderClient` SSE streaming.
 nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
     struct Configuration: Hashable, Sendable {
         let kind: ProviderKind
@@ -66,6 +67,13 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         let config = model.executorConfiguration
         let apiKey = config.keychainAccount.flatMap { KeychainService.read(for: $0) }
         let history = Self.extractChatTurns(from: request.transcript)
+        let tools: [ProviderToolDefinition] = request.enabledToolDefinitions.map { def in
+            ProviderToolDefinition(
+                name: def.name,
+                description: def.description,
+                parametersJSON: AgentToolRegistry.parametersJSONObject(for: def)
+            )
+        }
 
         let stream = ProviderClient.stream(
             kind: config.kind,
@@ -73,16 +81,32 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
             baseURL: config.baseURL,
             modelID: config.modelID,
             apiKey: apiKey,
-            history: history
+            history: history,
+            tools: tools
         )
 
-        for try await delta in stream {
+        for try await event in stream {
             try Task.checkCancellation()
-            guard !delta.isEmpty else { continue }
-            let estimatedTokens = max(1, delta.count / 4)
-            await channel.send(
-                .response(action: .appendText(delta, tokenCount: estimatedTokens))
-            )
+            switch event {
+            case .text(let delta):
+                guard !delta.isEmpty else { continue }
+                let estimatedTokens = max(1, delta.count / 4)
+                await channel.send(
+                    .response(action: .appendText(delta, tokenCount: estimatedTokens))
+                )
+
+            case .toolCall(let id, let name, let argsDelta):
+                let estimatedTokens = max(1, argsDelta.count / 4)
+                await channel.send(
+                    .toolCalls(
+                        action: .toolCall(
+                            id: id,
+                            name: name,
+                            action: .appendArguments(argsDelta, tokenCount: estimatedTokens)
+                        )
+                    )
+                )
+            }
         }
     }
 
@@ -100,7 +124,28 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                 if !text.isEmpty || !images.isEmpty {
                     turns.append(ChatTurn(role: "assistant", content: text, images: images))
                 }
-            case .instructions, .toolCalls, .toolOutput, .reasoning, .data:
+            case .toolCalls(let calls):
+                let mapped: [ChatToolCall] = calls.map { call in
+                    ChatToolCall(
+                        id: call.id,
+                        name: call.toolName,
+                        argumentsJSON: call.arguments.jsonString
+                    )
+                }
+                if !mapped.isEmpty {
+                    turns.append(ChatTurn(role: "assistant", content: "", toolCalls: mapped))
+                }
+            case .toolOutput(let output):
+                let (text, _) = extractContent(from: output.segments)
+                turns.append(
+                    ChatTurn(
+                        role: "tool",
+                        content: text,
+                        toolCallID: output.id,
+                        toolName: output.toolName
+                    )
+                )
+            case .instructions, .reasoning, .data:
                 continue
             @unknown default:
                 continue
@@ -133,8 +178,8 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                 @unknown default:
                     continue
                 }
-            case .structure:
-                continue
+            case .structure(let structured):
+                textParts.append(structured.content.jsonString)
             @unknown default:
                 continue
             }

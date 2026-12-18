@@ -7,6 +7,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
+import PDFKit
 import SwiftData
 import UniformTypeIdentifiers
 
@@ -69,53 +70,165 @@ enum ToolExecutionStatus: String, Codable, Sendable {
     }
 }
 
-// MARK: - Multimodal Image Attachments
+// MARK: - Multimodal Image, PDF & Document Attachments
+
+nonisolated enum AttachmentKind: String, Codable, Hashable, Sendable {
+    case image
+    case pdf
+    case document
+}
 
 nonisolated struct StoredAttachment: Identifiable, Codable, Hashable, Sendable {
     let id: UUID
+    let kind: AttachmentKind
     let filename: String
     let mimeType: String
     let imageData: Data
+    let extractedText: String?
+    let pageCount: Int?
+    let byteCount: Int?
 
-    init(id: UUID = UUID(), filename: String, mimeType: String = "image/jpeg", imageData: Data) {
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, filename, mimeType, imageData, extractedText, pageCount, byteCount
+    }
+
+    init(
+        id: UUID = UUID(),
+        kind: AttachmentKind = .image,
+        filename: String,
+        mimeType: String = "image/jpeg",
+        imageData: Data = Data(),
+        extractedText: String? = nil,
+        pageCount: Int? = nil,
+        byteCount: Int? = nil
+    ) {
         self.id = id
+        self.kind = kind
         self.filename = filename
         self.mimeType = mimeType
         self.imageData = imageData
+        self.extractedText = extractedText
+        self.pageCount = pageCount
+        self.byteCount = byteCount
     }
 
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.kind = try container.decodeIfPresent(AttachmentKind.self, forKey: .kind) ?? .image
+        self.filename = try container.decode(String.self, forKey: .filename)
+        self.mimeType = try container.decodeIfPresent(String.self, forKey: .mimeType) ?? "image/jpeg"
+        self.imageData = try container.decodeIfPresent(Data.self, forKey: .imageData) ?? Data()
+        self.extractedText = try container.decodeIfPresent(String.self, forKey: .extractedText)
+        self.pageCount = try container.decodeIfPresent(Int.self, forKey: .pageCount)
+        self.byteCount = try container.decodeIfPresent(Int.self, forKey: .byteCount)
+    }
+
+    var isImage: Bool { kind == .image }
+
     var cgImage: CGImage? {
-        ImageAttachmentCodec.decodeCGImage(from: imageData)
+        guard kind == .image, !imageData.isEmpty else { return nil }
+        return ImageAttachmentCodec.decodeCGImage(from: imageData)
     }
 
     var nsImage: NSImage? {
-        NSImage(data: imageData)
+        guard !imageData.isEmpty else { return nil }
+        return NSImage(data: imageData)
+    }
+
+    var symbolName: String {
+        switch kind {
+        case .image: return "photo"
+        case .pdf: return "doc.richtext"
+        case .document:
+            let ext = (filename as NSString).pathExtension.lowercased()
+            switch ext {
+            case "swift", "py", "js", "ts", "tsx", "jsx", "rs", "go", "c", "cpp", "h", "m", "java", "kt", "rb", "sh", "zsh":
+                return "chevron.left.forwardslash.chevron.right"
+            case "json", "yaml", "yml", "toml", "xml", "plist":
+                return "curlybraces"
+            case "csv", "tsv":
+                return "tablecells"
+            default:
+                return "doc.text"
+            }
+        }
+    }
+
+    var compactMetaLabel: String {
+        if kind == .pdf, let pageCount {
+            return pageCount == 1 ? "PDF · 1 page" : "PDF · \(pageCount) pages"
+        }
+        if let byteCount, byteCount > 0 {
+            return ByteCountFormatter.string(fromByteCount: Int64(byteCount), countStyle: .file)
+        }
+        let ext = (filename as NSString).pathExtension.uppercased()
+        return ext.isEmpty ? "File" : ext
+    }
+
+    var promptContextBlock: String? {
+        guard kind != .image, let text = extractedText, !text.isEmpty else { return nil }
+        let meta = kind == .pdf && pageCount != nil ? " pages=\"\(pageCount!)\"" : ""
+        return "<file name=\"\(filename)\"\(meta)>\n\(text)\n</file>"
     }
 }
 
 nonisolated struct DraftAttachment: Identifiable, Equatable, Sendable {
     let id: UUID
+    let kind: AttachmentKind
     let filename: String
     let mimeType: String
     let imageData: Data
+    let extractedText: String?
+    let pageCount: Int?
+    let byteCount: Int?
 
-    init(id: UUID = UUID(), filename: String, mimeType: String = "image/jpeg", imageData: Data) {
+    init(
+        id: UUID = UUID(),
+        kind: AttachmentKind = .image,
+        filename: String,
+        mimeType: String = "image/jpeg",
+        imageData: Data = Data(),
+        extractedText: String? = nil,
+        pageCount: Int? = nil,
+        byteCount: Int? = nil
+    ) {
         self.id = id
+        self.kind = kind
         self.filename = filename
         self.mimeType = mimeType
         self.imageData = imageData
+        self.extractedText = extractedText
+        self.pageCount = pageCount
+        self.byteCount = byteCount
     }
 
+    var isImage: Bool { kind == .image }
+
     var cgImage: CGImage? {
-        ImageAttachmentCodec.decodeCGImage(from: imageData)
+        guard kind == .image, !imageData.isEmpty else { return nil }
+        return ImageAttachmentCodec.decodeCGImage(from: imageData)
     }
 
     var nsImage: NSImage? {
-        NSImage(data: imageData)
+        guard !imageData.isEmpty else { return nil }
+        return NSImage(data: imageData)
     }
 
+    var symbolName: String { toStored().symbolName }
+    var compactMetaLabel: String { toStored().compactMetaLabel }
+
     func toStored() -> StoredAttachment {
-        StoredAttachment(id: id, filename: filename, mimeType: mimeType, imageData: imageData)
+        StoredAttachment(
+            id: id,
+            kind: kind,
+            filename: filename,
+            mimeType: mimeType,
+            imageData: imageData,
+            extractedText: extractedText,
+            pageCount: pageCount,
+            byteCount: byteCount
+        )
     }
 }
 
@@ -209,6 +322,139 @@ nonisolated enum ImageAttachmentCodec {
         ctx.interpolationQuality = .high
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: newWidth, height: newHeight))
         return ctx.makeImage() ?? image
+    }
+}
+
+/// Unified file attachment loader supporting images, PDFs (`PDFKit`), and code/text/CSV/JSON files.
+nonisolated enum DocumentAttachmentCodec {
+    static let maxExtractedCharacters = 120_000
+
+    static let supportedContentTypes: [UTType] = [
+        .image,
+        .pdf,
+        .plainText,
+        .utf8PlainText,
+        .sourceCode,
+        .json,
+        .commaSeparatedText,
+        .tabSeparatedText,
+        .yaml,
+        .xml,
+        .html,
+        .shellScript,
+        .propertyList,
+        UTType(filenameExtension: "md") ?? .plainText,
+        UTType(filenameExtension: "swift") ?? .sourceCode,
+        UTType(filenameExtension: "ts") ?? .sourceCode,
+        UTType(filenameExtension: "tsx") ?? .sourceCode,
+        UTType(filenameExtension: "py") ?? .sourceCode,
+        UTType(filenameExtension: "rs") ?? .sourceCode,
+        UTType(filenameExtension: "toml") ?? .plainText
+    ]
+
+    static func makeDraftAttachment(from url: URL) -> DraftAttachment? {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+        }
+
+        let ext = url.pathExtension.lowercased()
+        let utType = UTType(filenameExtension: ext)
+
+        if ext == "pdf" || utType?.conforms(to: .pdf) == true {
+            return makePDFAttachment(from: url)
+        }
+
+        if utType?.conforms(to: .image) == true {
+            return ImageAttachmentCodec.makeDraftAttachment(from: url)
+        }
+
+        if let doc = makeTextDocumentAttachment(from: url, utType: utType) {
+            return doc
+        }
+
+        return ImageAttachmentCodec.makeDraftAttachment(from: url)
+    }
+
+    private static func makePDFAttachment(from url: URL) -> DraftAttachment? {
+        guard let pdf = PDFDocument(url: url) else { return nil }
+        let pageCount = pdf.pageCount
+        var parts: [String] = []
+        var totalChars = 0
+        var truncated = false
+
+        for idx in 0..<pageCount {
+            guard let page = pdf.page(at: idx) else { continue }
+            let pageText = (page.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !pageText.isEmpty else { continue }
+            let header = pageCount > 1 ? "--- Page \(idx + 1) ---\n" : ""
+            let block = header + pageText
+            if totalChars + block.count > maxExtractedCharacters {
+                let remaining = max(0, maxExtractedCharacters - totalChars)
+                if remaining > 0 {
+                    parts.append(String(block.prefix(remaining)))
+                }
+                truncated = true
+                break
+            }
+            parts.append(block)
+            totalChars += block.count
+        }
+
+        var extracted = parts.joined(separator: "\n\n")
+        if extracted.isEmpty {
+            extracted = "[No selectable text found in PDF; \(pageCount) page(s).]"
+        } else if truncated {
+            extracted += "\n\n[Truncated after \(maxExtractedCharacters) characters.]"
+        }
+
+        var thumbData = Data()
+        if let firstPage = pdf.page(at: 0) {
+            let nsThumb = firstPage.thumbnail(of: NSSize(width: 160, height: 200), for: .mediaBox)
+            if let tiff = nsThumb.tiffRepresentation,
+               let cg = ImageAttachmentCodec.decodeCGImage(from: tiff),
+               let jpg = ImageAttachmentCodec.encodeThumbnailJPEG(cg) {
+                thumbData = jpg
+            }
+        }
+
+        let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? nil
+        let name = url.lastPathComponent.isEmpty ? "Document.pdf" : url.lastPathComponent
+        return DraftAttachment(
+            kind: .pdf,
+            filename: name,
+            mimeType: "application/pdf",
+            imageData: thumbData,
+            extractedText: extracted,
+            pageCount: pageCount,
+            byteCount: fileSize
+        )
+    }
+
+    private static func makeTextDocumentAttachment(from url: URL, utType: UTType?) -> DraftAttachment? {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        if data.prefix(4096).contains(0) { return nil }
+
+        let rawText = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .utf16)
+            ?? String(data: data, encoding: .isoLatin1)
+        guard var text = rawText else { return nil }
+
+        if text.count > maxExtractedCharacters {
+            text = String(text.prefix(maxExtractedCharacters)) + "\n\n[Truncated after \(maxExtractedCharacters) characters.]"
+        }
+
+        let name = url.lastPathComponent.isEmpty ? "Document.txt" : url.lastPathComponent
+        let mime = utType?.preferredMIMEType ?? "text/plain"
+        return DraftAttachment(
+            kind: .document,
+            filename: name,
+            mimeType: mime,
+            imageData: Data(),
+            extractedText: text,
+            pageCount: nil,
+            byteCount: data.count
+        )
     }
 }
 

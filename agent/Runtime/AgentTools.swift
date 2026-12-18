@@ -1,0 +1,482 @@
+//
+//  AgentTools.swift
+//  agent
+//
+
+import AppKit
+import Foundation
+import FoundationModels
+import SwiftData
+
+// MARK: - Approval Bridge (Only for External / Sensitive Actions)
+
+/// Coordinates user approval ONLY for sensitive/mutating tool actions (e.g. opening an external URL).
+/// All read-only tools (`get_current_datetime`, `search_web`, `fetch_webpage`, `calculate`,
+/// `search_conversations`) run autonomously with zero interruptions.
+final class AgentToolApprovalBridge {
+    static let shared = AgentToolApprovalBridge()
+
+    private weak var runtime: AgentRuntime?
+
+    private init() {}
+
+    func configure(runtime: AgentRuntime) {
+        self.runtime = runtime
+    }
+
+    func requestApproval(toolName: String, detail: String) async -> Bool {
+        guard let runtime else { return false }
+        return await withCheckedContinuation { continuation in
+            runtime.pendingApproval = PendingToolApproval(
+                toolName: toolName,
+                detail: detail
+            ) { [weak runtime] allowed in
+                runtime?.pendingApproval = nil
+                continuation.resume(returning: allowed)
+            }
+        }
+    }
+}
+
+// MARK: - Tool Registry & JSON Schema Export
+
+nonisolated enum AgentToolRegistry {
+    static var defaultTools: [any FoundationModels.Tool] {
+        [
+            GetCurrentDateTimeTool(),
+            SearchWebTool(),
+            FetchWebpageTool(),
+            CalculateTool(),
+            SearchConversationsTool(),
+            OpenURLTool(),
+        ]
+    }
+
+    static func displayTitle(for toolName: String) -> String {
+        switch toolName {
+        case "get_current_datetime": return "Checked date & time"
+        case "search_web": return "Searched the web"
+        case "fetch_webpage": return "Read webpage"
+        case "calculate": return "Calculated expression"
+        case "search_conversations": return "Searched past chats"
+        case "open_url": return "Opened URL"
+        default: return toolName
+        }
+    }
+
+    static func runningStatus(for toolName: String) -> String {
+        switch toolName {
+        case "get_current_datetime": return "Checking date & time…"
+        case "search_web": return "Searching the web…"
+        case "fetch_webpage": return "Reading webpage…"
+        case "calculate": return "Calculating…"
+        case "search_conversations": return "Searching conversations…"
+        case "open_url": return "Requesting approval to open URL…"
+        default: return "Running \(toolName)…"
+        }
+    }
+
+    /// Converts a macOS 27 `Transcript.ToolDefinition` into a standard JSON Schema dictionary
+    /// compatible with OpenAI, Anthropic, and Gemini native function-calling APIs.
+    static func parametersJSONObject(for definition: Transcript.ToolDefinition) -> [String: Any] {
+        if let data = try? JSONEncoder().encode(definition.parameters),
+           let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            var schema = raw
+            if schema["type"] == nil {
+                schema["type"] = "object"
+            }
+            if schema["properties"] == nil {
+                schema["properties"] = [String: Any]()
+            }
+            return schema
+        }
+        return [
+            "type": "object",
+            "properties": [String: Any](),
+        ]
+    }
+}
+
+// MARK: - 1. Autonomous: Current Date & Time
+
+nonisolated struct GetCurrentDateTimeTool: FoundationModels.Tool {
+    let name = "get_current_datetime"
+    let description = "Returns the user's current local date, time, weekday, and timezone."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "GetCurrentDateTimeArguments",
+            description: "No arguments required.",
+            properties: []
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let now = Date()
+        let formatter = DateFormatter()
+        formatter.dateStyle = .full
+        formatter.timeStyle = .long
+        let tz = TimeZone.current.identifier
+        return "\(formatter.string(from: now)) (Timezone: \(tz))"
+    }
+}
+
+// MARK: - 2. Autonomous: Web Search (DuckDuckGo HTML)
+
+nonisolated struct SearchWebTool: FoundationModels.Tool {
+    let name = "search_web"
+    let description = "Searches the web for up-to-date information and returns top titles, URLs, and snippets."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "SearchWebArguments",
+            description: "Web search query parameters.",
+            properties: [
+                .init(
+                    name: "query",
+                    description: "Search query string.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let query = (try? arguments.value(String.self, forProperty: "query"))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !query.isEmpty else { return "Error: query cannot be empty." }
+
+        guard var components = URLComponents(string: "https://html.duckduckgo.com/html/") else {
+            return "Error: invalid search URL."
+        }
+        components.queryItems = [URLQueryItem(name: "q", value: query)]
+        guard let url = components.url else { return "Error: could not construct search URL." }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 12
+        request.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+            forHTTPHeaderField: "User-Agent"
+        )
+
+        let (data, _) = try await URLSession.shared.data(for: request)
+        guard let html = String(data: data, encoding: .utf8) else {
+            return "No results found."
+        }
+
+        let results = Self.parseDuckDuckGoResults(from: html, limit: 6)
+        if results.isEmpty {
+            return "No web results found for \"\(query)\"."
+        }
+
+        return results.enumerated().map { idx, item in
+            "\(idx + 1). \(item.title)\n   URL: \(item.url)\n   \(item.snippet)"
+        }.joined(separator: "\n\n")
+    }
+
+    private struct SearchHit {
+        let title: String
+        let url: String
+        let snippet: String
+    }
+
+    private static func parseDuckDuckGoResults(from html: String, limit: Int) -> [SearchHit] {
+        var hits: [SearchHit] = []
+        let linkPattern = #"<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#
+        let snippetPattern = #"<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)</a>|<div[^>]*class="result__snippet"[^>]*>([\s\S]*?)</div>"#
+
+        guard let linkRegex = try? NSRegularExpression(pattern: linkPattern, options: [.caseInsensitive]),
+              let snippetRegex = try? NSRegularExpression(pattern: snippetPattern, options: [.caseInsensitive]) else {
+            return []
+        }
+
+        let nsHTML = html as NSString
+        let fullRange = NSRange(location: 0, length: nsHTML.length)
+        let linkMatches = linkRegex.matches(in: html, range: fullRange)
+        let snippetMatches = snippetRegex.matches(in: html, range: fullRange)
+
+        for (index, match) in linkMatches.prefix(limit).enumerated() {
+            let rawHref = nsHTML.substring(with: match.range(at: 1))
+            let rawTitle = nsHTML.substring(with: match.range(at: 2))
+            let cleanTitle = HTMLTextExtractor.stripHTML(rawTitle)
+            let resolvedURL = Self.resolveDDGRedirect(rawHref)
+
+            var snippet = ""
+            if index < snippetMatches.count {
+                let sMatch = snippetMatches[index]
+                let r1 = sMatch.range(at: 1)
+                let r2 = sMatch.range(at: 2)
+                if r1.location != NSNotFound {
+                    snippet = HTMLTextExtractor.stripHTML(nsHTML.substring(with: r1))
+                } else if r2.location != NSNotFound {
+                    snippet = HTMLTextExtractor.stripHTML(nsHTML.substring(with: r2))
+                }
+            }
+
+            if !cleanTitle.isEmpty {
+                hits.append(SearchHit(title: cleanTitle, url: resolvedURL, snippet: snippet))
+            }
+        }
+        return hits
+    }
+
+    private static func resolveDDGRedirect(_ href: String) -> String {
+        let unescaped = href.replacingOccurrences(of: "&amp;", with: "&")
+        if let components = URLComponents(string: unescaped.hasPrefix("//") ? "https:" + unescaped : unescaped),
+           let uddg = components.queryItems?.first(where: { $0.name == "uddg" })?.value {
+            return uddg
+        }
+        return unescaped
+    }
+}
+
+// MARK: - 3. Autonomous: Fetch Webpage
+
+nonisolated struct FetchWebpageTool: FoundationModels.Tool {
+    let name = "fetch_webpage"
+    let description = "Fetches a public http/https webpage and extracts its readable text content."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "FetchWebpageArguments",
+            description: "Webpage fetch parameters.",
+            properties: [
+                .init(
+                    name: "url",
+                    description: "Full https:// or http:// URL to read.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let raw = (try? arguments.value(String.self, forProperty: "url"))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            return "Error: provide a valid http:// or https:// URL."
+        }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        request.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
+            forHTTPHeaderField: "User-Agent"
+        )
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            return "Error: HTTP \(http.statusCode) while fetching \(raw)."
+        }
+
+        let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+        let text = HTMLTextExtractor.extractReadableText(from: html, maxChars: 16_000)
+        return text.isEmpty ? "The page returned no readable text." : text
+    }
+}
+
+// MARK: - 4. Autonomous: Math Calculator
+
+nonisolated struct CalculateTool: FoundationModels.Tool {
+    let name = "calculate"
+    let description = "Evaluates a numeric arithmetic expression accurately (supports +, -, *, /, parentheses, decimals)."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "CalculateArguments",
+            description: "Math expression parameters.",
+            properties: [
+                .init(
+                    name: "expression",
+                    description: "Arithmetic expression, e.g. '(1450 * 0.18) + 250'.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let raw = (try? arguments.value(String.self, forProperty: "expression"))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !raw.isEmpty else { return "Error: expression cannot be empty." }
+
+        let allowed = CharacterSet(charactersIn: "0123456789.+-*/() ")
+        guard raw.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            return "Error: expression contains unsupported characters. Use numbers and + - * / ( )."
+        }
+
+        let expr = NSExpression(format: raw)
+        guard let result = expr.expressionValue(with: nil, context: nil) as? NSNumber else {
+            return "Error: could not evaluate expression."
+        }
+        return "\(raw) = \(result.doubleValue)"
+    }
+}
+
+// MARK: - 5. Autonomous: Search Local Conversations
+
+nonisolated struct SearchConversationsTool: FoundationModels.Tool {
+    let name = "search_conversations"
+    let description = "Searches the user's past local conversations in Agent by keyword."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "SearchConversationsArguments",
+            description: "Conversation search parameters.",
+            properties: [
+                .init(
+                    name: "query",
+                    description: "Keyword or topic to search in past conversations.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let query = (try? arguments.value(String.self, forProperty: "query"))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !query.isEmpty else { return "Error: query cannot be empty." }
+
+        return await MainActor.run {
+            guard let container = AgentAppBridge.shared.modelContainer else {
+                return "Conversation store is unavailable."
+            }
+            let context = ModelContext(container)
+            let descriptor = FetchDescriptor<AgentThread>(
+                sortBy: [SortDescriptor(\AgentThread.updatedAt, order: .reverse)]
+            )
+            guard let threads = try? context.fetch(descriptor) else {
+                return "No past conversations matched \"\(query)\"."
+            }
+            let matches = threads.filter { thread in
+                guard !thread.messages.isEmpty else { return false }
+                return thread.title.localizedCaseInsensitiveContains(query) ||
+                    thread.messages.contains { $0.content.localizedCaseInsensitiveContains(query) }
+            }
+            if matches.isEmpty {
+                return "No past conversations matched \"\(query)\"."
+            }
+            return matches.prefix(6).map { thread in
+                let snippet = thread.sortedMessages
+                    .first(where: { $0.content.localizedCaseInsensitiveContains(query) })?.content
+                    ?? thread.sortedMessages.last?.content
+                    ?? ""
+                let compact = snippet.replacingOccurrences(of: "\n", with: " ").prefix(160)
+                return "- \(thread.title): \(compact)"
+            }.joined(separator: "\n")
+        }
+    }
+}
+
+// MARK: - 6. Approval-Gated: Open External URL
+
+nonisolated struct OpenURLTool: FoundationModels.Tool {
+    let name = "open_url"
+    let description = "Opens a webpage URL in the user's default macOS browser (asks the user for confirmation first)."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "OpenURLArguments",
+            description: "URL to open in the user's browser.",
+            properties: [
+                .init(
+                    name: "url",
+                    description: "Full https:// or http:// URL to open.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let raw = (try? arguments.value(String.self, forProperty: "url"))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard let url = URL(string: raw),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else {
+            return "Error: invalid http/https URL."
+        }
+
+        let approved = await MainActor.run {
+            Task { @MainActor in
+                await AgentToolApprovalBridge.shared.requestApproval(
+                    toolName: "open_url",
+                    detail: raw
+                )
+            }
+        }.value
+
+        guard approved else {
+            return "User declined to open \(raw)."
+        }
+
+        _ = await MainActor.run {
+            NSWorkspace.shared.open(url)
+        }
+        return "Opened \(raw) in the default browser."
+    }
+}
+
+// MARK: - Lightweight HTML -> Plain Text Extractor
+
+private nonisolated enum HTMLTextExtractor {
+    static func extractReadableText(from html: String, maxChars: Int) -> String {
+        var cleaned = html
+        let stripPatterns = [
+            #"<script\b[^>]*>[\s\S]*?</script>"#,
+            #"<style\b[^>]*>[\s\S]*?</style>"#,
+            #"<noscript\b[^>]*>[\s\S]*?</noscript>"#,
+            #"<!--[\s\S]*?-->"#,
+        ]
+        for pattern in stripPatterns {
+            cleaned = cleaned.replacingOccurrences(
+                of: pattern,
+                with: " ",
+                options: [.regularExpression, .caseInsensitive]
+            )
+        }
+
+        let text = stripHTML(cleaned)
+        if text.count > maxChars {
+            return String(text.prefix(maxChars)) + "\n\n[Truncated after \(maxChars) characters]"
+        }
+        return text
+    }
+
+    static func stripHTML(_ raw: String) -> String {
+        var text = raw.replacingOccurrences(
+            of: #"<[^>]+>"#,
+            with: " ",
+            options: .regularExpression
+        )
+        let entities: [(String, String)] = [
+            ("&nbsp;", " "),
+            ("&amp;", "&"),
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&#39;", "'"),
+            ("&apos;", "'"),
+        ]
+        for (entity, replacement) in entities {
+            text = text.replacingOccurrences(of: entity, with: replacement)
+        }
+        text = text.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

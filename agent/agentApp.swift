@@ -68,6 +68,10 @@ struct agentApp: App {
                 }
                 .keyboardShortcut("n", modifiers: .command)
 
+                Button("Quick Ask (⌥Space)") {
+                    QuickAskPanelController.shared.toggle()
+                }
+
                 Divider()
 
                 Button("Export Conversation as Markdown…") {

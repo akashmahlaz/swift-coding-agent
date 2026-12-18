@@ -126,13 +126,18 @@ private struct AttachmentPreviewSheet: View {
         VStack(spacing: 0) {
             HStack {
                 HStack(spacing: 8) {
-                    Image(systemName: "photo")
+                    Image(systemName: attachment.symbolName)
                         .font(.system(size: 13, weight: .medium))
                         .symbolRenderingMode(.hierarchical)
                         .foregroundStyle(.secondary)
                     Text(attachment.filename)
                         .font(.system(size: 13.5, weight: .semibold))
                         .lineLimit(1)
+                    if !attachment.isImage {
+                        Text(attachment.compactMetaLabel)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Spacer()
@@ -153,7 +158,7 @@ private struct AttachmentPreviewSheet: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
 
-            if let nsImage = attachment.nsImage {
+            if attachment.isImage, let nsImage = attachment.nsImage {
                 Image(nsImage: nsImage)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
@@ -161,6 +166,17 @@ private struct AttachmentPreviewSheet: View {
                     .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .padding(.horizontal, 18)
                     .padding(.bottom, 18)
+            } else if let text = attachment.extractedText {
+                Divider().opacity(0.45)
+                ScrollView {
+                    Text(text)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundStyle(.primary.opacity(0.9))
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(18)
+                }
+                .frame(minWidth: 540, maxWidth: 740, minHeight: 360, maxHeight: 540)
             }
         }
         .frame(minWidth: 420, minHeight: 320)
@@ -266,6 +282,33 @@ private struct MessageRowView: View {
 
         case .assistant, .system:
             VStack(alignment: .leading, spacing: 10) {
+                if !message.sortedToolEvents.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(message.sortedToolEvents) { event in
+                            HStack(spacing: 5) {
+                                if event.status == .running {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                } else {
+                                    Image(systemName: event.status == .failed ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .symbolRenderingMode(.hierarchical)
+                                        .foregroundStyle(event.status == .failed ? Color.orange : Color.secondary)
+                                }
+                                Text(event.summary)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule()
+                                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.075 : 0.045))
+                            )
+                        }
+                    }
+                }
+
                 if message.content.isEmpty && message.isStreaming {
                     HStack(spacing: 8) {
                         ProgressView()
@@ -452,41 +495,85 @@ private struct MessageRowView: View {
 
     @ViewBuilder
     private func userAttachmentsGrid(_ items: [StoredAttachment]) -> some View {
-        if items.count == 1, let first = items.first, let nsImage = first.nsImage {
-            Button {
-                onPreviewAttachment(first)
-            } label: {
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(maxWidth: 240, maxHeight: 220)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.6)
-                    )
-            }
-            .buttonStyle(.plain)
-            .help("Click to preview \(first.filename)")
-        } else {
-            HStack(spacing: 8) {
-                ForEach(items) { item in
-                    if let nsImage = item.nsImage {
+        let imageItems = items.filter(\.isImage)
+        let docItems = items.filter { !$0.isImage }
+
+        VStack(alignment: .trailing, spacing: 8) {
+            if !docItems.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(docItems) { doc in
                         Button {
-                            onPreviewAttachment(item)
+                            onPreviewAttachment(doc)
                         } label: {
-                            Image(nsImage: nsImage)
-                                .resizable()
-                                .aspectRatio(contentMode: .fill)
-                                .frame(width: 108, height: 108)
-                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                        .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.6)
-                                )
+                            HStack(spacing: 8) {
+                                Image(systemName: doc.symbolName)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .symbolRenderingMode(.hierarchical)
+                                    .foregroundStyle(doc.kind == .pdf ? Color.red.opacity(0.85) : Color.accentColor)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(doc.filename)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text(doc.compactMetaLabel)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.085 : 0.05))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.06), lineWidth: 0.6)
+                            )
                         }
                         .buttonStyle(.plain)
-                        .help("Click to preview \(item.filename)")
+                        .help("Preview \(doc.filename)")
+                    }
+                }
+            }
+
+            if imageItems.count == 1, let first = imageItems.first, let nsImage = first.nsImage {
+                Button {
+                    onPreviewAttachment(first)
+                } label: {
+                    Image(nsImage: nsImage)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(maxWidth: 240, maxHeight: 220)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.6)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Click to preview \(first.filename)")
+            } else if !imageItems.isEmpty {
+                HStack(spacing: 8) {
+                    ForEach(imageItems) { item in
+                        if let nsImage = item.nsImage {
+                            Button {
+                                onPreviewAttachment(item)
+                            } label: {
+                                Image(nsImage: nsImage)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fill)
+                                    .frame(width: 108, height: 108)
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.6)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .help("Click to preview \(item.filename)")
+                        }
                     }
                 }
             }

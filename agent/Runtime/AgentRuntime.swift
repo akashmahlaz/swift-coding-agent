@@ -29,6 +29,15 @@ final class AgentRuntime {
     var pendingApproval: PendingToolApproval?
     var lastErrorMessage: String?
 
+    /// Opt-in autonomous agent tools (OFF by default to preserve pure zero-prompt pass-through).
+    var toolsEnabled: Bool = false {
+        didSet {
+            for live in liveSessions.values {
+                live.profileState.updateToolsEnabled(toolsEnabled)
+            }
+        }
+    }
+
     // Centered Settings Modal Sheet state
     var isSettingsPresented: Bool = false
     var settingsSelectedTab: String = "providers"
@@ -47,6 +56,12 @@ final class AgentRuntime {
 
     private var activeTask: Task<Void, Never>?
     private var liveSessions: [UUID: LiveThreadSession] = [:]
+    private var activeAssistantMessage: AgentMessage?
+    private var activeToolEventsByCallID: [String: ToolExecutionEvent] = [:]
+
+    init() {
+        AgentToolApprovalBridge.shared.configure(runtime: self)
+    }
 
     func openSettings(tab: String = "providers") {
         settingsSelectedTab = tab
@@ -294,22 +309,39 @@ final class AgentRuntime {
         thread.messages.append(assistantMessage)
 
         isGenerating = true
-        activeStatusText = storedAttachments.isEmpty ? "Streaming…" : "Analyzing image…"
+        activeAssistantMessage = assistantMessage
+        activeToolEventsByCallID = [:]
+        if storedAttachments.isEmpty {
+            activeStatusText = "Streaming…"
+        } else if storedAttachments.contains(where: { !$0.isImage }) {
+            activeStatusText = "Reading attachments…"
+        } else {
+            activeStatusText = "Analyzing image…"
+        }
 
         let startTime = Date()
         let threadID = thread.id
         let resolvedCustom = resolveCustomProvider(for: selectedModelID, in: modelContext)
         let resolvedCoreAI = resolveCoreAIModel(for: selectedModelID, in: modelContext)
         let imagePayloads: [(label: String, cgImage: CGImage)] = storedAttachments.compactMap { att in
-            guard let cg = att.cgImage else { return nil }
+            guard att.isImage, let cg = att.cgImage else { return nil }
             return (att.filename, cg)
         }
+        let documentContextBlocks: [String] = storedAttachments.compactMap(\.promptContextBlock)
+        let composedPromptText: String = {
+            if documentContextBlocks.isEmpty { return trimmed }
+            let filesSection = documentContextBlocks.joined(separator: "\n\n")
+            if trimmed.isEmpty { return filesSection }
+            return filesSection + "\n\n" + trimmed
+        }()
 
         activeTask = Task { [weak self] in
             guard let self else { return }
             defer {
                 self.isGenerating = false
                 self.activeStatusText = ""
+                self.activeAssistantMessage = nil
+                self.activeToolEventsByCallID = [:]
                 assistantMessage.isStreaming = false
                 assistantMessage.latencyMs = Int(Date().timeIntervalSince(startTime) * 1000)
                 thread.updatedAt = Date()
@@ -371,11 +403,11 @@ final class AgentRuntime {
 
                 let stream: LanguageModelSession.ResponseStream<String>
                 if imagePayloads.isEmpty {
-                    stream = session.streamResponse(to: trimmed)
+                    stream = session.streamResponse(to: composedPromptText)
                 } else {
                     stream = session.streamResponse {
-                        if !trimmed.isEmpty {
-                            trimmed
+                        if !composedPromptText.isEmpty {
+                            composedPromptText
                         }
                         for item in imagePayloads {
                             Attachment(item.cgImage)
@@ -406,11 +438,12 @@ final class AgentRuntime {
     ) -> LanguageModelSession {
         if let existing = liveSessions[threadID] {
             existing.profileState.updateRoute(route)
+            existing.profileState.updateToolsEnabled(toolsEnabled)
             activeProfileLabel = route.displayLabel
             return existing.session
         }
 
-        let profileState = ThreadProfileState(initialRoute: route)
+        let profileState = ThreadProfileState(initialRoute: route, toolsEnabled: toolsEnabled)
         let profile = AgentDynamicProfile(state: profileState) { [weak self] event in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -424,6 +457,27 @@ final class AgentRuntime {
                 case .historyWindowedForOnDevice(_, let kept):
                     if self.isGenerating {
                         self.activeStatusText = "On-Device (last \(kept) turns)…"
+                    }
+                case .toolCallStarted(let callID, let name):
+                    if self.isGenerating {
+                        self.activeStatusText = AgentToolRegistry.runningStatus(for: name)
+                    }
+                    if let msg = self.activeAssistantMessage {
+                        let toolEvent = ToolExecutionEvent(
+                            toolName: name,
+                            summary: AgentToolRegistry.displayTitle(for: name),
+                            status: .running,
+                            message: msg
+                        )
+                        msg.toolEvents.append(toolEvent)
+                        self.activeToolEventsByCallID[callID] = toolEvent
+                    }
+                case .toolCallCompleted(let callID, _):
+                    if let toolEvent = self.activeToolEventsByCallID[callID] {
+                        toolEvent.status = .completed
+                    }
+                    if self.isGenerating {
+                        self.activeStatusText = "Streaming…"
                     }
                 }
             }
@@ -485,10 +539,16 @@ final class AgentRuntime {
     private func buildHistoryEntries(from messages: [AgentMessage]) -> [Transcript.Entry] {
         messages.compactMap { msg in
             var segments: [Transcript.Segment] = []
-            if !msg.content.isEmpty {
-                segments.append(.text(.init(content: msg.content)))
+            let docBlocks = msg.attachments.compactMap(\.promptContextBlock)
+            let fullText: String = {
+                if docBlocks.isEmpty { return msg.content }
+                let joined = docBlocks.joined(separator: "\n\n")
+                return msg.content.isEmpty ? joined : joined + "\n\n" + msg.content
+            }()
+            if !fullText.isEmpty {
+                segments.append(.text(.init(content: fullText)))
             }
-            for att in msg.attachments {
+            for att in msg.attachments where att.isImage {
                 if let cgImage = att.cgImage {
                     segments.append(
                         .attachment(

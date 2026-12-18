@@ -1358,6 +1358,7 @@ private struct AddCustomProviderSheet: View {
 private struct GeneralSettingsPane: View {
     @AppStorage("defaultNewThreadModelID") private var defaultModelID: String = "apple.on_device"
     @AppStorage(SpotlightIndexService.enabledStorageKey) private var spotlightEnabled: Bool = true
+    @AppStorage(GlobalHotKeyService.enabledStorageKey) private var quickAskHotKeyEnabled: Bool = true
     @Query(sort: \CustomProvider.createdAt, order: .forward) private var providers: [CustomProvider]
     @Query(sort: \LocalCoreAIModel.createdAt, order: .reverse) private var coreAIModels: [LocalCoreAIModel]
 
@@ -1429,13 +1430,44 @@ private struct GeneralSettingsPane: View {
                             HStack(spacing: 8) {
                                 Text("Direct model pass-through")
                                     .font(.system(size: 13.5, weight: .medium))
-                                SettingsInlineBadge(text: "Always on")
+                                SettingsInlineBadge(text: "Default")
                             }
-                            Text("Messages go straight to the selected model with zero system prompt or injected tools.")
+                            Text("Messages go straight to the selected model with zero hidden system prompt. Tools stay off until you toggle them on in the composer.")
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
+                    }
+                    .padding(.vertical, 14)
+                }
+
+                VStack(alignment: .leading, spacing: 0) {
+                    SettingsSectionHeader(title: "Quick Ask")
+
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 8) {
+                                Text("Global Quick-Ask panel")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                SettingsInlineBadge(text: "⌥Space")
+                            }
+                            Text("Summon a floating Liquid Glass panel from any app or full-screen Space without Accessibility permissions.")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer(minLength: 16)
+
+                        Toggle("", isOn: Binding(
+                            get: { quickAskHotKeyEnabled },
+                            set: { newValue in
+                                quickAskHotKeyEnabled = newValue
+                                GlobalHotKeyService.shared.setEnabled(newValue)
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
                     }
                     .padding(.vertical, 14)
                 }

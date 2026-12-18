@@ -10,15 +10,45 @@ nonisolated struct ChatImagePayload: Sendable {
     let base64: String
 }
 
+nonisolated struct ChatToolCall: Sendable {
+    let id: String
+    let name: String
+    let argumentsJSON: String
+}
+
+nonisolated struct ProviderToolDefinition: @unchecked Sendable {
+    let name: String
+    let description: String
+    let parametersJSON: [String: Any]
+}
+
+nonisolated enum ProviderStreamEvent: Sendable {
+    case text(String)
+    case toolCall(id: String, name: String, argumentsDelta: String)
+}
+
 nonisolated struct ChatTurn: Sendable {
-    let role: String // "user" or "assistant"
+    let role: String // "user", "assistant", or "tool"
     let content: String
     let images: [ChatImagePayload]
+    let toolCalls: [ChatToolCall]
+    let toolCallID: String?
+    let toolName: String?
 
-    init(role: String, content: String, images: [ChatImagePayload] = []) {
+    init(
+        role: String,
+        content: String,
+        images: [ChatImagePayload] = [],
+        toolCalls: [ChatToolCall] = [],
+        toolCallID: String? = nil,
+        toolName: String? = nil
+    ) {
         self.role = role
         self.content = content
         self.images = images
+        self.toolCalls = toolCalls
+        self.toolCallID = toolCallID
+        self.toolName = toolName
     }
 }
 
@@ -122,7 +152,7 @@ nonisolated enum ProviderClient {
         }
     }
 
-    // MARK: - Direct Streaming (Zero System Prompt, Multimodal Vision Ready)
+    // MARK: - Direct Streaming (Zero System Prompt, Vision + Native Tool Calling Ready)
 
     static func stream(
         kind: ProviderKind,
@@ -130,8 +160,9 @@ nonisolated enum ProviderClient {
         baseURL: String,
         modelID: String,
         apiKey: String?,
-        history: [ChatTurn]
-    ) -> AsyncThrowingStream<String, Error> {
+        history: [ChatTurn],
+        tools: [ProviderToolDefinition] = []
+    ) -> AsyncThrowingStream<ProviderStreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
@@ -144,11 +175,32 @@ nonisolated enum ProviderClient {
 
                     switch kind {
                     case .anthropic:
-                        try await streamAnthropic(baseURL: cleanBase, modelID: modelID, apiKey: trimmedKey, history: history, continuation: continuation)
+                        try await streamAnthropic(
+                            baseURL: cleanBase,
+                            modelID: modelID,
+                            apiKey: trimmedKey,
+                            history: history,
+                            tools: tools,
+                            continuation: continuation
+                        )
                     case .googleGemini:
-                        try await streamGemini(baseURL: cleanBase, modelID: modelID, apiKey: trimmedKey, history: history, continuation: continuation)
+                        try await streamGemini(
+                            baseURL: cleanBase,
+                            modelID: modelID,
+                            apiKey: trimmedKey,
+                            history: history,
+                            tools: tools,
+                            continuation: continuation
+                        )
                     case .openAI, .custom:
-                        try await streamOpenAICompatible(baseURL: cleanBase, modelID: modelID, apiKey: trimmedKey, history: history, continuation: continuation)
+                        try await streamOpenAICompatible(
+                            baseURL: cleanBase,
+                            modelID: modelID,
+                            apiKey: trimmedKey,
+                            history: history,
+                            tools: tools,
+                            continuation: continuation
+                        )
                     case .appleOnDevice, .applePrivateCloud, .coreAI:
                         break
                     }
@@ -164,14 +216,15 @@ nonisolated enum ProviderClient {
         }
     }
 
-    // MARK: - Anthropic SSE (Text + Vision)
+    // MARK: - Anthropic SSE (Text + Vision + Native Tool Use)
 
     private static func streamAnthropic(
         baseURL: String,
         modelID: String,
         apiKey: String,
         history: [ChatTurn],
-        continuation: AsyncThrowingStream<String, Error>.Continuation
+        tools: [ProviderToolDefinition],
+        continuation: AsyncThrowingStream<ProviderStreamEvent, Error>.Continuation
     ) async throws {
         guard let url = URL(string: "\(baseURL)/messages") else { throw ProviderClientError.invalidURL }
         var req = URLRequest(url: url)
@@ -181,6 +234,36 @@ nonisolated enum ProviderClient {
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
 
         let messagesPayload: [[String: Any]] = history.map { turn in
+            if turn.role == "tool" {
+                return [
+                    "role": "user",
+                    "content": [
+                        [
+                            "type": "tool_result",
+                            "tool_use_id": turn.toolCallID ?? UUID().uuidString,
+                            "content": turn.content,
+                        ]
+                    ],
+                ]
+            }
+            if !turn.toolCalls.isEmpty {
+                var blocks: [[String: Any]] = []
+                if !turn.content.isEmpty {
+                    blocks.append(["type": "text", "text": turn.content])
+                }
+                for call in turn.toolCalls {
+                    let inputObj = (try? JSONSerialization.jsonObject(
+                        with: Data(call.argumentsJSON.utf8)
+                    ) as? [String: Any]) ?? [:]
+                    blocks.append([
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": call.name,
+                        "input": inputObj,
+                    ])
+                }
+                return ["role": "assistant", "content": blocks]
+            }
             if turn.images.isEmpty {
                 return ["role": turn.role, "content": turn.content]
             }
@@ -190,8 +273,8 @@ nonisolated enum ProviderClient {
                     "source": [
                         "type": "base64",
                         "media_type": img.mimeType,
-                        "data": img.base64
-                    ]
+                        "data": img.base64,
+                    ],
                 ]
             }
             if !turn.content.isEmpty {
@@ -200,16 +283,27 @@ nonisolated enum ProviderClient {
             return ["role": turn.role, "content": blocks]
         }
 
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "model": modelID,
             "max_tokens": 4096,
             "stream": true,
-            "messages": messagesPayload
+            "messages": messagesPayload,
         ]
+        if !tools.isEmpty {
+            body["tools"] = tools.map { tool in
+                [
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.parametersJSON,
+                ] as [String: Any]
+            }
+        }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let (bytes, response) = try await URLSession.shared.bytes(for: req)
         try await validateStreamHTTP(response: response, bytes: bytes)
+
+        var activeToolByBlockIndex: [Int: (id: String, name: String)] = [:]
 
         for try await line in bytes.lines {
             if Task.isCancelled { break }
@@ -219,22 +313,39 @@ nonisolated enum ProviderClient {
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let type = obj["type"] as? String else { continue }
 
-            if type == "content_block_delta",
-               let delta = obj["delta"] as? [String: Any],
-               let text = delta["text"] as? String {
-                continuation.yield(text)
+            if type == "content_block_start",
+               let index = obj["index"] as? Int,
+               let block = obj["content_block"] as? [String: Any],
+               (block["type"] as? String) == "tool_use",
+               let id = block["id"] as? String,
+               let name = block["name"] as? String {
+                activeToolByBlockIndex[index] = (id, name)
+            } else if type == "content_block_delta",
+                      let delta = obj["delta"] as? [String: Any] {
+                if let text = delta["text"] as? String {
+                    continuation.yield(.text(text))
+                } else if (delta["type"] as? String) == "input_json_delta",
+                          let partialJSON = delta["partial_json"] as? String,
+                          let index = obj["index"] as? Int,
+                          let active = activeToolByBlockIndex[index] {
+                    continuation.yield(.toolCall(id: active.id, name: active.name, argumentsDelta: partialJSON))
+                }
+            } else if type == "content_block_stop",
+                      let index = obj["index"] as? Int {
+                activeToolByBlockIndex.removeValue(forKey: index)
             }
         }
     }
 
-    // MARK: - Google Gemini SSE (Text + Vision)
+    // MARK: - Google Gemini SSE (Text + Vision + Native Function Calling)
 
     private static func streamGemini(
         baseURL: String,
         modelID: String,
         apiKey: String,
         history: [ChatTurn],
-        continuation: AsyncThrowingStream<String, Error>.Continuation
+        tools: [ProviderToolDefinition],
+        continuation: AsyncThrowingStream<ProviderStreamEvent, Error>.Continuation
     ) async throws {
         let normalizedModel = modelID.hasPrefix("models/") ? String(modelID.dropFirst(7)) : modelID
         guard var components = URLComponents(string: "\(baseURL)/models/\(normalizedModel):streamGenerateContent") else {
@@ -242,7 +353,7 @@ nonisolated enum ProviderClient {
         }
         components.queryItems = [
             URLQueryItem(name: "alt", value: "sse"),
-            URLQueryItem(name: "key", value: apiKey)
+            URLQueryItem(name: "key", value: apiKey),
         ]
         guard let url = components.url else { throw ProviderClientError.invalidURL }
 
@@ -251,11 +362,38 @@ nonisolated enum ProviderClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
         let contents: [[String: Any]] = history.map { turn in
+            if turn.role == "tool" {
+                return [
+                    "role": "user",
+                    "parts": [
+                        [
+                            "functionResponse": [
+                                "name": turn.toolName ?? "tool",
+                                "response": ["result": turn.content],
+                            ]
+                        ]
+                    ],
+                ]
+            }
+            if !turn.toolCalls.isEmpty {
+                let parts: [[String: Any]] = turn.toolCalls.map { call in
+                    let argsObj = (try? JSONSerialization.jsonObject(
+                        with: Data(call.argumentsJSON.utf8)
+                    ) as? [String: Any]) ?? [:]
+                    return [
+                        "functionCall": [
+                            "name": call.name,
+                            "args": argsObj,
+                        ]
+                    ]
+                }
+                return ["role": "model", "parts": parts]
+            }
             var parts: [[String: Any]] = turn.images.map { img in
                 [
                     "inlineData": [
                         "mimeType": img.mimeType,
-                        "data": img.base64
+                        "data": img.base64,
                     ]
                 ]
             }
@@ -264,11 +402,21 @@ nonisolated enum ProviderClient {
             }
             return [
                 "role": turn.role == "assistant" ? "model" : "user",
-                "parts": parts
+                "parts": parts,
             ]
         }
 
-        let body: [String: Any] = ["contents": contents]
+        var body: [String: Any] = ["contents": contents]
+        if !tools.isEmpty {
+            let declarations: [[String: Any]] = tools.map { tool in
+                [
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parametersJSON,
+                ]
+            }
+            body["tools"] = [["functionDeclarations": declarations]]
+        }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let (bytes, response) = try await URLSession.shared.bytes(for: req)
@@ -286,20 +434,27 @@ nonisolated enum ProviderClient {
 
             for part in parts {
                 if let text = part["text"] as? String {
-                    continuation.yield(text)
+                    continuation.yield(.text(text))
+                } else if let fnCall = part["functionCall"] as? [String: Any],
+                          let name = fnCall["name"] as? String {
+                    let argsObj = fnCall["args"] as? [String: Any] ?? [:]
+                    let argsData = (try? JSONSerialization.data(withJSONObject: argsObj)) ?? Data("{}".utf8)
+                    let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
+                    continuation.yield(.toolCall(id: UUID().uuidString, name: name, argumentsDelta: argsStr))
                 }
             }
         }
     }
 
-    // MARK: - OpenAI & Custom OpenAI-Compatible SSE (Text + Vision)
+    // MARK: - OpenAI & Custom OpenAI-Compatible SSE (Text + Vision + Native Tool Calling)
 
     private static func streamOpenAICompatible(
         baseURL: String,
         modelID: String,
         apiKey: String,
         history: [ChatTurn],
-        continuation: AsyncThrowingStream<String, Error>.Continuation
+        tools: [ProviderToolDefinition],
+        continuation: AsyncThrowingStream<ProviderStreamEvent, Error>.Continuation
     ) async throws {
         guard let url = URL(string: "\(baseURL)/chat/completions") else { throw ProviderClientError.invalidURL }
         var req = URLRequest(url: url)
@@ -310,6 +465,32 @@ nonisolated enum ProviderClient {
         }
 
         let messagesPayload: [[String: Any]] = history.map { turn in
+            if turn.role == "tool" {
+                return [
+                    "role": "tool",
+                    "tool_call_id": turn.toolCallID ?? UUID().uuidString,
+                    "content": turn.content,
+                ]
+            }
+            if !turn.toolCalls.isEmpty {
+                var msg: [String: Any] = [
+                    "role": "assistant",
+                    "tool_calls": turn.toolCalls.map { call in
+                        [
+                            "id": call.id,
+                            "type": "function",
+                            "function": [
+                                "name": call.name,
+                                "arguments": call.argumentsJSON,
+                            ],
+                        ] as [String: Any]
+                    },
+                ]
+                if !turn.content.isEmpty {
+                    msg["content"] = turn.content
+                }
+                return msg
+            }
             if turn.images.isEmpty {
                 return ["role": turn.role, "content": turn.content]
             }
@@ -320,21 +501,35 @@ nonisolated enum ProviderClient {
             for img in turn.images {
                 parts.append([
                     "type": "image_url",
-                    "image_url": ["url": "data:\(img.mimeType);base64,\(img.base64)"]
+                    "image_url": ["url": "data:\(img.mimeType);base64,\(img.base64)"],
                 ])
             }
             return ["role": turn.role, "content": parts]
         }
 
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "model": modelID,
             "stream": true,
-            "messages": messagesPayload
+            "messages": messagesPayload,
         ]
+        if !tools.isEmpty {
+            body["tools"] = tools.map { tool in
+                [
+                    "type": "function",
+                    "function": [
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parametersJSON,
+                    ],
+                ] as [String: Any]
+            }
+        }
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let (bytes, response) = try await URLSession.shared.bytes(for: req)
         try await validateStreamHTTP(response: response, bytes: bytes)
+
+        var activeToolByIndex: [Int: (id: String, name: String)] = [:]
 
         for try await line in bytes.lines {
             if Task.isCancelled { break }
@@ -345,10 +540,33 @@ nonisolated enum ProviderClient {
             guard let data = jsonStr.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let choices = obj["choices"] as? [[String: Any]],
-                  let delta = choices.first?["delta"] as? [String: Any],
-                  let content = delta["content"] as? String else { continue }
+                  let delta = choices.first?["delta"] as? [String: Any] else { continue }
 
-            continuation.yield(content)
+            if let content = delta["content"] as? String {
+                continuation.yield(.text(content))
+            }
+
+            if let toolCallDeltas = delta["tool_calls"] as? [[String: Any]] {
+                for tc in toolCallDeltas {
+                    let index = tc["index"] as? Int ?? 0
+                    var current = activeToolByIndex[index] ?? (id: UUID().uuidString, name: "")
+                    if let id = tc["id"] as? String, !id.isEmpty {
+                        current.id = id
+                    }
+                    if let fn = tc["function"] as? [String: Any] {
+                        if let name = fn["name"] as? String, !name.isEmpty {
+                            current.name = name
+                        }
+                        activeToolByIndex[index] = current
+                        let argsChunk = fn["arguments"] as? String ?? ""
+                        if !current.name.isEmpty && !argsChunk.isEmpty {
+                            continuation.yield(.toolCall(id: current.id, name: current.name, argumentsDelta: argsChunk))
+                        }
+                    } else {
+                        activeToolByIndex[index] = current
+                    }
+                }
+            }
         }
     }
 

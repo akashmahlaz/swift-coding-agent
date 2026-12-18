@@ -11,6 +11,7 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.openWindow) private var openWindow
     @Environment(AgentRuntime.self) private var runtime
     @Query(sort: \AgentThread.updatedAt, order: .reverse) private var threads: [AgentThread]
     @Query(sort: \CustomProvider.createdAt, order: .forward) private var customProviders: [CustomProvider]
@@ -233,6 +234,14 @@ struct ContentView: View {
         .onAppear {
             ensureInitialThread()
             consumePendingNavigationRequests()
+            QuickAskPanelController.shared.configure(
+                modelContainer: modelContext.container,
+                runtime: runtime,
+                onOpenMainWindow: { openWindow(id: "main-agent-window") }
+            )
+            GlobalHotKeyService.shared.configure {
+                QuickAskPanelController.shared.toggle()
+            }
         }
         .onChange(of: threads.count) { _, newCount in
             if newCount == 0 {
