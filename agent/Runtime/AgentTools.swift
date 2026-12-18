@@ -419,15 +419,35 @@ nonisolated struct CalculateTool: FoundationModels.Tool {
         guard !raw.isEmpty else { return "Error: expression cannot be empty." }
 
         let allowed = CharacterSet(charactersIn: "0123456789.+-*/() ")
-        guard raw.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
-            return "Error: expression contains unsupported characters. Use numbers and + - * / ( )."
+        guard raw.unicodeScalars.allSatisfy({ allowed.contains($0) }),
+              Self.hasBalancedParentheses(raw) else {
+            return "Error: invalid arithmetic expression. Use balanced parentheses, numbers, and + - * /."
         }
 
-        let expr = NSExpression(format: raw)
-        guard let result = expr.expressionValue(with: nil, context: nil) as? NSNumber else {
+        // Normalize bare integers to floats so `1/2` evaluates to `0.5` instead of integer `0`.
+        let floatNormalized = raw.replacingOccurrences(
+            of: #"(?<![\d.])(\d+)(?![\d.])"#,
+            with: "$1.0",
+            options: .regularExpression
+        )
+        let expr = NSExpression(format: floatNormalized)
+        guard let result = expr.expressionValue(with: nil, context: nil) as? NSNumber,
+              result.doubleValue.isFinite else {
             return "Error: could not evaluate expression."
         }
         return "\(raw) = \(result.doubleValue)"
+    }
+
+    private static func hasBalancedParentheses(_ text: String) -> Bool {
+        var depth = 0
+        for ch in text {
+            if ch == "(" { depth += 1 }
+            else if ch == ")" {
+                depth -= 1
+                if depth < 0 { return false }
+            }
+        }
+        return depth == 0
     }
 }
 
@@ -520,13 +540,11 @@ nonisolated struct OpenURLTool: FoundationModels.Tool {
             return "Error: invalid http/https URL."
         }
 
-        let approved = await MainActor.run {
-            Task { @MainActor in
-                await AgentToolApprovalBridge.shared.requestApproval(
-                    toolName: "open_url",
-                    detail: raw
-                )
-            }
+        let approved = await Task { @MainActor in
+            await AgentToolApprovalBridge.shared.requestApproval(
+                toolName: "open_url",
+                detail: raw
+            )
         }.value
 
         guard approved else {

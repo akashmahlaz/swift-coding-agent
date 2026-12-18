@@ -406,14 +406,14 @@ final class AgentRuntime {
 
     private static func adaptiveBatchSize(remaining: Int, finishing: Bool) -> Int {
         if finishing {
-            if remaining > 240 { return max(14, remaining / 12) }
-            if remaining > 80 { return max(6, remaining / 8) }
-            if remaining > 24 { return 4 }
-            return 3
+            if remaining > 200 { return max(20, Int(ceil(Double(remaining) / 3.0))) }
+            if remaining > 50 { return max(12, Int(ceil(Double(remaining) / 2.0))) }
+            return max(6, remaining)
         }
-        if remaining > 320 { return max(12, remaining / 12) }
-        if remaining > 120 { return max(6, remaining / 8) }
-        if remaining > 36 { return 4 }
+        // Match MUVX TypewriterBuffer adaptive curve so streaming feels crisp & responsive
+        if remaining > 200 { return Int(ceil(Double(remaining) / 5.0)) }
+        if remaining > 50 { return Int(ceil(Double(remaining) / 3.0)) }
+        if remaining > 24 { return 5 }
         return 3
     }
 
