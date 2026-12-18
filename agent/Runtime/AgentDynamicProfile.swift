@@ -185,6 +185,7 @@ nonisolated struct AgentLifecycleModifier: LanguageModelSession.DynamicProfileMo
         let emit = onEvent
 
         content
+            .transcriptErrorHandlingPolicy(.preserveTranscript)
             .onActivate {
                 Self.logger.debug("Activated DynamicProfile: \(label, privacy: .public)")
                 emit(.profileActivated(label: label))

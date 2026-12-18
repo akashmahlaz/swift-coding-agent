@@ -14,8 +14,7 @@ struct ConversationCanvasView: View {
 
     @Environment(\.modelContext) private var modelContext
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
-    @State private var isPinnedToBottom: Bool = true
-    @State private var isUserScrolling: Bool = false
+    @State private var isNearBottom: Bool = true
     @State private var isScrollable: Bool = false
     @State private var previewAttachment: StoredAttachment?
 
@@ -57,65 +56,37 @@ struct ConversationCanvasView: View {
                 .padding(.bottom, 176)
                 .frame(maxWidth: .infinity)
             }
+            .defaultScrollAnchor(.top, for: .alignment)
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(.bottom, for: .sizeChanges)
             .scrollPosition($scrollPosition)
             .scrollEdgeEffectStyle(.soft, for: .vertical)
-            .onScrollPhaseChange { _, newPhase in
-                switch newPhase {
-                case .tracking, .interacting, .decelerating:
-                    isUserScrolling = true
-                default:
-                    isUserScrolling = false
-                }
-            }
             .onScrollGeometryChange(for: ScrollBottomState.self) { geo in
                 let totalHeight = geo.contentSize.height + geo.contentInsets.bottom
                 let scrollable = totalHeight > geo.containerSize.height + 24
-                let maxY = max(-geo.contentInsets.top, totalHeight - geo.containerSize.height)
                 let distanceFromBottom = max(0, totalHeight - geo.visibleRect.maxY)
                 return ScrollBottomState(
                     isNearBottom: !scrollable || distanceFromBottom <= 80,
-                    isScrollable: scrollable,
-                    contentHeight: geo.contentSize.height,
-                    offsetY: geo.contentOffset.y,
-                    maxY: maxY
+                    isScrollable: scrollable
                 )
-            } action: { oldState, newState in
+            } action: { _, newState in
                 isScrollable = newState.isScrollable
-
-                if isUserScrolling {
-                    // User manually scrolled: unpin when scrolled up, re-pin when back at bottom.
-                    isPinnedToBottom = newState.isNearBottom
-                    return
-                }
-
-                let contentGrew = newState.contentHeight > oldState.contentHeight + 0.5
-                if contentGrew && isPinnedToBottom && newState.maxY > newState.offsetY + 1 {
-                    var tx = Transaction()
-                    tx.disablesAnimations = true
-                    withTransaction(tx) {
-                        scrollPosition.scrollTo(y: newState.maxY)
-                    }
-                } else if !contentGrew {
-                    isPinnedToBottom = newState.isNearBottom
-                }
+                isNearBottom = newState.isNearBottom
             }
             .onChange(of: thread.id) { _, _ in
-                isPinnedToBottom = true
-                isUserScrolling = false
+                isNearBottom = true
                 scrollPosition.scrollTo(edge: .bottom)
             }
             .onChange(of: thread.messages.count) { _, _ in
-                isPinnedToBottom = true
-                isUserScrolling = false
+                isNearBottom = true
                 withAnimation(.easeOut(duration: 0.2)) {
                     scrollPosition.scrollTo(edge: .bottom)
                 }
             }
 
-            if isScrollable && !isPinnedToBottom && !thread.sortedMessages.isEmpty {
+            if isScrollable && !isNearBottom && !thread.sortedMessages.isEmpty {
                 Button {
-                    isPinnedToBottom = true
-                    isUserScrolling = false
+                    isNearBottom = true
                     withAnimation(.snappy(duration: 0.25)) {
                         scrollPosition.scrollTo(edge: .bottom)
                     }
@@ -134,7 +105,7 @@ struct ConversationCanvasView: View {
                 .help("Jump to latest message")
             }
         }
-        .animation(.snappy(duration: 0.2), value: isPinnedToBottom)
+        .animation(.snappy(duration: 0.2), value: isNearBottom)
         .sheet(item: $previewAttachment) { attachment in
             AttachmentPreviewSheet(attachment: attachment)
         }
@@ -144,9 +115,6 @@ struct ConversationCanvasView: View {
 private nonisolated struct ScrollBottomState: Equatable, Sendable {
     let isNearBottom: Bool
     let isScrollable: Bool
-    let contentHeight: CGFloat
-    let offsetY: CGFloat
-    let maxY: CGFloat
 }
 
 // MARK: - Attachment Quick Preview Lightbox
