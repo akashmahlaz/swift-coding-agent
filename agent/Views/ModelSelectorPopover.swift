@@ -235,7 +235,6 @@ private struct ModelSelectorPopoverContent: View {
     @State private var selectedFilter: ProviderChipFilter = .all
     @State private var searchText: String = ""
     @State private var hoveredID: String?
-    @State private var isHoveringAdd: Bool = false
     @Namespace private var chipNamespace
 
     private var visibleGroups: [ModelSelectorGroup] {
@@ -309,12 +308,14 @@ private struct ModelSelectorPopoverContent: View {
             // 2. Horizontal connected provider chips + pinned right-side "+" add provider button
             HStack(spacing: 6) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        ForEach(chips) { chip in
-                            providerChipButton(chip)
+                    GlassEffectContainer(spacing: 6) {
+                        HStack(spacing: 5) {
+                            ForEach(chips) { chip in
+                                providerChipButton(chip)
+                            }
                         }
+                        .padding(.vertical, 2)
                     }
-                    .padding(.vertical, 2)
                 }
 
                 Divider()
@@ -323,17 +324,12 @@ private struct ModelSelectorPopoverContent: View {
 
                 Button(action: onAddProvider) {
                     Image(systemName: "plus")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(isHoveringAdd ? .primary : .secondary)
-                        .frame(width: 26, height: 26)
-                        .background(
-                            Circle()
-                                .fill(isHoveringAdd ? Color.primary.opacity(0.09) : Color.primary.opacity(0.045))
-                        )
-                        .contentShape(Circle())
+                        .font(.system(size: 12, weight: .semibold))
+                        .frame(width: 20, height: 20)
                 }
-                .buttonStyle(.plain)
-                .onHover { isHoveringAdd = $0 }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .controlSize(.small)
                 .help("Add or manage providers in Settings")
                 .accessibilityLabel("Add provider")
             }
@@ -404,7 +400,7 @@ private struct ModelSelectorPopoverContent: View {
     private func providerChipButton(_ chip: ProviderChipItem) -> some View {
         let isSelected = selectedFilter == chip.filter
         return Button {
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
                 selectedFilter = chip.filter
             }
         } label: {
@@ -425,17 +421,9 @@ private struct ModelSelectorPopoverContent: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background {
-                if isSelected {
-                    Capsule()
-                        .fill(Color.primary.opacity(0.11))
-                        .matchedGeometryEffect(id: "active-provider-chip", in: chipNamespace)
-                } else {
-                    Capsule()
-                        .fill(Color.primary.opacity(0.045))
-                }
-            }
             .contentShape(Capsule())
+            .glassEffect(isSelected ? .regular.interactive() : .identity, in: .capsule)
+            .glassEffectID(isSelected ? "active-provider-chip" : "chip-\(chip.id)", in: chipNamespace)
         }
         .buttonStyle(.plain)
     }

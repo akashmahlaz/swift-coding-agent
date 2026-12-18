@@ -37,12 +37,14 @@ struct FloatingCommandDock: View {
     }
 
     var body: some View {
-        VStack(spacing: 10) {
-            if let approval = runtime.pendingApproval {
-                approvalBar(approval)
-            }
+        GlassEffectContainer(spacing: 10) {
+            VStack(spacing: 10) {
+                if let approval = runtime.pendingApproval {
+                    approvalBar(approval)
+                }
 
-            composerCard
+                composerCard
+            }
         }
         .frame(maxWidth: isHeroCentered ? 680 : 720)
         .padding(.horizontal, 28)
@@ -153,7 +155,7 @@ struct FloatingCommandDock: View {
         .padding(.horizontal, 16)
         .padding(.top, attachments.isEmpty ? 15 : 13)
         .padding(.bottom, 12)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay {
             if isDropTargeted {
                 RoundedRectangle(cornerRadius: 26, style: .continuous)

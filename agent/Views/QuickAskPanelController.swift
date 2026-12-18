@@ -191,12 +191,10 @@ private struct QuickAskPanelView: View {
                     } label: {
                         Image(systemName: "stop.fill")
                             .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .frame(width: 28, height: 28)
-                            .background(Circle().fill(Color.primary.opacity(0.12)))
-                            .contentShape(Circle())
+                            .frame(width: 22, height: 22)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.circle)
                     .help("Stop generating")
                 } else {
                     Button {
@@ -204,12 +202,10 @@ private struct QuickAskPanelView: View {
                     } label: {
                         Image(systemName: "arrow.up")
                             .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(canSend ? .white : .secondary.opacity(0.5))
-                            .frame(width: 28, height: 28)
-                            .background(Circle().fill(canSend ? Color.accentColor : Color.primary.opacity(0.08)))
-                            .contentShape(Circle())
+                            .frame(width: 22, height: 22)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.glassProminent)
+                    .buttonBorderShape(.circle)
                     .disabled(!canSend)
                 }
             }
@@ -238,6 +234,8 @@ private struct QuickAskPanelView: View {
                     .padding(.horizontal, 18)
                     .padding(.vertical, 14)
                 }
+                .defaultScrollAnchor(.bottom, for: .sizeChanges)
+                .scrollEdgeEffectStyle(.soft, for: .vertical)
                 .frame(maxHeight: 340)
 
                 Divider().opacity(0.45)
@@ -273,12 +271,10 @@ private struct QuickAskPanelView: View {
                         } label: {
                             Label("Open in Main Window", systemImage: "arrow.up.forward.square")
                                 .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.primary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 4.5)
-                                .background(Capsule().fill(Color.primary.opacity(0.08)))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.small)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -295,21 +291,7 @@ private struct QuickAskPanelView: View {
             }
         }
         .frame(width: 620)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(
-                    Color.white.opacity(colorScheme == .dark ? 0.16 : 0.45),
-                    lineWidth: 0.7
-                )
-                .allowsHitTesting(false)
-        )
-        .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? 0.5 : 0.16),
-            radius: 32,
-            x: 0,
-            y: 14
-        )
+        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .padding(20)
         .onAppear {
             isPromptFocused = true

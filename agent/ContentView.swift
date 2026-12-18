@@ -14,7 +14,6 @@ struct ContentView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(AgentRuntime.self) private var runtime
     @Query(sort: \AgentThread.updatedAt, order: .reverse) private var threads: [AgentThread]
-    @Query(sort: \CustomProvider.createdAt, order: .forward) private var customProviders: [CustomProvider]
 
     @AppStorage("appAppearanceMode") private var appearanceRaw: String = AppAppearanceMode.system.rawValue
     @AppStorage("defaultNewThreadModelID") private var defaultModelID: String = "apple.on_device"
@@ -80,20 +79,6 @@ struct ContentView: View {
         return "Hi \(userFirstName), what’s on your mind?"
     }
 
-    private func activeProviderKind(for thread: AgentThread) -> ProviderKind {
-        let id = thread.selectedModelID
-        if id == "apple.private_cloud" { return .applePrivateCloud }
-        if id.hasPrefix("coreai.") { return .coreAI }
-        if id.hasPrefix("custom.") {
-            let uuidPart = String(id.dropFirst(7)).components(separatedBy: "::").first ?? ""
-            if let uuid = UUID(uuidString: uuidPart),
-               let provider = customProviders.first(where: { $0.id == uuid }) {
-                return provider.kind
-            }
-            return .custom
-        }
-        return .appleOnDevice
-    }
 
     private func modelBinding(for thread: AgentThread) -> Binding<String> {
         Binding(
@@ -146,14 +131,9 @@ struct ContentView: View {
                 if let thread = activeThread {
                     let isEmpty = thread.sortedMessages.isEmpty
 
-                    // Living provider-aware obsidian/alabaster studio canvas + reactive aura
-                    AmbientAuraView(
-                        providerKind: activeProviderKind(for: thread),
-                        isCompact: !isEmpty,
-                        isActive: !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftAttachments.isEmpty || runtime.isGenerating
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .ignoresSafeArea()
+                    // Native macOS 27 adaptive window canvas (zero custom dark hex or center glow)
+                    Color(nsColor: .windowBackgroundColor)
+                        .ignoresSafeArea()
 
                     if isEmpty {
                         VStack(spacing: 0) {
