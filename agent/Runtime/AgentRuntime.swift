@@ -19,12 +19,13 @@ struct PendingToolApproval: Identifiable {
     let resolve: @MainActor (Bool) -> Void
 }
 
-// MARK: - Unified macOS 27 FoundationModels Agent Runtime (Zero System Prompt, Multimodal Ready)
+// MARK: - Unified macOS 27 FoundationModels DynamicProfile Agent Runtime (Zero System Prompt)
 
 @Observable
 final class AgentRuntime {
     var isGenerating: Bool = false
     var activeStatusText: String = ""
+    var activeProfileLabel: String = "On-Device"
     var pendingApproval: PendingToolApproval?
     var lastErrorMessage: String?
 
@@ -32,8 +33,13 @@ final class AgentRuntime {
     var isSettingsPresented: Bool = false
     var settingsSelectedTab: String = "providers"
 
+    private struct LiveThreadSession {
+        let session: LanguageModelSession
+        let profileState: ThreadProfileState
+    }
+
     private var activeTask: Task<Void, Never>?
-    private var sessionsByKey: [String: LanguageModelSession] = [:]
+    private var liveSessions: [UUID: LiveThreadSession] = [:]
 
     func openSettings(tab: String = "providers") {
         settingsSelectedTab = tab
@@ -105,9 +111,23 @@ final class AgentRuntime {
         }
     }
 
+    /// Tears down a thread's live session (used only when deleting a thread).
     func resetSession(for threadID: UUID) {
-        let prefix = "\(threadID.uuidString)::"
-        sessionsByKey = sessionsByKey.filter { !$0.key.hasPrefix(prefix) }
+        liveSessions.removeValue(forKey: threadID)
+    }
+
+    /// Seamlessly updates the active `DynamicProfile` route inside an existing live
+    /// `LanguageModelSession` without tearing down the session or losing transcript continuity.
+    func updateActiveModel(
+        for threadID: UUID,
+        selectedModelID: String,
+        modelContext: ModelContext
+    ) {
+        guard let live = liveSessions[threadID] else { return }
+        if let route = resolveModelRoute(for: selectedModelID, in: modelContext) {
+            live.profileState.updateRoute(route)
+            activeProfileLabel = route.displayLabel
+        }
     }
 
     func send(
@@ -132,9 +152,10 @@ final class AgentRuntime {
             }
         }
 
-        // Capture prior turns BEFORE appending the new message so mid-conversation model
-        // switches inherit full multimodal FoundationModels Transcript continuity.
-        let priorTranscript = buildTranscript(from: thread.sortedMessages)
+        // Capture prior history only when cold-starting a session for a persisted thread
+        let priorHistory = liveSessions[thread.id] == nil
+            ? buildHistoryEntries(from: thread.sortedMessages)
+            : []
 
         let storedAttachments = attachments.map { $0.toStored() }
         let userMessage = AgentMessage(
@@ -179,7 +200,7 @@ final class AgentRuntime {
             }
 
             do {
-                let session: LanguageModelSession
+                let targetRoute: ActiveModelRoute
 
                 if selectedModelID == "apple.private_cloud" {
                     guard Self.hasPrivateCloudEntitlement else {
@@ -191,13 +212,7 @@ final class AgentRuntime {
                         assistantMessage.content = "Apple Private Cloud Compute is currently unavailable on this Mac."
                         return
                     }
-                    session = self.unifiedSession(
-                        for: threadID,
-                        modelID: selectedModelID,
-                        transcript: priorTranscript
-                    ) {
-                        LanguageModelSession(model: pcc, transcript: priorTranscript)
-                    }
+                    targetRoute = .privateCloud
                 } else if selectedModelID.hasPrefix("custom."), let resolved = resolvedCustom {
                     let externalModel = ExternalLanguageModel(
                         kind: resolved.provider.kind,
@@ -206,13 +221,7 @@ final class AgentRuntime {
                         modelID: resolved.modelID,
                         keychainAccount: resolved.provider.keychainAccount
                     )
-                    session = self.unifiedSession(
-                        for: threadID,
-                        modelID: selectedModelID,
-                        transcript: priorTranscript
-                    ) {
-                        LanguageModelSession(model: externalModel, transcript: priorTranscript)
-                    }
+                    targetRoute = .external(externalModel)
                 } else {
                     guard self.isOnDeviceModelAvailable else {
                         assistantMessage.content = "Apple On-Device Foundation Model is unavailable (\(self.onDeviceAvailabilityLabel))."
@@ -222,16 +231,16 @@ final class AgentRuntime {
                         assistantMessage.content = "This Mac’s On-Device Apple Foundation Model doesn’t report vision support. Switch to a vision-capable provider (Claude, Gemini, GPT-4o, OpenRouter, or a local vision model) in the model selector to analyze images."
                         return
                     }
-                    session = self.unifiedSession(
-                        for: threadID,
-                        modelID: "apple.on_device",
-                        transcript: priorTranscript
-                    ) {
-                        LanguageModelSession(model: SystemLanguageModel.default, transcript: priorTranscript)
-                    }
+                    targetRoute = .onDevice
                 }
 
-                // Single unified macOS 27 LanguageModelSession streaming path (Text + Multimodal Attachment)
+                // Single live macOS 27 LanguageModelSession per thread backed by AgentDynamicProfile
+                let session = self.dynamicSession(
+                    for: threadID,
+                    route: targetRoute,
+                    initialHistory: priorHistory
+                )
+
                 let stream: LanguageModelSession.ResponseStream<String>
                 if imagePayloads.isEmpty {
                     stream = session.streamResponse(to: trimmed)
@@ -262,23 +271,66 @@ final class AgentRuntime {
         }
     }
 
-    private func unifiedSession(
+    private func dynamicSession(
         for threadID: UUID,
-        modelID: String,
-        transcript: Transcript,
-        makeSession: () -> LanguageModelSession
+        route: ActiveModelRoute,
+        initialHistory: [Transcript.Entry]
     ) -> LanguageModelSession {
-        let key = "\(threadID.uuidString)::\(modelID)"
-        if let existing = sessionsByKey[key] {
-            return existing
+        if let existing = liveSessions[threadID] {
+            existing.profileState.updateRoute(route)
+            activeProfileLabel = route.displayLabel
+            return existing.session
         }
-        let created = makeSession()
-        sessionsByKey[key] = created
-        return created
+
+        let profileState = ThreadProfileState(initialRoute: route)
+        let profile = AgentDynamicProfile(state: profileState) { [weak self] event in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                switch event {
+                case .profileActivated(let label):
+                    self.activeProfileLabel = label
+                case .promptStarted:
+                    break
+                case .responseCompleted:
+                    break
+                case .historyWindowedForOnDevice(_, let kept):
+                    if self.isGenerating {
+                        self.activeStatusText = "On-Device (last \(kept) turns)…"
+                    }
+                }
+            }
+        }
+
+        let session = LanguageModelSession(profile: profile, history: initialHistory)
+        liveSessions[threadID] = LiveThreadSession(session: session, profileState: profileState)
+        activeProfileLabel = route.displayLabel
+        return session
     }
 
-    private func buildTranscript(from messages: [AgentMessage]) -> Transcript {
-        let entries: [Transcript.Entry] = messages.compactMap { msg in
+    private func resolveModelRoute(
+        for selectedModelID: String,
+        in modelContext: ModelContext
+    ) -> ActiveModelRoute? {
+        if selectedModelID == "apple.private_cloud" {
+            return Self.hasPrivateCloudEntitlement ? .privateCloud : nil
+        }
+        if selectedModelID.hasPrefix("custom."),
+           let resolved = resolveCustomProvider(for: selectedModelID, in: modelContext) {
+            return .external(
+                ExternalLanguageModel(
+                    kind: resolved.provider.kind,
+                    providerName: resolved.provider.name,
+                    baseURL: resolved.provider.baseURL,
+                    modelID: resolved.modelID,
+                    keychainAccount: resolved.provider.keychainAccount
+                )
+            )
+        }
+        return .onDevice
+    }
+
+    private func buildHistoryEntries(from messages: [AgentMessage]) -> [Transcript.Entry] {
+        messages.compactMap { msg in
             var segments: [Transcript.Segment] = []
             if !msg.content.isEmpty {
                 segments.append(.text(.init(content: msg.content)))
@@ -305,7 +357,6 @@ final class AgentRuntime {
                 return nil
             }
         }
-        return Transcript(entries: entries)
     }
 
     private func resolveCustomProvider(

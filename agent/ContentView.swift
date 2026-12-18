@@ -146,7 +146,11 @@ struct ContentView: View {
                                         } else {
                                             thread.profile = .onDevice
                                         }
-                                        runtime.resetSession(for: thread.id)
+                                        runtime.updateActiveModel(
+                                            for: thread.id,
+                                            selectedModelID: newModelID,
+                                            modelContext: modelContext
+                                        )
                                     }
                                 ),
                                 runtime: runtime,

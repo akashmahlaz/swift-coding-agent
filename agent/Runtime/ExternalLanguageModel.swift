@@ -11,11 +11,15 @@ import FoundationModels
 ///
 /// Declares `.vision` capability so Apple's unified `LanguageModelSession` routes `Attachment`
 /// image segments directly into `ExternalLanguageModelExecutor` alongside full `Transcript` continuity.
-nonisolated struct ExternalLanguageModel: LanguageModel {
+nonisolated struct ExternalLanguageModel: LanguageModel, Equatable {
     typealias Executor = ExternalLanguageModelExecutor
 
     let capabilities: LanguageModelCapabilities
     let executorConfiguration: ExternalLanguageModelExecutor.Configuration
+
+    static func == (lhs: ExternalLanguageModel, rhs: ExternalLanguageModel) -> Bool {
+        lhs.executorConfiguration == rhs.executorConfiguration
+    }
 
     init(
         kind: ProviderKind,
