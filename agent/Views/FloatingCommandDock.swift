@@ -22,7 +22,6 @@ struct FloatingCommandDock: View {
     @State private var isDropTargeted: Bool = false
     @State private var attachBounceCount: Int = 0
     @State private var isHoveringAttach: Bool = false
-    @State private var isHoveringTools: Bool = false
     @State private var isHoveringMic: Bool = false
     @State private var hoveredAttachmentID: UUID?
     @State private var voiceInput = VoiceInputService()
@@ -133,8 +132,6 @@ struct FloatingCommandDock: View {
                 }
 
                 Spacer(minLength: 8)
-
-                toolsToggleButton
 
                 ModelSelectorButton(selectedModelID: $selectedModelID)
 
@@ -413,44 +410,6 @@ struct FloatingCommandDock: View {
         return accepted
     }
 
-    // MARK: - Opt-In Autonomous Agent Tools Toggle
-
-    private var toolsToggleButton: some View {
-        Button {
-            withAnimation(.snappy(duration: 0.18)) {
-                runtime.toolsEnabled.toggle()
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "wrench.and.screwdriver")
-                    .font(.system(size: 12, weight: .medium))
-                if runtime.toolsEnabled {
-                    Text("Tools")
-                        .font(.system(size: 11.5, weight: .medium))
-                }
-            }
-            .foregroundStyle(runtime.toolsEnabled ? Color.accentColor : (isHoveringTools ? .primary : .secondary))
-            .padding(.horizontal, runtime.toolsEnabled ? 9 : 0)
-            .frame(minWidth: 30, minHeight: 30)
-            .background(
-                Capsule()
-                    .fill(
-                        runtime.toolsEnabled
-                            ? Color.accentColor.opacity(0.14)
-                            : (isHoveringTools ? Color.primary.opacity(0.08) : Color.clear)
-                    )
-            )
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.14)) {
-                isHoveringTools = hovering
-            }
-        }
-        .help(runtime.toolsEnabled ? "Agent Tools On (Web, Fetch, Math, Chats) — click to disable" : "Enable Agent Tools (Web Search, Fetch, Math, Past Chats)")
-        .accessibilityLabel(runtime.toolsEnabled ? "Disable Agent Tools" : "Enable Agent Tools")
-    }
 
     // MARK: - Native macOS 27 Voice Input Button (SpeechAnalyzer)
 

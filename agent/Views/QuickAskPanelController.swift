@@ -289,27 +289,6 @@ private struct QuickAskPanelView: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
                     Spacer()
-                    Button {
-                        runtime.toolsEnabled.toggle()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "wrench.and.screwdriver")
-                                .font(.system(size: 10.5, weight: .medium))
-                            Text(runtime.toolsEnabled ? "Tools On" : "Tools Off")
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .foregroundStyle(runtime.toolsEnabled ? Color.accentColor : .secondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            Capsule().fill(
-                                runtime.toolsEnabled
-                                    ? Color.accentColor.opacity(0.14)
-                                    : Color.primary.opacity(0.05)
-                            )
-                        )
-                    }
-                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 18)
                 .padding(.bottom, 10)
