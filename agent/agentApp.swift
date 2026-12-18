@@ -46,6 +46,9 @@ struct agentApp: App {
         WindowGroup(id: "main-agent-window") {
             ContentView()
                 .environment(runtime)
+                .onAppear {
+                    SpotlightIndexService.shared.configure(modelContainer: sharedModelContainer)
+                }
         }
         .modelContainer(sharedModelContainer)
         .windowStyle(.hiddenTitleBar)

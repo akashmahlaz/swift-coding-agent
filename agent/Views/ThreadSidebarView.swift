@@ -145,6 +145,7 @@ struct ThreadSidebarView: View {
         Button {
             withAnimation(.snappy) {
                 thread.isPinned.toggle()
+                SpotlightIndexService.shared.index(thread: thread)
             }
         } label: {
             Label(

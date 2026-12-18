@@ -36,7 +36,7 @@ enum SettingsPaneID: String, CaseIterable, Identifiable {
 
     var searchKeywords: [String] {
         switch self {
-        case .general: return ["general", "default", "model", "thinking", "reasoning", "direct"]
+        case .general: return ["general", "default", "model", "thinking", "reasoning", "direct", "spotlight", "search", "index"]
         case .appearance: return ["appearance", "theme", "dark", "light", "font", "text", "size", "code"]
         case .providers: return ["providers", "api", "key", "claude", "anthropic", "gemini", "google", "openai", "gpt", "ollama", "lm studio", "mlx", "openrouter", "groq", "deepseek", "custom", "endpoint", "models"]
         case .privacy: return ["privacy", "data", "keychain", "security", "system prompt", "history", "clear"]
@@ -1349,7 +1349,11 @@ private struct AddCustomProviderSheet: View {
 
 private struct GeneralSettingsPane: View {
     @AppStorage("defaultNewThreadModelID") private var defaultModelID: String = "apple.on_device"
+    @AppStorage(SpotlightIndexService.enabledStorageKey) private var spotlightEnabled: Bool = true
     @Query(sort: \CustomProvider.createdAt, order: .forward) private var providers: [CustomProvider]
+
+    @State private var isRebuildingSpotlight: Bool = false
+    @State private var spotlightStatusMessage: String? = nil
 
     private var availableDefaultModels: [SelectableModel] {
         var list = [SelectableModel.builtInAppleModels[0]]
@@ -1407,6 +1411,72 @@ private struct GeneralSettingsPane: View {
                         Spacer()
                     }
                     .padding(.vertical, 14)
+                }
+
+                VStack(alignment: .leading, spacing: 0) {
+                    SettingsSectionHeader(title: "Spotlight Search")
+
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 8) {
+                                Text("Index conversations in Spotlight")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                SettingsInlineBadge(text: "⌘Space")
+                            }
+                            Text("Find past conversations and jump straight into any thread from macOS Spotlight.")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer(minLength: 16)
+
+                        Toggle("", isOn: Binding(
+                            get: { spotlightEnabled },
+                            set: { newValue in
+                                spotlightEnabled = newValue
+                                spotlightStatusMessage = nil
+                                SpotlightIndexService.shared.setIndexingEnabled(newValue)
+                            }
+                        ))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                    }
+                    .padding(.vertical, 14)
+
+                    if spotlightEnabled {
+                        Divider().opacity(0.45)
+
+                        HStack(alignment: .center, spacing: 16) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Spotlight index")
+                                    .font(.system(size: 13.5, weight: .medium))
+                                Text(spotlightStatusMessage ?? "Automatically updated locally as you chat.")
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Spacer(minLength: 16)
+
+                            if isRebuildingSpotlight {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            } else {
+                                SettingsActionPillButton(title: "Rebuild index") {
+                                    isRebuildingSpotlight = true
+                                    spotlightStatusMessage = nil
+                                    Task {
+                                        let count = await SpotlightIndexService.shared.rebuildIndex()
+                                        isRebuildingSpotlight = false
+                                        spotlightStatusMessage = count == 1
+                                            ? "Indexed 1 conversation"
+                                            : "Indexed \(count) conversations"
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.vertical, 14)
+                    }
                 }
             }
             .padding(.horizontal, 28)
@@ -1593,6 +1663,7 @@ private struct PrivacySettingsPane: View {
                     modelContext.delete(thread)
                 }
                 try? modelContext.save()
+                SpotlightIndexService.shared.removeAll()
             }
         } message: {
             Text("This permanently deletes all local conversation threads from this Mac. Your saved provider API keys in Keychain will not be affected.")

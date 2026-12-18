@@ -197,6 +197,7 @@ final class AgentRuntime {
                 assistantMessage.latencyMs = Int(Date().timeIntervalSince(startTime) * 1000)
                 thread.updatedAt = Date()
                 try? modelContext.save()
+                SpotlightIndexService.shared.index(thread: thread)
             }
 
             do {

@@ -3,6 +3,8 @@
 //  agent
 //
 
+import AppKit
+import CoreSpotlight
 import Foundation
 import SwiftData
 import SwiftUI
@@ -243,10 +245,48 @@ struct ContentView: View {
                 runtime.updateActiveModel(for: thread.id, selectedModelID: newDefault, modelContext: modelContext)
             }
         }
+        .onContinueUserActivity(CSSearchableItemActionType) { userActivity in
+            handleSpotlightItemContinuation(userActivity)
+        }
+        .onContinueUserActivity(CSQueryContinuationActionType) { userActivity in
+            handleSpotlightQueryContinuation(userActivity)
+        }
     }
 
     private var activeThread: AgentThread? {
         selectedThread ?? threads.first
+    }
+
+    private func handleSpotlightItemContinuation(_ userActivity: NSUserActivity) {
+        guard let identifier = userActivity.userInfo?[CSSearchableItemActivityIdentifier] as? String,
+              let threadID = SpotlightIndexService.threadID(from: identifier) else {
+            return
+        }
+        if let match = threads.first(where: { $0.id == threadID }) {
+            withAnimation(.snappy) {
+                selectedThread = match
+            }
+        } else {
+            let descriptor = FetchDescriptor<AgentThread>()
+            if let all = try? modelContext.fetch(descriptor),
+               let match = all.first(where: { $0.id == threadID }) {
+                withAnimation(.snappy) {
+                    selectedThread = match
+                }
+            }
+        }
+        NSApp.activate()
+    }
+
+    private func handleSpotlightQueryContinuation(_ userActivity: NSUserActivity) {
+        guard let query = userActivity.userInfo?[CSSearchQueryString] as? String else { return }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        withAnimation(.snappy(duration: 0.22)) {
+            columnVisibility = .all
+            searchText = trimmed
+        }
+        NSApp.activate()
     }
 
     private func toggleSidebar() {
@@ -278,9 +318,11 @@ struct ContentView: View {
 
     private func deleteThread(_ thread: AgentThread) {
         withAnimation(.snappy) {
-            runtime.resetSession(for: thread.id)
-            if selectedThread?.id == thread.id {
-                selectedThread = threads.first { $0.id != thread.id }
+            let deletedID = thread.id
+            runtime.resetSession(for: deletedID)
+            SpotlightIndexService.shared.remove(threadID: deletedID)
+            if selectedThread?.id == deletedID {
+                selectedThread = threads.first { $0.id != deletedID }
             }
             modelContext.delete(thread)
         }
