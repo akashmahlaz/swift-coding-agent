@@ -18,8 +18,10 @@ struct ThreadSidebarView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.openSettings) private var openSettings
     @Environment(AgentRuntime.self) private var runtime
+    @Environment(ChatGPTAuthService.self) private var authService
     @State private var renamingThreadID: UUID? = nil
     @State private var renameDraft: String = ""
+    @State private var isAccountSheetPresented: Bool = false
 
     private var filteredThreads: [AgentThread] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -74,7 +76,10 @@ struct ThreadSidebarView: View {
         .scrollEdgeEffectStyle(.soft, for: .vertical)
         .searchable(text: $searchText, placement: .sidebar, prompt: "Search")
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            sidebarSettingsFooter
+            sidebarAccountFooter
+        }
+        .sheet(isPresented: $isAccountSheetPresented) {
+            AccountSignInView()
         }
         .navigationSplitViewColumnWidth(min: 224, ideal: 256, max: 320)
     }
@@ -111,32 +116,65 @@ struct ThreadSidebarView: View {
         renamingThreadID = nil
     }
 
-    private var sidebarSettingsFooter: some View {
-        Button {
-            runtime.selectSettingsTab("general")
-            openSettings()
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 18)
-
-                Text("Settings")
-                    .font(.system(size: 13.5, weight: .medium))
-                    .foregroundStyle(.primary)
-
-                Spacer()
-
-                Text("⌘,")
-                    .font(.system(size: 11.5, weight: .regular))
-                    .foregroundStyle(.tertiary)
+    private var sidebarAccountFooter: some View {
+        let displayName: String = {
+            if let profile = authService.profile {
+                return profile.name
             }
-            .padding(.horizontal, 6)
-            .frame(maxWidth: .infinity, minHeight: 28)
+            let full = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
+            return full.isEmpty ? "Sign In" : full
+        }()
+
+        let subtitle: String = {
+            if let profile = authService.profile {
+                return profile.hasPlanUsage ? "ChatGPT Plan" : "Connected"
+            }
+            return "Sign in with ChatGPT"
+        }()
+
+        return GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    isAccountSheetPresented = true
+                } label: {
+                    HStack(spacing: 9) {
+                        UserAvatarBadge(profile: authService.profile, size: 26)
+
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(displayName)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            Text(subtitle)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(authService.profile?.hasPlanUsage == true ? Color.green : Color.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.horizontal, 4)
+                    .frame(maxWidth: .infinity, minHeight: 32)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.capsule)
+                .help(authService.isSignedIn ? "Manage ChatGPT Account" : "Sign in with ChatGPT")
+
+                Button {
+                    runtime.selectSettingsTab("general")
+                    openSettings()
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.primary)
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .help("Settings (⌘,)")
+                .accessibilityLabel("Settings")
+            }
         }
-        .buttonStyle(.glass)
-        .buttonBorderShape(.capsule)
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
     }

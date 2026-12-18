@@ -445,5 +445,6 @@ struct ContentView: View {
 #Preview {
     ContentView()
         .environment(AgentRuntime())
+        .environment(ChatGPTAuthService.shared)
         .modelContainer(for: [AgentThread.self, AgentMessage.self, ToolExecutionEvent.self, CustomProvider.self, LocalCoreAIModel.self], inMemory: true)
 }

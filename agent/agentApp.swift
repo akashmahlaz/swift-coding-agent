@@ -12,7 +12,12 @@ import SwiftUI
 @main
 struct agentApp: App {
     @State private var runtime = AgentRuntime()
+    @State private var authService = ChatGPTAuthService.shared
 
+    /// Permanent, app-owned SQLite store at `~/Library/Application Support/akash.agent/AgentStore.sqlite`.
+    /// Automatically migrates any legacy sandboxed (`~/Library/Containers/akash.agent/...`) or
+    /// default SwiftData store + credentials vault once on first launch so quitting, rebooting,
+    /// or rebuilding in Xcode NEVER loses conversations, providers, or API keys.
     var sharedModelContainer: ModelContainer = {
         let schema = Schema([
             AgentThread.self,
@@ -21,16 +26,21 @@ struct agentApp: App {
             CustomProvider.self,
             LocalCoreAIModel.self,
         ])
-        let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
 
-        let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "agent", category: "SwiftData")
+        let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "akash.agent", category: "SwiftData")
+        let storeURL = Self.resolvePersistentStoreURL(logger: logger)
+        let modelConfiguration = ModelConfiguration(
+            "AgentStore",
+            schema: schema,
+            url: storeURL,
+            allowsSave: true,
+            cloudKitDatabase: .none
+        )
+
         do {
             return try ModelContainer(for: schema, configurations: [modelConfiguration])
         } catch {
-            logger.error("Primary ModelContainer open failed: \(error.localizedDescription, privacy: .public)")
-            // Never silently delete user data: archive the incompatible store to a timestamped backup
-            // before recreating a clean store.
-            let storeURL = modelConfiguration.url
+            logger.error("Primary ModelContainer open failed at \(storeURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
             let fm = FileManager.default
             let stamp = Int(Date().timeIntervalSince1970)
             for suffix in ["", "-shm", "-wal"] {
@@ -51,10 +61,62 @@ struct agentApp: App {
         }
     }()
 
+    private static func resolvePersistentStoreURL(logger: Logger) -> URL {
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
+        let appDir = appSupport.appendingPathComponent("akash.agent", isDirectory: true)
+        if !fm.fileExists(atPath: appDir.path) {
+            try? fm.createDirectory(at: appDir, withIntermediateDirectories: true)
+        }
+
+        let targetStore = appDir.appendingPathComponent("AgentStore.sqlite")
+
+        // One-time migration from legacy sandbox container or default.store (preserves all threads & providers)
+        if !fm.fileExists(atPath: targetStore.path) {
+            let legacyContainerAppSupport = URL(fileURLWithPath: NSHomeDirectory())
+                .appendingPathComponent("Library/Containers/akash.agent/Data/Library/Application Support", isDirectory: true)
+
+            let candidateStores: [URL] = [
+                legacyContainerAppSupport.appendingPathComponent("default.store"),
+                appSupport.appendingPathComponent("default.store"),
+            ]
+
+            for legacy in candidateStores where fm.fileExists(atPath: legacy.path) {
+                var copiedMain = false
+                for suffix in ["", "-shm", "-wal"] {
+                    let src = URL(fileURLWithPath: legacy.path + suffix)
+                    let dst = URL(fileURLWithPath: targetStore.path + suffix)
+                    guard fm.fileExists(atPath: src.path), !fm.fileExists(atPath: dst.path) else { continue }
+                    if (try? fm.copyItem(at: src, to: dst)) != nil, suffix.isEmpty {
+                        copiedMain = true
+                    }
+                }
+                if copiedMain {
+                    logger.info("Migrated legacy SwiftData store from \(legacy.path, privacy: .public) to \(targetStore.path, privacy: .public)")
+                    break
+                }
+            }
+
+            // Also migrate legacy sandboxed credentials vault so saved provider API keys carry over
+            let legacyVaultDir = legacyContainerAppSupport.appendingPathComponent("akash.agent", isDirectory: true)
+            for filename in ["credentials.vault", ".vaultkey"] {
+                let src = legacyVaultDir.appendingPathComponent(filename)
+                let dst = appDir.appendingPathComponent(filename)
+                if fm.fileExists(atPath: src.path), !fm.fileExists(atPath: dst.path) {
+                    try? fm.copyItem(at: src, to: dst)
+                }
+            }
+        }
+
+        return targetStore
+    }
+
     var body: some Scene {
         Window("Agent", id: "main-agent-window") {
             ContentView()
                 .environment(runtime)
+                .environment(authService)
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
                 .onAppear {
                     AgentAppBridge.shared.configure(
@@ -63,6 +125,9 @@ struct agentApp: App {
                     )
                     SpotlightIndexService.shared.configure(modelContainer: sharedModelContainer)
                     AgentAppShortcuts.updateAppShortcutParameters()
+                    Task {
+                        await authService.syncProviderIfConnected(in: sharedModelContainer)
+                    }
                 }
         }
         .modelContainer(sharedModelContainer)
@@ -92,12 +157,14 @@ struct agentApp: App {
         Settings {
             SettingsView()
                 .environment(runtime)
+                .environment(authService)
                 .modelContainer(sharedModelContainer)
         }
 
         MenuBarExtra("Agent", systemImage: "apple.logo") {
             MenuBarQuickAgentView()
                 .environment(runtime)
+                .environment(authService)
                 .modelContainer(sharedModelContainer)
         }
         .menuBarExtraStyle(.window)

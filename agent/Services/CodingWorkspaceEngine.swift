@@ -641,7 +641,7 @@ private nonisolated final class PersistentZshSession: @unchecked Sendable {
                     return "cd '\(escaped)' && "
                 }()
 
-                let script = "\(cdPrefix){\n\(command)\n}\n__agent_ec=$?\nprintf '\\n\(sentinel):%d\\n' \"$__agent_ec\"\n"
+                let script = "\(cdPrefix){\n\(command)\n} < /dev/null\n__agent_ec=$?\nprintf '\\n\(sentinel):%d\\n' \"$__agent_ec\"\n"
                 guard let payload = script.data(using: .utf8) else {
                     continuation.resume(returning: ShellCommandResult(output: "Error: invalid command encoding", exitCode: 1, timedOut: false, timeoutSeconds: timeoutSeconds))
                     return
