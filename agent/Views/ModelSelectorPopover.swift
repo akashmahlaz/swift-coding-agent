@@ -44,6 +44,7 @@ private struct ModelSelectorGroup: Identifiable {
 
 struct ModelSelectorButton: View {
     @Binding var selectedModelID: String
+    @Environment(\.openSettings) private var openSettings
     @Environment(AgentRuntime.self) private var runtime
     @Query(sort: \CustomProvider.createdAt, order: .reverse) private var customProviders: [CustomProvider]
     @Query(sort: \LocalCoreAIModel.createdAt, order: .reverse) private var coreAIModels: [LocalCoreAIModel]
@@ -214,11 +215,9 @@ struct ModelSelectorButton: View {
                     isPopoverPresented = false
                 },
                 onAddProvider: {
+                    runtime.selectSettingsTab("providers")
                     isPopoverPresented = false
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(60))
-                        runtime.openSettings(tab: "providers")
-                    }
+                    openSettings()
                 }
             )
         }

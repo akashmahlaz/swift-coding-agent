@@ -25,6 +25,8 @@ struct FloatingCommandDock: View {
     @State private var isHoveringMic: Bool = false
     @State private var hoveredAttachmentID: UUID?
     @State private var voiceInput = VoiceInputService()
+    @State private var isFileImporterPresented: Bool = false
+    @State private var activeImportTypes: [UTType] = DocumentAttachmentCodec.supportedContentTypes
 
     private var hasContent: Bool {
         !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
@@ -44,7 +46,15 @@ struct FloatingCommandDock: View {
         }
         .frame(maxWidth: isHeroCentered ? 680 : 720)
         .padding(.horizontal, 28)
-        .padding(.bottom, isHeroCentered ? 0 : 20)
+        .padding(.top, isHeroCentered ? 0 : 8)
+        .padding(.bottom, isHeroCentered ? 0 : 18)
+        .fileImporter(
+            isPresented: $isFileImporterPresented,
+            allowedContentTypes: activeImportTypes,
+            allowsMultipleSelection: true
+        ) { result in
+            handleFileImporterResult(result)
+        }
     }
 
     // MARK: - Native macOS 27 Liquid Glass Composer (Multimodal + Rock-Solid While Streaming)
@@ -271,30 +281,24 @@ struct FloatingCommandDock: View {
         Menu {
             Button {
                 attachBounceCount += 1
-                presentAttachmentOpenPanel(
-                    allowedTypes: DocumentAttachmentCodec.documentContentTypes,
-                    message: "Select PDF, Word (.docx), RTF, Markdown, or text documents to attach"
-                )
+                activeImportTypes = DocumentAttachmentCodec.documentContentTypes
+                isFileImporterPresented = true
             } label: {
                 Label("Attach PDF or Document…", systemImage: "doc.richtext")
             }
 
             Button {
                 attachBounceCount += 1
-                presentAttachmentOpenPanel(
-                    allowedTypes: DocumentAttachmentCodec.codeContentTypes,
-                    message: "Select Swift, Python, TypeScript, JSON, CSV, YAML, or code files to attach"
-                )
+                activeImportTypes = DocumentAttachmentCodec.codeContentTypes
+                isFileImporterPresented = true
             } label: {
                 Label("Attach Code or Data File…", systemImage: "chevron.left.forwardslash.chevron.right")
             }
 
             Button {
                 attachBounceCount += 1
-                presentAttachmentOpenPanel(
-                    allowedTypes: [.image],
-                    message: "Select images to attach"
-                )
+                activeImportTypes = [.image]
+                isFileImporterPresented = true
             } label: {
                 Label("Attach Image…", systemImage: "photo.badge.plus")
             }
@@ -348,17 +352,9 @@ struct FloatingCommandDock: View {
         return pb.canReadObject(forClasses: [NSImage.self], options: nil)
     }
 
-    private func presentAttachmentOpenPanel(allowedTypes: [UTType], message: String) {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = allowedTypes
-        panel.allowsMultipleSelection = true
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.prompt = "Attach"
-        panel.message = message
-
-        guard panel.runModal() == .OK else { return }
-        let loaded = panel.urls.compactMap { DocumentAttachmentCodec.makeDraftAttachment(from: $0) }
+    private func handleFileImporterResult(_ result: Result<[URL], Error>) {
+        guard case .success(let urls) = result else { return }
+        let loaded = urls.compactMap { DocumentAttachmentCodec.makeDraftAttachment(from: $0) }
         guard !loaded.isEmpty else { return }
         withAnimation(.snappy(duration: 0.22)) {
             attachments.append(contentsOf: loaded)

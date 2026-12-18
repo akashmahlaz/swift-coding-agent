@@ -85,16 +85,14 @@ struct ConversationEntity: IndexedEntity, Sendable {
 nonisolated struct ConversationEntityQuery: EntityStringQuery, Sendable {
     func entities(for identifiers: [UUID]) async throws -> [ConversationEntity] {
         await MainActor.run {
-            guard let container = AgentAppBridge.shared.modelContainer else { return [] }
+            guard let container = AgentAppBridge.shared.modelContainer, !identifiers.isEmpty else { return [] }
             let context = ModelContext(container)
             let descriptor = FetchDescriptor<AgentThread>(
+                predicate: #Predicate<AgentThread> { identifiers.contains($0.id) },
                 sortBy: [SortDescriptor(\AgentThread.updatedAt, order: .reverse)]
             )
             guard let threads = try? context.fetch(descriptor) else { return [] }
-            let wanted = Set(identifiers)
-            return threads
-                .filter { wanted.contains($0.id) }
-                .map { ConversationEntity(thread: $0) }
+            return threads.map { ConversationEntity(thread: $0) }
         }
     }
 
@@ -103,9 +101,12 @@ nonisolated struct ConversationEntityQuery: EntityStringQuery, Sendable {
             guard let container = AgentAppBridge.shared.modelContainer else { return [] }
             let query = string.trimmingCharacters(in: .whitespacesAndNewlines)
             let context = ModelContext(container)
-            let descriptor = FetchDescriptor<AgentThread>(
+            var descriptor = FetchDescriptor<AgentThread>(
                 sortBy: [SortDescriptor(\AgentThread.updatedAt, order: .reverse)]
             )
+            if query.isEmpty {
+                descriptor.fetchLimit = 20
+            }
             guard let threads = try? context.fetch(descriptor) else { return [] }
             return threads
                 .filter { thread in
@@ -123,14 +124,15 @@ nonisolated struct ConversationEntityQuery: EntityStringQuery, Sendable {
         await MainActor.run {
             guard let container = AgentAppBridge.shared.modelContainer else { return [] }
             let context = ModelContext(container)
-            let descriptor = FetchDescriptor<AgentThread>(
-                sortBy: [SortDescriptor(\AgentThread.updatedAt, order: .reverse)]
+            var descriptor = FetchDescriptor<AgentThread>(
+                sortBy: [
+                    SortDescriptor(\AgentThread.isPinned, order: .reverse),
+                    SortDescriptor(\AgentThread.updatedAt, order: .reverse)
+                ]
             )
+            descriptor.fetchLimit = 25
             guard let threads = try? context.fetch(descriptor) else { return [] }
-            let nonEmpty = threads.filter { !$0.messages.isEmpty }
-            let pinned = nonEmpty.filter(\.isPinned)
-            let recent = nonEmpty.filter { !$0.isPinned }
-            return Array((pinned + recent).prefix(10)).map { ConversationEntity(thread: $0) }
+            return Array(threads.filter { !$0.messages.isEmpty }.prefix(10)).map { ConversationEntity(thread: $0) }
         }
     }
 }

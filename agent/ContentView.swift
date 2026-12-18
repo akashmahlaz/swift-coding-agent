@@ -25,9 +25,13 @@ struct ContentView: View {
     @State private var searchText: String = ""
     @State private var draftText: String = ""
     @State private var draftAttachments: [DraftAttachment] = []
-    @State private var sidebarToggleCount: Int = 0
     @State private var newChatBounceCount: Int = 0
     @State private var handledNewThreadRequestCount: Int = 0
+
+    // Native SwiftUI async Markdown export state (zero NSSavePanel.runModal)
+    @State private var isExportingMarkdown: Bool = false
+    @State private var exportDocument = MarkdownExportDocument()
+    @State private var exportFilename: String = "Conversation.md"
 
     private var preferredScheme: ColorScheme? {
         switch AppAppearanceMode(rawValue: appearanceRaw) ?? .system {
@@ -90,150 +94,137 @@ struct ContentView: View {
         return .appleOnDevice
     }
 
-    var body: some View {
-        @Bindable var bindableRuntime = runtime
+    private func modelBinding(for thread: AgentThread) -> Binding<String> {
+        Binding(
+            get: { thread.selectedModelID },
+            set: { newModelID in
+                thread.selectedModelID = newModelID
+                defaultModelID = newModelID
+                thread.profile = (newModelID == "apple.private_cloud") ? .privateCloud : .onDevice
+                try? modelContext.save()
+                runtime.updateActiveModel(
+                    for: thread.id,
+                    selectedModelID: newModelID,
+                    modelContext: modelContext
+                )
+                runtime.prewarmSession(for: thread, modelContext: modelContext)
+            }
+        )
+    }
 
+    private func sendDraft(in thread: AgentThread) {
+        let text = draftText
+        let attached = draftAttachments
+        draftText = ""
+        draftAttachments = []
+        runtime.send(
+            prompt: text,
+            attachments: attached,
+            in: thread,
+            modelContext: modelContext
+        )
+    }
+
+    var body: some View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             ThreadSidebarView(
                 threads: threads,
                 selectedThread: $selectedThread,
                 searchText: $searchText,
                 onNewThread: createNewThread,
-                onDeleteThread: deleteThread
+                onDeleteThread: deleteThread,
+                onExportThread: beginMarkdownExport
             )
-            .toolbar(removing: .sidebarToggle)
         } detail: {
-            ZStack(alignment: .topLeading) {
+            ZStack {
                 if let thread = activeThread {
                     let isEmpty = thread.sortedMessages.isEmpty
 
-                    ZStack {
-                        // Living provider-aware obsidian/alabaster studio canvas + reactive aura
-                        AmbientAuraView(
-                            providerKind: activeProviderKind(for: thread),
-                            isCompact: !isEmpty,
-                            isActive: !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftAttachments.isEmpty || runtime.isGenerating
-                        )
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .ignoresSafeArea()
+                    // Living provider-aware obsidian/alabaster studio canvas + reactive aura
+                    AmbientAuraView(
+                        providerKind: activeProviderKind(for: thread),
+                        isCompact: !isEmpty,
+                        isActive: !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftAttachments.isEmpty || runtime.isGenerating
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .ignoresSafeArea()
 
-                        if !isEmpty {
-                            ConversationCanvasView(
-                                thread: thread,
-                                runtime: runtime
-                            )
-                            .transition(.opacity)
-                        }
-
-                        // Seamless centered hero -> bottom dock transition
+                    if isEmpty {
                         VStack(spacing: 0) {
-                            Spacer(minLength: isEmpty ? 0 : 12)
+                            Spacer(minLength: 0)
 
-                            if isEmpty {
-                                Text(heroGreeting)
-                                    .font(heroFont)
-                                    .tracking(heroTracking)
-                                    .foregroundStyle(.primary.opacity(0.92))
-                                    .multilineTextAlignment(.center)
-                                    .padding(.bottom, 26)
-                                    .transition(.opacity.combined(with: .move(edge: .top)))
-                            }
+                            Text(heroGreeting)
+                                .font(heroFont)
+                                .tracking(heroTracking)
+                                .foregroundStyle(.primary.opacity(0.92))
+                                .multilineTextAlignment(.center)
+                                .padding(.bottom, 26)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
 
                             FloatingCommandDock(
                                 draftText: $draftText,
                                 attachments: $draftAttachments,
-                                selectedModelID: Binding(
-                                    get: { thread.selectedModelID },
-                                    set: { newModelID in
-                                        thread.selectedModelID = newModelID
-                                        defaultModelID = newModelID
-                                        if newModelID == "apple.private_cloud" {
-                                            thread.profile = .privateCloud
-                                        } else {
-                                            thread.profile = .onDevice
-                                        }
-                                        try? modelContext.save()
-                                        runtime.updateActiveModel(
-                                            for: thread.id,
-                                            selectedModelID: newModelID,
-                                            modelContext: modelContext
-                                        )
-                                    }
-                                ),
+                                selectedModelID: modelBinding(for: thread),
                                 runtime: runtime,
-                                isHeroCentered: isEmpty,
-                                onSend: {
-                                    let text = draftText
-                                    let attached = draftAttachments
-                                    draftText = ""
-                                    draftAttachments = []
-                                    runtime.send(
-                                        prompt: text,
-                                        attachments: attached,
-                                        in: thread,
-                                        modelContext: modelContext
-                                    )
-                                },
-                                onStop: {
-                                    runtime.stopGenerating()
-                                }
+                                isHeroCentered: true,
+                                onSend: { sendDraft(in: thread) },
+                                onStop: { runtime.stopGenerating() }
                             )
 
-                            if isEmpty {
-                                Spacer(minLength: 0)
-                            }
+                            Spacer(minLength: 0)
                         }
-                        .animation(.spring(response: 0.5, dampingFraction: 0.86), value: isEmpty)
+                        .transition(.opacity)
+                    } else {
+                        // Official macOS 27 safeAreaBar(edge: .bottom) natively insets the ScrollView
+                        // and extends the soft scroll edge effect behind the floating composer dock.
+                        ConversationCanvasView(
+                            thread: thread,
+                            runtime: runtime
+                        )
+                        .safeAreaBar(edge: .bottom, spacing: 0) {
+                            FloatingCommandDock(
+                                draftText: $draftText,
+                                attachments: $draftAttachments,
+                                selectedModelID: modelBinding(for: thread),
+                                runtime: runtime,
+                                isHeroCentered: false,
+                                onSend: { sendDraft(in: thread) },
+                                onStop: { runtime.stopGenerating() }
+                            )
+                        }
+                        .transition(.opacity)
                     }
                 } else {
                     Color.clear
                 }
-
-                // Floating top-left Liquid Glass controls (no titlebar header or divider)
-                GlassEffectContainer(spacing: 8) {
-                    HStack(spacing: 8) {
-                        Button(action: toggleSidebar) {
-                            Image(systemName: "sidebar.leading")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .symbolEffect(.bounce, value: sidebarToggleCount)
-                                .frame(width: 30, height: 30)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .glassEffect(.regular.interactive(), in: Circle())
-                        .help(columnVisibility == .detailOnly ? "Show Sidebar" : "Hide Sidebar")
-                        .keyboardShortcut("s", modifiers: [.command, .control])
-
-                        Button(action: createNewThread) {
-                            Image(systemName: "square.and.pencil")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .symbolEffect(.bounce, value: newChatBounceCount)
-                                .frame(width: 30, height: 30)
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .glassEffect(.regular.interactive(), in: Circle())
-                        .help("New Conversation (⌘N)")
-                    }
-                }
-                .padding(.top, 12)
-                .padding(.leading, columnVisibility == .detailOnly ? 78 : 14)
-                .animation(.snappy(duration: 0.22), value: columnVisibility)
             }
-            .ignoresSafeArea(.container, edges: .top)
+            .animation(.spring(response: 0.45, dampingFraction: 0.88), value: activeThread?.sortedMessages.isEmpty ?? true)
             .navigationTitle("")
             .toolbar(removing: .title)
             .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
-        }
-        .sheet(isPresented: $bindableRuntime.isSettingsPresented) {
-            SettingsView()
-                .environment(runtime)
-                .modelContainer(modelContext.container)
+            .toolbar {
+                ToolbarItem(placement: .navigation) {
+                    Button(action: createNewThread) {
+                        Label("New Conversation", systemImage: "square.and.pencil")
+                            .symbolEffect(.bounce, value: newChatBounceCount)
+                    }
+                    .help("New Conversation (⌘N)")
+                }
+            }
         }
         .preferredColorScheme(preferredScheme)
+        .fileExporter(
+            isPresented: $isExportingMarkdown,
+            document: exportDocument,
+            contentType: MarkdownExportDocument.markdownType,
+            defaultFilename: exportFilename
+        ) { _ in }
         .onAppear {
             ensureInitialThread()
             consumePendingNavigationRequests()
+            if let thread = activeThread {
+                runtime.prewarmSession(for: thread, modelContext: modelContext)
+            }
             QuickAskPanelController.shared.configure(
                 modelContainer: modelContext.container,
                 runtime: runtime,
@@ -241,6 +232,11 @@ struct ContentView: View {
             )
             GlobalHotKeyService.shared.configure {
                 QuickAskPanelController.shared.toggle()
+            }
+        }
+        .onChange(of: selectedThread?.id) { _, _ in
+            if let thread = activeThread {
+                runtime.prewarmSession(for: thread, modelContext: modelContext)
             }
         }
         .onChange(of: threads.count) { _, newCount in
@@ -256,6 +252,7 @@ struct ContentView: View {
                 thread.profile = (newDefault == "apple.private_cloud") ? .privateCloud : .onDevice
                 try? modelContext.save()
                 runtime.updateActiveModel(for: thread.id, selectedModelID: newDefault, modelContext: modelContext)
+                runtime.prewarmSession(for: thread, modelContext: modelContext)
             }
         }
         .onChange(of: runtime.pendingOpenThreadID) { _, newID in
@@ -277,7 +274,7 @@ struct ContentView: View {
         }
         .onChange(of: runtime.pendingExportRequestCount) { _, _ in
             if let thread = activeThread, !thread.messages.isEmpty {
-                ConversationExportService.exportMarkdown(for: thread)
+                beginMarkdownExport(for: thread)
             }
         }
         .onContinueUserActivity(CSSearchableItemActionType) { userActivity in
@@ -290,6 +287,13 @@ struct ContentView: View {
 
     private var activeThread: AgentThread? {
         selectedThread ?? threads.first
+    }
+
+    private func beginMarkdownExport(for thread: AgentThread) {
+        let prepared = ConversationExportService.makeExportDocument(for: thread)
+        exportDocument = prepared.document
+        exportFilename = prepared.defaultFilename
+        isExportingMarkdown = true
     }
 
     private func consumePendingNavigationRequests() {
@@ -312,9 +316,11 @@ struct ContentView: View {
                 selectedThread = match
             }
         } else {
-            let descriptor = FetchDescriptor<AgentThread>()
-            if let all = try? modelContext.fetch(descriptor),
-               let match = all.first(where: { $0.id == threadID }) {
+            var descriptor = FetchDescriptor<AgentThread>(
+                predicate: #Predicate<AgentThread> { $0.id == threadID }
+            )
+            descriptor.fetchLimit = 1
+            if let match = (try? modelContext.fetch(descriptor))?.first {
                 withAnimation(.snappy) {
                     selectedThread = match
                 }
@@ -361,13 +367,6 @@ struct ContentView: View {
     private func handleSpotlightQueryContinuation(_ userActivity: NSUserActivity) {
         guard let query = userActivity.userInfo?[CSSearchQueryString] as? String else { return }
         applySidebarSearch(query)
-    }
-
-    private func toggleSidebar() {
-        sidebarToggleCount += 1
-        withAnimation(.snappy(duration: 0.22)) {
-            columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
-        }
     }
 
     private func ensureInitialThread() {

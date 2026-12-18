@@ -52,8 +52,8 @@ struct ConversationCanvasView: View {
                 }
                 .frame(maxWidth: 680, alignment: .leading)
                 .padding(.horizontal, 36)
-                .padding(.top, 60)
-                .padding(.bottom, 176)
+                .padding(.top, 20)
+                .padding(.bottom, 24)
                 .frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.top, for: .alignment)
@@ -93,13 +93,11 @@ struct ConversationCanvasView: View {
                 } label: {
                     Image(systemName: "arrow.down")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .frame(width: 34, height: 34)
-                        .contentShape(Circle())
+                        .frame(width: 24, height: 24)
                 }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: Circle())
-                .padding(.bottom, 128)
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .padding(.bottom, 14)
                 .transition(.scale(scale: 0.85).combined(with: .opacity))
                 .accessibilityLabel("Scroll to bottom")
                 .help("Jump to latest message")
@@ -148,12 +146,10 @@ private struct AttachmentPreviewSheet: View {
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 26)
-                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: Circle())
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .controlSize(.small)
                 .keyboardShortcut(.cancelAction)
             }
             .padding(.horizontal, 18)
@@ -412,7 +408,11 @@ private struct MessageRowView: View {
                     }
                     .padding(.horizontal, 4)
                     .padding(.vertical, 2)
-                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+                    )
                     .opacity(isHovered || copied || isTelemetryPopoverPresented ? 1 : 0)
                     .animation(.easeInOut(duration: 0.16), value: isHovered)
                 }
@@ -469,7 +469,11 @@ private struct MessageRowView: View {
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
-        .glassEffect(.regular.interactive(), in: Capsule())
+        .background(.regularMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
+        )
         .opacity(isHovered || copied ? 1 : 0)
         .animation(.easeInOut(duration: 0.16), value: isHovered)
     }

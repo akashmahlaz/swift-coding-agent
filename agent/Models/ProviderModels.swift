@@ -332,6 +332,8 @@ struct SelectableModel: Identifiable, Hashable, Sendable {
 
 @Model
 final class CustomProvider {
+    #Index<CustomProvider>([\.id], [\.createdAt])
+
     var id: UUID = UUID()
     var catalogID: String = ""
     var name: String = ""

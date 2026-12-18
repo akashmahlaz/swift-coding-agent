@@ -5,9 +5,35 @@
 
 import AppKit
 import Foundation
+import SwiftUI
 import UniformTypeIdentifiers
 
-/// Exports any `AgentThread` to clean Markdown (`.md` file via `NSSavePanel` or clipboard).
+/// Native SwiftUI `FileDocument` for async `.fileExporter` Markdown export (zero `NSSavePanel.runModal()`).
+struct MarkdownExportDocument: FileDocument {
+    static let markdownType: UTType = UTType(filenameExtension: "md") ?? .plainText
+    static var readableContentTypes: [UTType] { [markdownType, .plainText] }
+
+    var text: String
+
+    init(text: String = "") {
+        self.text = text
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        if let data = configuration.file.regularFileContents,
+           let content = String(data: data, encoding: .utf8) {
+            self.text = content
+        } else {
+            self.text = ""
+        }
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: Data(text.utf8))
+    }
+}
+
+/// Formats any `AgentThread` as clean Markdown for SwiftUI `.fileExporter` or clipboard copy.
 enum ConversationExportService {
 
     static func markdownString(for thread: AgentThread) -> String {
@@ -51,38 +77,20 @@ enum ConversationExportService {
         return lines.joined(separator: "\n")
     }
 
+    static func makeExportDocument(for thread: AgentThread) -> (document: MarkdownExportDocument, defaultFilename: String) {
+        (
+            document: MarkdownExportDocument(text: markdownString(for: thread)),
+            defaultFilename: "\(sanitizedFilename(from: thread.title)).md"
+        )
+    }
+
     static func copyMarkdown(for thread: AgentThread) {
         let markdown = markdownString(for: thread)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(markdown, forType: .string)
     }
 
-    @discardableResult
-    static func exportMarkdown(for thread: AgentThread) -> URL? {
-        let panel = NSSavePanel()
-        panel.title = "Export Conversation as Markdown"
-        panel.prompt = "Export"
-        panel.canCreateDirectories = true
-        panel.isExtensionHidden = false
-        panel.allowedContentTypes = [
-            UTType(filenameExtension: "md") ?? .plainText
-        ]
-        panel.nameFieldStringValue = "\(sanitizedFilename(from: thread.title)).md"
-
-        guard panel.runModal() == .OK, let destinationURL = panel.url else {
-            return nil
-        }
-
-        let markdown = markdownString(for: thread)
-        do {
-            try markdown.write(to: destinationURL, atomically: true, encoding: .utf8)
-            return destinationURL
-        } catch {
-            return nil
-        }
-    }
-
-    private static func sanitizedFilename(from title: String) -> String {
+    static func sanitizedFilename(from title: String) -> String {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let base = trimmed.isEmpty ? "Conversation" : trimmed
         let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>")

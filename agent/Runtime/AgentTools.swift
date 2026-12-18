@@ -483,9 +483,10 @@ nonisolated struct SearchConversationsTool: FoundationModels.Tool {
                 return "Conversation store is unavailable."
             }
             let context = ModelContext(container)
-            let descriptor = FetchDescriptor<AgentThread>(
+            var descriptor = FetchDescriptor<AgentThread>(
                 sortBy: [SortDescriptor(\AgentThread.updatedAt, order: .reverse)]
             )
+            descriptor.fetchLimit = 50
             guard let threads = try? context.fetch(descriptor) else {
                 return "No past conversations matched \"\(query)\"."
             }

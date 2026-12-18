@@ -57,6 +57,8 @@ nonisolated struct CoreAISpecializationResult: Sendable {
 
 @Model
 final class LocalCoreAIModel {
+    #Index<LocalCoreAIModel>([\.id], [\.createdAt])
+
     var id: UUID = UUID()
     var name: String = ""
     var filePath: String = ""

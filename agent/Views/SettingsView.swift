@@ -50,14 +50,12 @@ enum SettingsPaneID: String, CaseIterable, Identifiable {
     }
 }
 
-/// Centered `860 × 620` modal Settings sheet modeled on macOS 27 HIG & modern flagship AI clients.
+/// Native macOS 27 Settings scene window (`⌘,`) with searchable left rail and detail panes.
 struct SettingsView: View {
-    @Environment(\.dismiss) private var dismiss
     @Environment(AgentRuntime.self) private var runtime
 
     @State private var selectedPane: SettingsPaneID = .providers
     @State private var searchText: String = ""
-    @State private var isHoveringClose: Bool = false
     @State private var isHoveringKeychain: Bool = false
 
     private var matchingPanes: [SettingsPaneID] {
@@ -70,65 +68,39 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Top modal header bar
-            HStack {
-                Text("Settings")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.primary)
-
-                Spacer()
-
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 28, height: 28)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: Circle())
-                .keyboardShortcut(.cancelAction)
-                .accessibilityLabel("Close Settings")
-            }
-            .padding(.horizontal, 20)
-            .frame(height: 50)
+        HStack(spacing: 0) {
+            leftRail
 
             Divider()
                 .opacity(0.55)
 
-            // Main two-column split: fixed searchable left rail + flat detail pane
-            HStack(spacing: 0) {
-                leftRail
-
-                Divider()
-                    .opacity(0.55)
-
-                Group {
-                    switch selectedPane {
-                    case .general:
-                        GeneralSettingsPane()
-                    case .appearance:
-                        AppearanceSettingsPane()
-                    case .providers:
-                        ProvidersSettingsPane()
-                    case .coreAI:
-                        CoreAISettingsPane()
-                    case .privacy:
-                        PrivacySettingsPane()
-                    }
+            Group {
+                switch selectedPane {
+                case .general:
+                    GeneralSettingsPane()
+                case .appearance:
+                    AppearanceSettingsPane()
+                case .providers:
+                    ProvidersSettingsPane()
+                case .coreAI:
+                    CoreAISettingsPane()
+                case .privacy:
+                    PrivacySettingsPane()
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .background(Color(nsColor: .windowBackgroundColor))
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Color(nsColor: .windowBackgroundColor))
         }
-        .frame(width: 860, height: 620)
+        .frame(width: 860, height: 600)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
             if let initial = SettingsPaneID(rawValue: runtime.settingsSelectedTab) {
                 selectedPane = initial
+            }
+        }
+        .onChange(of: runtime.settingsSelectedTab) { _, newTab in
+            if let target = SettingsPaneID(rawValue: newTab) {
+                selectedPane = target
             }
         }
         .onChange(of: matchingPanes) { _, newList in
@@ -316,13 +288,10 @@ private struct SettingsActionPillButton: View {
         Button(role: role, action: action) {
             Text(title)
                 .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(role == .destructive ? Color.red : Color.primary)
-                .padding(.horizontal, 13)
-                .padding(.vertical, 6)
-                .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: Capsule())
+        .buttonStyle(.glass)
+        .buttonBorderShape(.capsule)
+        .controlSize(.regular)
     }
 }
 
@@ -842,19 +811,12 @@ private struct ProviderDetailPane: View {
                 // Back breadcrumb + header
                 VStack(alignment: .leading, spacing: 14) {
                     Button(action: onBack) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text("Providers")
-                                .font(.system(size: 12.5, weight: .medium))
-                        }
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
-                        .contentShape(Capsule())
+                        Label("Providers", systemImage: "chevron.left")
+                            .font(.system(size: 12.5, weight: .medium))
                     }
-                    .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.small)
 
                     HStack(spacing: 12) {
                         ProviderLogoView(provider: provider, size: 22)
@@ -1015,36 +977,33 @@ private struct ProviderDetailPane: View {
 
                         Spacer()
 
-                        Button {
-                            verifyAndFetchModels()
-                        } label: {
-                            HStack(spacing: 6) {
-                                if isTesting {
-                                    ProgressView().controlSize(.mini)
+                        GlassEffectContainer(spacing: 8) {
+                            HStack(spacing: 8) {
+                                Button {
+                                    verifyAndFetchModels()
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if isTesting {
+                                            ProgressView().controlSize(.mini)
+                                        }
+                                        Text(isTesting ? "Verifying…" : "Verify & fetch models")
+                                            .font(.system(size: 12.5, weight: .medium))
+                                    }
                                 }
-                                Text(isTesting ? "Verifying…" : "Verify & fetch models")
-                                    .font(.system(size: 12.5, weight: .medium))
-                            }
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 6)
-                            .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .glassEffect(.regular.interactive(), in: Capsule())
-                        .disabled(isTesting)
+                                .buttonStyle(.glass)
+                                .buttonBorderShape(.capsule)
+                                .disabled(isTesting)
 
-                        Button {
-                            saveCredentials()
-                        } label: {
-                            Text("Save")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 15)
-                                .padding(.vertical, 6)
-                                .contentShape(Capsule())
+                                Button {
+                                    saveCredentials()
+                                } label: {
+                                    Text("Save")
+                                        .font(.system(size: 12.5, weight: .medium))
+                                }
+                                .buttonStyle(.glassProminent)
+                                .buttonBorderShape(.capsule)
+                            }
                         }
-                        .buttonStyle(.plain)
-                        .glassEffect(.regular.tint(.accentColor).interactive(), in: Capsule())
                     }
                     .padding(.top, 12)
                 }
@@ -1248,12 +1207,11 @@ private struct AddCustomProviderSheet: View {
                 Button { dismiss() } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 26)
-                        .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: Circle())
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .controlSize(.small)
+                .accessibilityLabel("Close")
             }
 
             Divider().opacity(0.5)
@@ -1303,35 +1261,35 @@ private struct AddCustomProviderSheet: View {
 
             HStack {
                 Spacer()
-                SettingsActionPillButton(title: "Cancel") { dismiss() }
+                GlassEffectContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        SettingsActionPillButton(title: "Cancel") { dismiss() }
 
-                Button {
-                    let created = CustomProvider(
-                        name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-                        kind: .custom,
-                        baseURL: baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
-                        modelIdentifier: modelID.trimmingCharacters(in: .whitespacesAndNewlines),
-                        isEnabled: true
-                    )
-                    if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        KeychainService.save(apiKey: apiKey, for: created.keychainAccount)
+                        Button {
+                            let created = CustomProvider(
+                                name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                                kind: .custom,
+                                baseURL: baseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                                modelIdentifier: modelID.trimmingCharacters(in: .whitespacesAndNewlines),
+                                isEnabled: true
+                            )
+                            if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                KeychainService.save(apiKey: apiKey, for: created.keychainAccount)
+                            }
+                            onAdd(created)
+                            dismiss()
+                        } label: {
+                            Text("Add provider")
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .buttonStyle(.glassProminent)
+                        .buttonBorderShape(.capsule)
+                        .disabled(
+                            name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                            baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        )
                     }
-                    onAdd(created)
-                    dismiss()
-                } label: {
-                    Text("Add provider")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 15)
-                        .padding(.vertical, 6)
-                        .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
-                .glassEffect(.regular.tint(.accentColor).interactive(), in: Capsule())
-                .disabled(
-                    name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                    baseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                )
             }
         }
         .padding(22)
@@ -1436,7 +1394,7 @@ private struct GeneralSettingsPane: View {
                                     .font(.system(size: 13.5, weight: .medium))
                                 SettingsInlineBadge(text: "Default")
                             }
-                            Text("Messages go straight to the selected model with zero hidden system prompt. Tools stay off until you toggle them on in the composer.")
+                            Text("Messages go straight to the selected model with zero hidden system prompt. Native tools activate automatically when needed.")
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(.secondary)
                         }
@@ -1749,6 +1707,7 @@ private struct CoreAISettingsPane: View {
     @State private var specializingIDs: Set<UUID> = []
     @State private var statusMessage: String? = nil
     @State private var statusIsError: Bool = false
+    @State private var isCoreAIImporterPresented: Bool = false
 
     private var architectureName: String {
         CoreAIRuntimeService.deviceArchitectureName
@@ -1794,7 +1753,7 @@ private struct CoreAISettingsPane: View {
                         title: "On-device models",
                         trailing: AnyView(
                             SettingsActionPillButton(title: "Import .aimodel…") {
-                                importCoreAIModel()
+                                isCoreAIImporterPresented = true
                             }
                         )
                     )
@@ -1876,6 +1835,13 @@ private struct CoreAISettingsPane: View {
             .padding(.vertical, 22)
         }
         .scrollEdgeEffectStyle(.soft, for: .vertical)
+        .fileImporter(
+            isPresented: $isCoreAIImporterPresented,
+            allowedContentTypes: [.package, .folder, .item],
+            allowsMultipleSelection: false
+        ) { result in
+            handleCoreAIImport(result)
+        }
     }
 
     private func coreAIModelRow(_ record: LocalCoreAIModel) -> some View {
@@ -1954,16 +1920,19 @@ private struct CoreAISettingsPane: View {
         .padding(.vertical, 12)
     }
 
-    private func importCoreAIModel() {
-        let panel = NSOpenPanel()
-        panel.title = "Import Core AI Model"
-        panel.message = "Select a .aimodel or compiled .aimodelc package."
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = true
-        panel.treatsFilePackagesAsDirectories = false
+    private func handleCoreAIImport(_ result: Result<[URL], Error>) {
+        guard case .success(let urls) = result, let url = urls.first else {
+            if case .failure(let error) = result {
+                statusIsError = true
+                statusMessage = error.localizedDescription
+            }
+            return
+        }
 
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess { url.stopAccessingSecurityScopedResource() }
+        }
 
         let ext = url.pathExtension.lowercased()
         guard ext == "aimodel" || ext == "aimodelc" else {

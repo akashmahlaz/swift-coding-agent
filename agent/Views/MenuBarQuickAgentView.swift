@@ -33,25 +33,18 @@ struct MenuBarQuickAgentView: View {
             }
 
             HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    TextField("Quick prompt…", text: $quickPrompt)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13))
-                        .onSubmit(runQuickPrompt)
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 34)
-                .glassEffect(.regular.interactive(), in: Capsule())
+                TextField("Quick prompt…", text: $quickPrompt)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 13))
+                    .onSubmit(runQuickPrompt)
 
                 Button(action: runQuickPrompt) {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(canSend ? .white : .secondary)
-                        .frame(width: 32, height: 32)
-                        .contentShape(Circle())
+                        .frame(width: 22, height: 22)
                 }
-                .buttonStyle(.plain)
-                .glassEffect(canSend ? .regular.tint(.accentColor).interactive() : .regular, in: Circle())
+                .buttonStyle(.glassProminent)
+                .buttonBorderShape(.circle)
                 .disabled(!canSend)
             }
 

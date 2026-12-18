@@ -523,6 +523,8 @@ nonisolated enum DocumentAttachmentCodec {
 
 @Model
 final class AgentThread {
+    #Index<AgentThread>([\.id], [\.updatedAt], [\.isPinned, \.updatedAt])
+
     var id: UUID = UUID()
     var title: String = "New Conversation"
     var createdAt: Date = Date()
@@ -562,6 +564,8 @@ final class AgentThread {
 
 @Model
 final class AgentMessage {
+    #Index<AgentMessage>([\.id], [\.createdAt])
+
     var id: UUID
     var roleRawValue: String
     var content: String
@@ -633,6 +637,8 @@ final class AgentMessage {
 
 @Model
 final class ToolExecutionEvent {
+    #Index<ToolExecutionEvent>([\.createdAt])
+
     var id: UUID
     var toolName: String
     var summary: String

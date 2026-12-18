@@ -95,7 +95,38 @@ nonisolated final class ThreadProfileState: Sendable {
     }
 }
 
-// MARK: - Official macOS 27 DynamicProfile (Zero Hidden System Prompt + Opt-In Tools)
+// MARK: - Official macOS 27 SessionPropertyKeys (Per-Turn Tool Loop Guard)
+
+private nonisolated enum LastToolSignatureKey: SessionPropertyKey {
+    static let defaultValue: String = ""
+}
+
+private nonisolated enum TurnToolCallCountKey: SessionPropertyKey {
+    static let defaultValue: Int = 0
+}
+
+private nonisolated enum RepeatedToolLoopDetectedKey: SessionPropertyKey {
+    static let defaultValue: Bool = false
+}
+
+extension SessionPropertyValues {
+    nonisolated var lastToolSignature: String {
+        get { self[LastToolSignatureKey.self] }
+        set { self[LastToolSignatureKey.self] = newValue }
+    }
+
+    nonisolated var turnToolCallCount: Int {
+        get { self[TurnToolCallCountKey.self] }
+        set { self[TurnToolCallCountKey.self] = newValue }
+    }
+
+    nonisolated var repeatedToolLoopDetected: Bool {
+        get { self[RepeatedToolLoopDetectedKey.self] }
+        set { self[RepeatedToolLoopDetectedKey.self] = newValue }
+    }
+}
+
+// MARK: - Official macOS 27 DynamicProfile (Zero Hidden System Prompt + Native Tool Loop Guard)
 
 /// Declarative macOS 27 `LanguageModelSession.DynamicProfile` that keeps ONE single live
 /// `LanguageModelSession` per conversation thread while dynamically switching between:
@@ -104,21 +135,25 @@ nonisolated final class ThreadProfileState: Sendable {
 /// - Local Core AI (`.aimodel` / `.aimodelc`)
 /// - Any of the 200+ connected cloud or local providers (`ExternalLanguageModel`)
 ///
-/// Preserves 100% direct pass-through (`Profile {}`) with zero hidden system prompts.
-/// When the user opts into Tools, binds `AgentToolRegistry.defaultTools` natively via
-/// `DynamicInstructionsBuilder` with live `.onReasoning`, `.onToolCall`, and `.onToolOutput` telemetry.
+/// Uses official macOS 27 `@SessionProperty` + `.onToolCall` + `.toolCallingMode(...)` to break
+/// repeated tool-call loops natively across all model backends, and `.transcriptErrorHandlingPolicy(.preserveTranscript)`
+/// to keep completed steps intact if an error occurs mid-turn.
 nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
     static let onDeviceHistoryWindowLimit = 12
+    static let maxToolCallsPerTurn = 8
 
     let state: ThreadProfileState
     let onEvent: @Sendable (SessionLifecycleEvent) -> Void
+
+    private let repeatedToolLoopDetected = LanguageModelSession.SessionProperty(\.repeatedToolLoopDetected)
 
     var body: some LanguageModelSession.DynamicProfile {
         let activeTools: [any FoundationModels.Tool] = state.toolsEnabled
             ? AgentToolRegistry.defaultTools
             : []
 
-        let toolMode: GenerationOptions.ToolCallingMode = activeTools.isEmpty ? .disallowed : .allowed
+        let toolMode: GenerationOptions.ToolCallingMode =
+            (activeTools.isEmpty || repeatedToolLoopDetected.wrappedValue) ? .disallowed : .allowed
 
         switch state.currentRoute {
         case .onDevice:
@@ -180,6 +215,10 @@ nonisolated struct AgentLifecycleModifier: LanguageModelSession.DynamicProfileMo
     let profileLabel: String
     let onEvent: @Sendable (SessionLifecycleEvent) -> Void
 
+    private let lastToolSignature = LanguageModelSession.SessionProperty(\.lastToolSignature)
+    private let turnToolCallCount = LanguageModelSession.SessionProperty(\.turnToolCallCount)
+    private let repeatedToolLoopDetected = LanguageModelSession.SessionProperty(\.repeatedToolLoopDetected)
+
     func body(content: Content) -> some LanguageModelSession.DynamicProfile {
         let label = profileLabel
         let emit = onEvent
@@ -191,6 +230,9 @@ nonisolated struct AgentLifecycleModifier: LanguageModelSession.DynamicProfileMo
                 emit(.profileActivated(label: label))
             }
             .onPrompt { _ in
+                lastToolSignature.wrappedValue = ""
+                turnToolCallCount.wrappedValue = 0
+                repeatedToolLoopDetected.wrappedValue = false
                 emit(.promptStarted(label: label))
             }
             .onReasoning { reasoning in
@@ -203,6 +245,13 @@ nonisolated struct AgentLifecycleModifier: LanguageModelSession.DynamicProfileMo
                 emit(.responseCompleted(label: label))
             }
             .onToolCall { toolCall in
+                let signature = "\(toolCall.toolName)::\(toolCall.arguments.jsonString)"
+                turnToolCallCount.wrappedValue += 1
+                if signature == lastToolSignature.wrappedValue || turnToolCallCount.wrappedValue >= AgentDynamicProfile.maxToolCallsPerTurn {
+                    repeatedToolLoopDetected.wrappedValue = true
+                }
+                lastToolSignature.wrappedValue = signature
+
                 emit(
                     .toolCallStarted(
                         id: toolCall.id,

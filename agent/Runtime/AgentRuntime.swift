@@ -3,10 +3,12 @@
 //  agent
 //
 
+import AppKit
 import CoreGraphics
 import Foundation
 import FoundationModels
 import Observation
+import QuartzCore
 import Security
 import SwiftData
 
@@ -43,8 +45,7 @@ final class AgentRuntime {
         }
     }
 
-    // Centered Settings Modal Sheet state
-    var isSettingsPresented: Bool = false
+    // Active tab for native macOS Settings scene
     var settingsSelectedTab: String = "providers"
 
     // Deep-link & AppIntents navigation triggers
@@ -60,7 +61,8 @@ final class AgentRuntime {
     }
 
     private var activeTask: Task<Void, Never>?
-    private var smootherTask: Task<Void, Never>?
+    private var displayLinkDriver: DisplayLinkDriver?
+    private var smootherDrainContinuation: CheckedContinuation<Void, Never>?
     private var liveSessions: [UUID: LiveThreadSession] = [:]
     private var activeAssistantMessage: AgentMessage?
     private var activeToolEventsByCallID: [String: ToolExecutionEvent] = [:]
@@ -91,9 +93,8 @@ final class AgentRuntime {
         AgentToolApprovalBridge.shared.configure(runtime: self)
     }
 
-    func openSettings(tab: String = "providers") {
+    func selectSettingsTab(_ tab: String) {
         settingsSelectedTab = tab
-        isSettingsPresented = true
     }
 
     func requestOpenThread(id: UUID) {
@@ -170,8 +171,7 @@ final class AgentRuntime {
     func stopGenerating() {
         activeTask?.cancel()
         activeTask = nil
-        smootherTask?.cancel()
-        smootherTask = nil
+        stopSmootherLoop()
         isGenerating = false
         activeStatusText = ""
         ExecutionTraceBus.shared.setObserver(nil)
@@ -197,6 +197,37 @@ final class AgentRuntime {
         if let route = resolveModelRoute(for: selectedModelID, in: modelContext) {
             live.profileState.updateRoute(route)
             activeProfileLabel = route.displayLabel
+            prewarmIfLocal(session: live.session, route: route)
+        }
+    }
+
+    /// Prewarms Apple's official `LanguageModelSession` KV cache & model resources ahead of user input
+    /// for local On-Device and Core AI routes to eliminate cold-start TTFT.
+    func prewarmSession(for thread: AgentThread, modelContext: ModelContext) {
+        guard !isGenerating else { return }
+        guard let route = resolveModelRoute(for: thread.selectedModelID, in: modelContext) else { return }
+        switch route {
+        case .onDevice:
+            guard isOnDeviceModelAvailable else { return }
+        case .coreAI:
+            break
+        case .privateCloud, .external:
+            return
+        }
+        let initialHistory = liveSessions[thread.id] == nil
+            ? buildHistoryEntries(from: thread.sortedMessages)
+            : []
+        let session = dynamicSession(for: thread.id, route: route, initialHistory: initialHistory)
+        prewarmIfLocal(session: session, route: route)
+    }
+
+    private func prewarmIfLocal(session: LanguageModelSession, route: ActiveModelRoute) {
+        guard !session.isResponding else { return }
+        switch route {
+        case .onDevice where isOnDeviceModelAvailable, .coreAI:
+            session.prewarm()
+        default:
+            break
         }
     }
 
@@ -318,20 +349,42 @@ final class AgentRuntime {
         msg.executionTrace = trace
     }
 
-    /// MUVX-style 60fps adaptive typewriter smoother (`TypewriterBuffer` equivalent for SwiftUI).
-    /// Smooths bursty SSE chunks (e.g. 50–300 char provider frames) into fluid character-by-character
-    /// streaming in-memory with zero SwiftData JSON thrashing per token.
+    /// Native display-refresh-synced adaptive smoother (`CADisplayLink`, 60Hz/120Hz ProMotion).
+    /// Smooths bursty SSE chunks in-memory with zero SwiftData JSON thrashing per token.
     private func startSmootherLoop() {
-        smootherTask?.cancel()
-        smootherTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                guard let self else { break }
-                let caughtUp = self.advanceSmootherFrame()
-                if caughtUp && self.streamFinishedReceiving {
-                    break
-                }
-                try? await Task.sleep(for: .milliseconds(16))
+        stopSmootherLoop()
+        let driver = DisplayLinkDriver { [weak self] in
+            guard let self else { return }
+            let caughtUp = self.advanceSmootherFrame()
+            if caughtUp && self.streamFinishedReceiving {
+                self.stopSmootherLoop()
             }
+        }
+        if driver.start() {
+            displayLinkDriver = driver
+        }
+    }
+
+    private func stopSmootherLoop() {
+        displayLinkDriver?.stop()
+        displayLinkDriver = nil
+        if let continuation = smootherDrainContinuation {
+            smootherDrainContinuation = nil
+            continuation.resume()
+        }
+    }
+
+    private func awaitSmootherDrain() async {
+        guard displayLinkDriver != nil else {
+            while !advanceSmootherFrame() {}
+            return
+        }
+        if advanceSmootherFrame() {
+            stopSmootherLoop()
+            return
+        }
+        await withCheckedContinuation { continuation in
+            smootherDrainContinuation = continuation
         }
     }
 
@@ -535,8 +588,7 @@ final class AgentRuntime {
         activeTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.smootherTask?.cancel()
-                self.smootherTask = nil
+                self.stopSmootherLoop()
                 let totalMs = max(1, Int((Date().timeIntervalSince(startTime) * 1000).rounded()))
                 if var finalTrace = self.activeTrace {
                     finalTrace.totalDurationMs = totalMs
@@ -642,6 +694,12 @@ final class AgentRuntime {
                     initialHistory: priorHistory
                 )
 
+                // Official FoundationModels guard: never invoke streamResponse concurrently.
+                guard !session.isResponding else {
+                    assistantMessage.content = "This conversation is still finishing the previous response."
+                    return
+                }
+
                 let stream: LanguageModelSession.ResponseStream<String>
                 if imagePayloads.isEmpty {
                     stream = session.streamResponse(to: composedPromptText)
@@ -731,11 +789,9 @@ final class AgentRuntime {
                     }
                 }
 
-                // Let the 60fps smoother finish gliding any remaining buffered burst cleanly
+                // Let the display-synced smoother finish gliding any remaining buffered burst cleanly
                 self.streamFinishedReceiving = true
-                if let drainTask = self.smootherTask {
-                    await drainTask.value
-                }
+                await self.awaitSmootherDrain()
             } catch is CancellationError {
                 if assistantMessage.content.isEmpty {
                     assistantMessage.content = "Generation stopped."
@@ -1008,9 +1064,11 @@ final class AgentRuntime {
         guard selectedModelID.hasPrefix("coreai.") else { return nil }
         let uuidPart = String(selectedModelID.dropFirst(7))
         guard let targetID = UUID(uuidString: uuidPart) else { return nil }
-        let descriptor = FetchDescriptor<LocalCoreAIModel>()
-        guard let all = try? modelContext.fetch(descriptor) else { return nil }
-        return all.first(where: { $0.id == targetID })
+        var descriptor = FetchDescriptor<LocalCoreAIModel>(
+            predicate: #Predicate<LocalCoreAIModel> { $0.id == targetID }
+        )
+        descriptor.fetchLimit = 1
+        return (try? modelContext.fetch(descriptor))?.first
     }
 
     private func buildHistoryEntries(from messages: [AgentMessage]) -> [Transcript.Entry] {
@@ -1058,14 +1116,49 @@ final class AgentRuntime {
         let parts = remainder.components(separatedBy: "::")
         guard let uuidPart = parts.first, let targetID = UUID(uuidString: uuidPart) else { return nil }
 
-        let descriptor = FetchDescriptor<CustomProvider>()
-        guard let all = try? modelContext.fetch(descriptor),
-              let provider = all.first(where: { $0.id == targetID }) else {
+        var descriptor = FetchDescriptor<CustomProvider>(
+            predicate: #Predicate<CustomProvider> { $0.id == targetID }
+        )
+        descriptor.fetchLimit = 1
+        guard let provider = (try? modelContext.fetch(descriptor))?.first else {
             return nil
         }
 
         let explicitModel = parts.count > 1 ? parts[1] : provider.modelIdentifier
         let finalModel = explicitModel.isEmpty ? provider.modelIdentifier : explicitModel
         return (provider, finalModel)
+    }
+}
+
+// MARK: - Native Display-Refresh-Synced CADisplayLink Driver (60Hz / 120Hz ProMotion)
+
+@MainActor
+private final class DisplayLinkDriver: NSObject {
+    private var displayLink: CADisplayLink?
+    private let onFrame: @MainActor () -> Void
+
+    init(onFrame: @escaping @MainActor () -> Void) {
+        self.onFrame = onFrame
+        super.init()
+    }
+
+    @discardableResult
+    func start() -> Bool {
+        stop()
+        let link = NSApp.keyWindow?.displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+            ?? NSScreen.main?.displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+        guard let link else { return false }
+        link.add(to: .main, forMode: .common)
+        self.displayLink = link
+        return true
+    }
+
+    func stop() {
+        displayLink?.invalidate()
+        displayLink = nil
+    }
+
+    @objc private func handleDisplayLink(_ sender: CADisplayLink) {
+        onFrame()
     }
 }

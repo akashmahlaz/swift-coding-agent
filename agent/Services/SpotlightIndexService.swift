@@ -258,11 +258,14 @@ extension SpotlightIndexService: CSSearchableIndexDelegate {
             let targetIDs = Set(identifiers.compactMap { Self.threadID(from: $0) })
             guard !targetIDs.isEmpty else { return }
 
+            let targetIDList = Array(targetIDs)
             let context = ModelContext(container)
-            let descriptor = FetchDescriptor<AgentThread>()
+            let descriptor = FetchDescriptor<AgentThread>(
+                predicate: #Predicate<AgentThread> { targetIDList.contains($0.id) }
+            )
             guard let threads = try? context.fetch(descriptor) else { return }
 
-            let matchedThreads = threads.filter { targetIDs.contains($0.id) && !$0.messages.isEmpty }
+            let matchedThreads = threads.filter { !$0.messages.isEmpty }
             let existingIDs = Set(matchedThreads.map { Self.itemIdentifier(for: $0.id) })
             let staleIdentifiers = identifiers.filter { !existingIDs.contains($0) }
 

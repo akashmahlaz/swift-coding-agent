@@ -79,12 +79,12 @@ struct agentApp: App {
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
             }
-            CommandGroup(replacing: .appSettings) {
-                Button("Settings…") {
-                    runtime.openSettings(tab: "general")
-                }
-                .keyboardShortcut(",", modifiers: .command)
-            }
+        }
+
+        Settings {
+            SettingsView()
+                .environment(runtime)
+                .modelContainer(sharedModelContainer)
         }
 
         MenuBarExtra("Agent", systemImage: "apple.logo") {
