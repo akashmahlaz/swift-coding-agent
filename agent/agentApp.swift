@@ -5,6 +5,7 @@
 
 import AppIntents
 import Foundation
+import os
 import SwiftData
 import SwiftUI
 
@@ -22,15 +23,21 @@ struct agentApp: App {
         ])
         let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
 
+        let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "agent", category: "SwiftData")
         do {
             return try ModelContainer(for: schema, configurations: [modelConfiguration])
         } catch {
-            // Dev schema changed — remove stale local store and recreate cleanly
+            logger.error("Primary ModelContainer open failed: \(error.localizedDescription, privacy: .public)")
+            // Never silently delete user data: archive the incompatible store to a timestamped backup
+            // before recreating a clean store.
             let storeURL = modelConfiguration.url
             let fm = FileManager.default
+            let stamp = Int(Date().timeIntervalSince1970)
             for suffix in ["", "-shm", "-wal"] {
-                let target = URL(fileURLWithPath: storeURL.path + suffix)
-                try? fm.removeItem(at: target)
+                let source = URL(fileURLWithPath: storeURL.path + suffix)
+                guard fm.fileExists(atPath: source.path) else { continue }
+                let backup = URL(fileURLWithPath: storeURL.path + ".backup-\(stamp)" + suffix)
+                try? fm.moveItem(at: source, to: backup)
             }
             if let recreated = try? ModelContainer(for: schema, configurations: [modelConfiguration]) {
                 return recreated

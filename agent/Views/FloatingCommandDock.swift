@@ -24,7 +24,7 @@ struct FloatingCommandDock: View {
     @State private var isHoveringAttach: Bool = false
     @State private var isHoveringMic: Bool = false
     @State private var hoveredAttachmentID: UUID?
-    @State private var voiceInput = VoiceInputService()
+    @State private var voiceInput: VoiceInputService? = nil
     @State private var isFileImporterPresented: Bool = false
     @State private var activeImportTypes: [UTType] = DocumentAttachmentCodec.supportedContentTypes
 
@@ -80,7 +80,7 @@ struct FloatingCommandDock: View {
             .focused($isComposerFocused)
             .onSubmit {
                 if canSend {
-                    voiceInput.stop()
+                    voiceInput?.stop()
                     onSend()
                 }
             }
@@ -101,7 +101,7 @@ struct FloatingCommandDock: View {
                     }
                     .padding(.leading, 2)
                     .transition(.opacity)
-                } else if case .recording = voiceInput.state {
+                } else if case .recording = voiceInput?.state {
                     HStack(spacing: 6) {
                         Circle()
                             .fill(Color.red)
@@ -112,7 +112,7 @@ struct FloatingCommandDock: View {
                     }
                     .padding(.leading, 2)
                     .transition(.opacity)
-                } else if case .preparing(let status) = voiceInput.state {
+                } else if case .preparing(let status) = voiceInput?.state {
                     HStack(spacing: 6) {
                         ProgressView()
                             .controlSize(.mini)
@@ -122,7 +122,7 @@ struct FloatingCommandDock: View {
                     }
                     .padding(.leading, 2)
                     .transition(.opacity)
-                } else if case .error(let message) = voiceInput.state {
+                } else if case .error(let message) = voiceInput?.state {
                     Text(message)
                         .font(.system(size: 11.5, weight: .regular))
                         .foregroundStyle(Color.red.opacity(0.85))
@@ -175,7 +175,7 @@ struct FloatingCommandDock: View {
             }
         }
         .onDisappear {
-            voiceInput.stop()
+            voiceInput?.stop()
         }
     }
 
@@ -392,14 +392,15 @@ struct FloatingCommandDock: View {
     // MARK: - Native macOS 27 Voice Input Button (SpeechAnalyzer)
 
     private var voiceInputButton: some View {
-        let isRecording = voiceInput.state.isRecording
+        let isRecording = voiceInput?.state.isRecording == true
         let isPreparing: Bool = {
-            if case .preparing = voiceInput.state { return true }
+            if case .preparing = voiceInput?.state { return true }
             return false
         }()
 
         return Button {
-            voiceInput.toggle(existingText: draftText) { updatedText in
+            let service = voiceInput ?? { let s = VoiceInputService(); voiceInput = s; return s }()
+            service.toggle(existingText: draftText) { updatedText in
                 draftText = updatedText
             }
         } label: {
@@ -455,7 +456,7 @@ struct FloatingCommandDock: View {
             .help("Stop generating")
         } else if canSend {
             Button {
-                voiceInput.stop()
+                voiceInput?.stop()
                 onSend()
             } label: {
                 Image(systemName: "arrow.up")

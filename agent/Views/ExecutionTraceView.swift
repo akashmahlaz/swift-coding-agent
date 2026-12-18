@@ -52,9 +52,10 @@ struct ShimmerLabel: View {
     var font: Font = .system(size: 13, weight: .regular)
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.appearsActive) private var appearsActive
 
     var body: some View {
-        if isActive && !reduceMotion {
+        if isActive && !reduceMotion && appearsActive {
             TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
                 let period = 1.9
                 let phase = context.date.timeIntervalSinceReferenceDate

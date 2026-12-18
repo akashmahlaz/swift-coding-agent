@@ -132,6 +132,7 @@ final class VoiceInputService {
     func stop() {
         startTask?.cancel()
         startTask = nil
+        onTextUpdate = nil
 
         let activePipeline = capturePipeline
         capturePipeline = nil
@@ -160,6 +161,7 @@ final class VoiceInputService {
     }
 
     private func cleanup() {
+        onTextUpdate = nil
         capturePipeline?.stop()
         capturePipeline = nil
         if let activeAnalyzer = analyzer {
@@ -255,11 +257,10 @@ private nonisolated final class AudioCapturePipeline: @unchecked Sendable {
         let converter = self.converter
         let continuation = self.continuation
 
-        try inputNode.__installTap(
+        inputNode.installTap(
             onBus: 0,
             bufferSize: 4096,
-            format: hardwareFormat,
-            error: ()
+            format: hardwareFormat
         ) { buffer, time in
             if let inputs = try? converter.convert(buffer, at: time) {
                 for input in inputs {

@@ -137,7 +137,7 @@ private struct QuickAskPanelView: View {
 
     @State private var promptText: String = ""
     @State private var activeThread: AgentThread?
-    @State private var voiceInput = VoiceInputService()
+    @State private var voiceInput: VoiceInputService? = nil
     @State private var copied: Bool = false
     @FocusState private var isPromptFocused: Bool
 
@@ -165,25 +165,27 @@ private struct QuickAskPanelView: View {
                         if canSend { submitQuickPrompt() }
                     }
                     .onExitCommand {
-                        voiceInput.stop()
+                        voiceInput?.stop()
                         onDismiss()
                     }
 
                 // Voice dictation button
+                let isRecording = voiceInput?.state.isRecording == true
                 Button {
-                    voiceInput.toggle(existingText: promptText) { updated in
+                    let service = voiceInput ?? { let s = VoiceInputService(); voiceInput = s; return s }()
+                    service.toggle(existingText: promptText) { updated in
                         promptText = updated
                     }
                 } label: {
-                    Image(systemName: voiceInput.state.isRecording ? "stop.circle.fill" : "mic")
+                    Image(systemName: isRecording ? "stop.circle.fill" : "mic")
                         .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(voiceInput.state.isRecording ? Color.red : .secondary)
-                        .symbolEffect(.pulse, isActive: voiceInput.state.isRecording)
+                        .foregroundStyle(isRecording ? Color.red : .secondary)
+                        .symbolEffect(.pulse, isActive: isRecording)
                         .frame(width: 28, height: 28)
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .help(voiceInput.state.isRecording ? "Stop dictation" : "Dictate")
+                .help(isRecording ? "Stop dictation" : "Dictate")
 
                 if runtime.isGenerating {
                     Button {
@@ -214,11 +216,12 @@ private struct QuickAskPanelView: View {
 
             // Streaming answer drawer (expands smoothly once a prompt is sent)
             if let reply = latestAssistantMessage {
+                let liveContent = runtime.effectiveContent(for: reply)
                 Divider().opacity(0.45)
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
-                        if reply.content.isEmpty && reply.isStreaming {
+                        if liveContent.isEmpty && reply.isStreaming {
                             HStack(spacing: 8) {
                                 ProgressView()
                                     .controlSize(.small)
@@ -227,7 +230,7 @@ private struct QuickAskPanelView: View {
                                     .foregroundStyle(.secondary)
                             }
                         } else {
-                            RichMarkdownView(text: reply.content)
+                            RichMarkdownView(text: liveContent, isStreaming: reply.isStreaming)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -247,10 +250,10 @@ private struct QuickAskPanelView: View {
 
                     Spacer()
 
-                    if !reply.content.isEmpty {
+                    if !liveContent.isEmpty {
                         Button {
                             NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(reply.content, forType: .string)
+                            NSPasteboard.general.setString(liveContent, forType: .string)
                             withAnimation(.snappy) { copied = true }
                             Task { @MainActor in
                                 try? await Task.sleep(for: .seconds(1.5))
@@ -266,7 +269,7 @@ private struct QuickAskPanelView: View {
 
                     if let thread = activeThread {
                         Button {
-                            voiceInput.stop()
+                            voiceInput?.stop()
                             onContinueInMainWindow(thread.id)
                         } label: {
                             Label("Open in Main Window", systemImage: "arrow.up.forward.square")
@@ -297,14 +300,14 @@ private struct QuickAskPanelView: View {
             isPromptFocused = true
         }
         .onDisappear {
-            voiceInput.stop()
+            voiceInput?.stop()
         }
     }
 
     private func submitQuickPrompt() {
         let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        voiceInput.stop()
+        voiceInput?.stop()
 
         let thread: AgentThread
         if let existing = activeThread {

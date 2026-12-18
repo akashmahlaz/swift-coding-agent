@@ -129,7 +129,7 @@ struct ContentView: View {
         } detail: {
             ZStack {
                 if let thread = activeThread {
-                    let isEmpty = thread.sortedMessages.isEmpty
+                    let isEmpty = thread.messages.isEmpty
 
                     // Native macOS 27 semantic canvas (underPageBackgroundColor gives real optical
                     // contrast behind Liquid Glass in both Light & Dark mode, with zero custom hex).
@@ -225,7 +225,7 @@ struct ContentView: View {
                 .padding(.leading, columnVisibility == .detailOnly ? 78 : 14)
                 .animation(.snappy(duration: 0.25), value: columnVisibility)
             }
-            .animation(.spring(response: 0.45, dampingFraction: 0.88), value: activeThread?.sortedMessages.isEmpty ?? true)
+            .animation(.spring(response: 0.45, dampingFraction: 0.88), value: activeThread?.messages.isEmpty ?? true)
             .navigationTitle("")
             .toolbar(removing: .title)
             .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)

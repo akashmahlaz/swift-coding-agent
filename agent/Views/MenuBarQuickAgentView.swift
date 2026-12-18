@@ -12,10 +12,18 @@ struct MenuBarQuickAgentView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.openWindow) private var openWindow
     @Environment(AgentRuntime.self) private var runtime
-    @Query(sort: \AgentThread.updatedAt, order: .reverse) private var threads: [AgentThread]
+    @Query private var latestThreads: [AgentThread]
     @AppStorage("defaultNewThreadModelID") private var defaultModelID: String = "apple.on_device"
 
     @State private var quickPrompt: String = ""
+
+    init() {
+        var descriptor = FetchDescriptor<AgentThread>(
+            sortBy: [SortDescriptor(\AgentThread.updatedAt, order: .reverse)]
+        )
+        descriptor.fetchLimit = 1
+        _latestThreads = Query(descriptor)
+    }
 
     private var canSend: Bool {
         !quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !runtime.isGenerating
@@ -53,7 +61,7 @@ struct MenuBarQuickAgentView: View {
                 }
             }
 
-            if let latest = threads.first {
+            if let latest = latestThreads.first {
                 Divider().opacity(0.45)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Latest Thread")
@@ -99,7 +107,7 @@ struct MenuBarQuickAgentView: View {
         guard !trimmed.isEmpty else { return }
 
         let targetThread: AgentThread
-        if let existing = threads.first {
+        if let existing = latestThreads.first {
             targetThread = existing
         } else {
             let created = AgentThread()

@@ -1636,8 +1636,12 @@ private struct AppearanceSettingsPane: View {
 
 private struct PrivacySettingsPane: View {
     @Environment(\.modelContext) private var modelContext
-    @Query private var threads: [AgentThread]
+    @State private var threadCount: Int = 0
     @State private var confirmClearHistory: Bool = false
+
+    private func refreshThreadCount() {
+        threadCount = (try? modelContext.fetchCount(FetchDescriptor<AgentThread>())) ?? 0
+    }
 
     var body: some View {
         ScrollView {
@@ -1666,7 +1670,7 @@ private struct PrivacySettingsPane: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("Conversation history")
                                 .font(.system(size: 13.5, weight: .medium))
-                            Text("\(threads.count) local \(threads.count == 1 ? "conversation" : "conversations") stored on this Mac.")
+                            Text("\(threadCount) local \(threadCount == 1 ? "conversation" : "conversations") stored on this Mac.")
                                 .font(.system(size: 12.5))
                                 .foregroundStyle(.secondary)
                         }
@@ -1684,14 +1688,14 @@ private struct PrivacySettingsPane: View {
             .padding(.vertical, 22)
         }
         .scrollEdgeEffectStyle(.soft, for: .vertical)
+        .onAppear(perform: refreshThreadCount)
         .alert("Clear all conversations?", isPresented: $confirmClearHistory) {
             Button("Cancel", role: .cancel) {}
             Button("Clear All", role: .destructive) {
-                for thread in threads {
-                    modelContext.delete(thread)
-                }
+                try? modelContext.delete(model: AgentThread.self)
                 try? modelContext.save()
                 SpotlightIndexService.shared.removeAll()
+                refreshThreadCount()
             }
         } message: {
             Text("This permanently deletes all local conversation threads from this Mac. Your saved provider API keys in Keychain will not be affected.")
