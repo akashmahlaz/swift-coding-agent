@@ -3,6 +3,7 @@
 //  agent
 //
 
+import AppKit
 import Foundation
 import SwiftData
 import SwiftUI
@@ -12,6 +13,7 @@ struct MenuBarQuickAgentView: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(AgentRuntime.self) private var runtime
     @Query(sort: \AgentThread.updatedAt, order: .reverse) private var threads: [AgentThread]
+    @AppStorage("defaultNewThreadModelID") private var defaultModelID: String = "apple.on_device"
 
     @State private var quickPrompt: String = ""
 
@@ -22,7 +24,7 @@ struct MenuBarQuickAgentView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("Agent", systemImage: "sparkles")
+                Label("Agent", systemImage: "apple.logo")
                     .font(.headline)
                 Spacer()
                 Text(runtime.modelAvailabilityLabel)
@@ -76,6 +78,7 @@ struct MenuBarQuickAgentView: View {
             HStack {
                 Button("Open Main Window") {
                     openWindow(id: "main-agent-window")
+                    NSApp.activate()
                 }
                 .buttonStyle(.glass)
 
@@ -102,12 +105,16 @@ struct MenuBarQuickAgentView: View {
             targetThread = existing
         } else {
             let created = AgentThread()
+            created.selectedModelID = defaultModelID
+            created.profile = (defaultModelID == "apple.private_cloud") ? .privateCloud : .onDevice
             modelContext.insert(created)
             targetThread = created
         }
 
         quickPrompt = ""
+        runtime.requestOpenThread(id: targetThread.id)
         runtime.send(prompt: trimmed, in: targetThread, modelContext: modelContext)
         openWindow(id: "main-agent-window")
+        NSApp.activate()
     }
 }

@@ -1359,6 +1359,7 @@ private struct GeneralSettingsPane: View {
     @AppStorage("defaultNewThreadModelID") private var defaultModelID: String = "apple.on_device"
     @AppStorage(SpotlightIndexService.enabledStorageKey) private var spotlightEnabled: Bool = true
     @Query(sort: \CustomProvider.createdAt, order: .forward) private var providers: [CustomProvider]
+    @Query(sort: \LocalCoreAIModel.createdAt, order: .reverse) private var coreAIModels: [LocalCoreAIModel]
 
     @State private var isRebuildingSpotlight: Bool = false
     @State private var spotlightStatusMessage: String? = nil
@@ -1368,10 +1369,28 @@ private struct GeneralSettingsPane: View {
         if AgentRuntime.hasPrivateCloudEntitlement {
             list.append(SelectableModel.builtInAppleModels[1])
         }
+        for model in coreAIModels {
+            list.append(model.asSelectableModel)
+        }
         for provider in providers where provider.isReadyForUse {
             list.append(contentsOf: provider.activeSelectableModels)
         }
         return list
+    }
+
+    private var validDefaultModelSelection: Binding<String> {
+        let validIDs = Set(availableDefaultModels.map(\.id))
+        return Binding(
+            get: { validIDs.contains(defaultModelID) ? defaultModelID : "apple.on_device" },
+            set: { defaultModelID = $0 }
+        )
+    }
+
+    private func normalizeDefaultModelIfNeeded() {
+        let validIDs = Set(availableDefaultModels.map(\.id))
+        if !validIDs.contains(defaultModelID) {
+            defaultModelID = "apple.on_device"
+        }
     }
 
     var body: some View {
@@ -1392,7 +1411,7 @@ private struct GeneralSettingsPane: View {
 
                         Spacer(minLength: 16)
 
-                        Picker("", selection: $defaultModelID) {
+                        Picker("", selection: validDefaultModelSelection) {
                             ForEach(availableDefaultModels) { model in
                                 Text(model.title).tag(model.id)
                             }
@@ -1491,6 +1510,12 @@ private struct GeneralSettingsPane: View {
             .padding(.vertical, 22)
         }
         .scrollEdgeEffectStyle(.soft, for: .vertical)
+        .onAppear {
+            normalizeDefaultModelIfNeeded()
+        }
+        .onChange(of: availableDefaultModels.map(\.id)) { _, _ in
+            normalizeDefaultModelIfNeeded()
+        }
     }
 }
 

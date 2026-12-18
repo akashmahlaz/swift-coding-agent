@@ -26,6 +26,7 @@ struct ContentView: View {
     @State private var draftAttachments: [DraftAttachment] = []
     @State private var sidebarToggleCount: Int = 0
     @State private var newChatBounceCount: Int = 0
+    @State private var handledNewThreadRequestCount: Int = 0
 
     private var preferredScheme: ColorScheme? {
         switch AppAppearanceMode(rawValue: appearanceRaw) ?? .system {
@@ -212,7 +213,6 @@ struct ContentView: View {
                         .buttonStyle(.plain)
                         .glassEffect(.regular.interactive(), in: Circle())
                         .help("New Conversation (⌘N)")
-                        .keyboardShortcut("n", modifiers: [.command])
                     }
                 }
                 .padding(.top, 12)
@@ -234,8 +234,10 @@ struct ContentView: View {
             ensureInitialThread()
             consumePendingNavigationRequests()
         }
-        .onChange(of: threads.count) { _, _ in
-            if selectedThread == nil {
+        .onChange(of: threads.count) { _, newCount in
+            if newCount == 0 {
+                createNewThread()
+            } else if selectedThread == nil {
                 selectedThread = threads.first
             }
         }
@@ -259,8 +261,10 @@ struct ContentView: View {
                 runtime.pendingSearchQuery = nil
             }
         }
-        .onChange(of: runtime.pendingNewThreadRequestCount) { _, _ in
-            handlePendingNewConversation()
+        .onChange(of: runtime.pendingNewThreadRequestCount) { _, newCount in
+            if newCount > handledNewThreadRequestCount {
+                handlePendingNewConversation()
+            }
         }
         .onContinueUserActivity(CSSearchableItemActionType) { userActivity in
             handleSpotlightItemContinuation(userActivity)
@@ -283,7 +287,7 @@ struct ContentView: View {
             applySidebarSearch(query)
             runtime.pendingSearchQuery = nil
         }
-        if runtime.pendingNewThreadRequestCount > 0 && runtime.pendingNewThreadPrompt != nil {
+        if runtime.pendingNewThreadRequestCount > handledNewThreadRequestCount {
             handlePendingNewConversation()
         }
     }
@@ -316,11 +320,18 @@ struct ContentView: View {
     }
 
     private func handlePendingNewConversation() {
+        handledNewThreadRequestCount = runtime.pendingNewThreadRequestCount
         let prompt = runtime.pendingNewThreadPrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
         runtime.pendingNewThreadPrompt = nil
-        createNewThread()
-        if let prompt, !prompt.isEmpty, let thread = selectedThread {
-            runtime.send(prompt: prompt, in: thread, modelContext: modelContext)
+        if let prompt, !prompt.isEmpty {
+            createNewThread()
+            if let thread = selectedThread {
+                runtime.send(prompt: prompt, in: thread, modelContext: modelContext)
+            }
+        } else if let current = selectedThread, current.messages.isEmpty {
+            newChatBounceCount += 1
+        } else {
+            createNewThread()
         }
         NSApp.activate()
     }
@@ -360,6 +371,7 @@ struct ContentView: View {
         withAnimation(.snappy) {
             let newThread = AgentThread()
             newThread.selectedModelID = defaultModelID
+            newThread.profile = (defaultModelID == "apple.private_cloud") ? .privateCloud : .onDevice
             modelContext.insert(newThread)
             selectedThread = newThread
         }
@@ -370,10 +382,18 @@ struct ContentView: View {
             let deletedID = thread.id
             runtime.resetSession(for: deletedID)
             SpotlightIndexService.shared.remove(threadID: deletedID)
-            if selectedThread?.id == deletedID {
-                selectedThread = threads.first { $0.id != deletedID }
-            }
+            let remaining = threads.filter { $0.id != deletedID }
             modelContext.delete(thread)
+            if remaining.isEmpty {
+                let fresh = AgentThread()
+                fresh.selectedModelID = defaultModelID
+                fresh.profile = (defaultModelID == "apple.private_cloud") ? .privateCloud : .onDevice
+                modelContext.insert(fresh)
+                selectedThread = fresh
+            } else if selectedThread?.id == deletedID {
+                selectedThread = remaining.first
+            }
+            try? modelContext.save()
         }
     }
 }
