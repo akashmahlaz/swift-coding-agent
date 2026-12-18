@@ -133,7 +133,7 @@ nonisolated struct StoredAttachment: Identifiable, Codable, Hashable, Sendable {
 
     var nsImage: NSImage? {
         guard !imageData.isEmpty else { return nil }
-        return NSImage(data: imageData)
+        return AttachmentImageCache.image(for: id, data: imageData)
     }
 
     var symbolName: String {
@@ -212,7 +212,7 @@ nonisolated struct DraftAttachment: Identifiable, Equatable, Sendable {
 
     var nsImage: NSImage? {
         guard !imageData.isEmpty else { return nil }
-        return NSImage(data: imageData)
+        return AttachmentImageCache.image(for: id, data: imageData)
     }
 
     var symbolName: String { toStored().symbolName }
@@ -229,6 +229,26 @@ nonisolated struct DraftAttachment: Identifiable, Equatable, Sendable {
             pageCount: pageCount,
             byteCount: byteCount
         )
+    }
+}
+
+/// Auto-evicting `NSCache` for decoded attachment `NSImage` instances so SwiftUI `body` passes
+/// never re-decode JPEG/PNG data on the main thread.
+private nonisolated enum AttachmentImageCache {
+    private nonisolated(unsafe) static let cache: NSCache<NSUUID, NSImage> = {
+        let c = NSCache<NSUUID, NSImage>()
+        c.countLimit = 96
+        return c
+    }()
+
+    static func image(for id: UUID, data: Data) -> NSImage? {
+        let key = id as NSUUID
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
+        guard let decoded = NSImage(data: data) else { return nil }
+        cache.setObject(decoded, forKey: key)
+        return decoded
     }
 }
 

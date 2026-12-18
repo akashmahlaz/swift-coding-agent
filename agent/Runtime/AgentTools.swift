@@ -26,13 +26,23 @@ final class AgentToolApprovalBridge {
 
     func requestApproval(toolName: String, detail: String) async -> Bool {
         guard let runtime else { return false }
-        return await withCheckedContinuation { continuation in
-            runtime.pendingApproval = PendingToolApproval(
-                toolName: toolName,
-                detail: detail
-            ) { [weak runtime] allowed in
-                runtime?.pendingApproval = nil
-                continuation.resume(returning: allowed)
+        final class ResolveState { var didResume = false }
+        let state = ResolveState()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                runtime.pendingApproval = PendingToolApproval(
+                    toolName: toolName,
+                    detail: detail
+                ) { [weak runtime] allowed in
+                    guard !state.didResume else { return }
+                    state.didResume = true
+                    runtime?.pendingApproval = nil
+                    continuation.resume(returning: allowed)
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak runtime] in
+                runtime?.pendingApproval?.resolve(false)
             }
         }
     }
@@ -223,11 +233,9 @@ nonisolated struct GetCurrentDateTimeTool: FoundationModels.Tool {
     @concurrent
     func call(arguments: GeneratedContent) async throws -> String {
         let now = Date()
-        let formatter = DateFormatter()
-        formatter.dateStyle = .full
-        formatter.timeStyle = .long
+        let formatted = now.formatted(date: .complete, time: .complete)
         let tz = TimeZone.current.identifier
-        return "\(formatter.string(from: now)) (Timezone: \(tz))"
+        return "\(formatted) (Timezone: \(tz))"
     }
 }
 
@@ -292,13 +300,20 @@ nonisolated struct SearchWebTool: FoundationModels.Tool {
         let snippet: String
     }
 
+    private static let linkRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let snippetRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)</a>|<div[^>]*class="result__snippet"[^>]*>([\s\S]*?)</div>"#,
+        options: [.caseInsensitive]
+    )
+
     private static func parseDuckDuckGoResults(from html: String, limit: Int) -> [SearchHit] {
         var hits: [SearchHit] = []
-        let linkPattern = #"<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#
-        let snippetPattern = #"<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)</a>|<div[^>]*class="result__snippet"[^>]*>([\s\S]*?)</div>"#
-
-        guard let linkRegex = try? NSRegularExpression(pattern: linkPattern, options: [.caseInsensitive]),
-              let snippetRegex = try? NSRegularExpression(pattern: snippetPattern, options: [.caseInsensitive]) else {
+        guard let linkRegex = Self.linkRegex,
+              let snippetRegex = Self.snippetRegex else {
             return []
         }
 
@@ -418,36 +433,114 @@ nonisolated struct CalculateTool: FoundationModels.Tool {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !raw.isEmpty else { return "Error: expression cannot be empty." }
 
-        let allowed = CharacterSet(charactersIn: "0123456789.+-*/() ")
-        guard raw.unicodeScalars.allSatisfy({ allowed.contains($0) }),
-              Self.hasBalancedParentheses(raw) else {
+        guard let value = Self.evaluate(raw), value.isFinite else {
             return "Error: invalid arithmetic expression. Use balanced parentheses, numbers, and + - * /."
         }
-
-        // Normalize bare integers to floats so `1/2` evaluates to `0.5` instead of integer `0`.
-        let floatNormalized = raw.replacingOccurrences(
-            of: #"(?<![\d.])(\d+)(?![\d.])"#,
-            with: "$1.0",
-            options: .regularExpression
-        )
-        let expr = NSExpression(format: floatNormalized)
-        guard let result = expr.expressionValue(with: nil, context: nil) as? NSNumber,
-              result.doubleValue.isFinite else {
-            return "Error: could not evaluate expression."
-        }
-        return "\(raw) = \(result.doubleValue)"
+        return "\(raw) = \(value)"
     }
 
-    private static func hasBalancedParentheses(_ text: String) -> Bool {
-        var depth = 0
-        for ch in text {
-            if ch == "(" { depth += 1 }
-            else if ch == ")" {
-                depth -= 1
-                if depth < 0 { return false }
+    /// Crash-safe pure-Swift recursive-descent evaluator (replaces NSExpression which throws
+    /// uncaught Objective-C NSInvalidArgumentException on malformed syntax like `1 + * 2`).
+    private static func evaluate(_ input: String) -> Double? {
+        var parser = ArithmeticParser(input)
+        guard let value = parser.parseExpression() else { return nil }
+        parser.skipWhitespace()
+        return parser.isAtEnd ? value : nil
+    }
+
+    private struct ArithmeticParser {
+        private let chars: [Character]
+        private var index: Int = 0
+
+        init(_ input: String) {
+            self.chars = Array(input)
+        }
+
+        var isAtEnd: Bool { index >= chars.count }
+
+        mutating func skipWhitespace() {
+            while index < chars.count, chars[index].isWhitespace {
+                index += 1
             }
         }
-        return depth == 0
+
+        mutating func parseExpression() -> Double? {
+            guard var lhs = parseTerm() else { return nil }
+            while true {
+                skipWhitespace()
+                guard index < chars.count else { break }
+                let op = chars[index]
+                guard op == "+" || op == "-" else { break }
+                index += 1
+                guard let rhs = parseTerm() else { return nil }
+                lhs = (op == "+") ? (lhs + rhs) : (lhs - rhs)
+            }
+            return lhs
+        }
+
+        mutating func parseTerm() -> Double? {
+            guard var lhs = parseUnary() else { return nil }
+            while true {
+                skipWhitespace()
+                guard index < chars.count else { break }
+                let op = chars[index]
+                guard op == "*" || op == "/" else { break }
+                index += 1
+                guard let rhs = parseUnary() else { return nil }
+                if op == "/" {
+                    guard rhs != 0 else { return nil }
+                    lhs /= rhs
+                } else {
+                    lhs *= rhs
+                }
+            }
+            return lhs
+        }
+
+        mutating func parseUnary() -> Double? {
+            skipWhitespace()
+            guard index < chars.count else { return nil }
+            if chars[index] == "+" {
+                index += 1
+                return parseUnary()
+            }
+            if chars[index] == "-" {
+                index += 1
+                guard let val = parseUnary() else { return nil }
+                return -val
+            }
+            return parsePrimary()
+        }
+
+        mutating func parsePrimary() -> Double? {
+            skipWhitespace()
+            guard index < chars.count else { return nil }
+            if chars[index] == "(" {
+                index += 1
+                guard let inner = parseExpression() else { return nil }
+                skipWhitespace()
+                guard index < chars.count, chars[index] == ")" else { return nil }
+                index += 1
+                return inner
+            }
+            let start = index
+            var sawDot = false
+            var sawDigit = false
+            while index < chars.count {
+                let ch = chars[index]
+                if ch.isNumber {
+                    sawDigit = true
+                    index += 1
+                } else if ch == "." && !sawDot {
+                    sawDot = true
+                    index += 1
+                } else {
+                    break
+                }
+            }
+            guard sawDigit else { return nil }
+            return Double(String(chars[start..<index]))
+        }
     }
 }
 

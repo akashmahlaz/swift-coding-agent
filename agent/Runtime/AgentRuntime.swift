@@ -59,8 +59,10 @@ final class AgentRuntime {
         let profileState: ThreadProfileState
     }
 
+    private static let maxCachedSessions = 8
     private var activeTask: Task<Void, Never>?
     private var liveSessions: [UUID: LiveThreadSession] = [:]
+    private var liveSessionOrder: [UUID] = []
     private var activeAssistantMessage: AgentMessage?
     private var activeToolEventsByCallID: [String: ToolExecutionEvent] = [:]
     private var activeToolStartDates: [String: Date] = [:]
@@ -178,6 +180,7 @@ final class AgentRuntime {
     /// Tears down a thread's live session (used only when deleting a thread).
     func resetSession(for threadID: UUID) {
         liveSessions.removeValue(forKey: threadID)
+        liveSessionOrder.removeAll { $0 == threadID }
     }
 
     /// Seamlessly updates the active `DynamicProfile` route inside an existing live
@@ -492,6 +495,9 @@ final class AgentRuntime {
                 self.activeToolEventsByCallID = [:]
                 self.activeToolStartDates = [:]
                 self.activeTrace = nil
+                if !self.streamingDisplayText.isEmpty && assistantMessage.content.isEmpty {
+                    assistantMessage.content = self.streamingDisplayText
+                }
                 self.streamingMessageID = nil
                 self.streamingTrace = nil
                 self.streamingDisplayText = ""
@@ -626,6 +632,8 @@ final class AgentRuntime {
                         }
 
                         // 2. Live Text Content + On-Device TTFB / Reasoning Completion
+                        // Keep SwiftData @Model untouched during streaming (zero per-token dirty writes);
+                        // final content persists once in defer when streaming completes.
                         if !partial.content.isEmpty {
                             if self.firstOutputTokenAt == nil {
                                 self.firstOutputTokenAt = now
@@ -636,7 +644,6 @@ final class AgentRuntime {
                                     trace.networkCalls[0].ttfbMs = max(1, Int((now.timeIntervalSince(startTime) * 1000).rounded()))
                                 }
                             }
-                            assistantMessage.content = partial.content
                         }
 
                         // 3. Live macOS 27 LanguageModelSession.Usage + Real Tokens/Second
@@ -804,6 +811,8 @@ final class AgentRuntime {
         if let existing = liveSessions[threadID] {
             existing.profileState.updateRoute(route)
             existing.profileState.updateToolsEnabled(toolsEnabled)
+            liveSessionOrder.removeAll { $0 == threadID }
+            liveSessionOrder.append(threadID)
             activeProfileLabel = route.displayLabel
             return existing.session
         }
@@ -898,6 +907,13 @@ final class AgentRuntime {
 
         let session = LanguageModelSession(profile: profile, history: initialHistory)
         liveSessions[threadID] = LiveThreadSession(session: session, profileState: profileState)
+        liveSessionOrder.removeAll { $0 == threadID }
+        liveSessionOrder.append(threadID)
+        while liveSessions.count > Self.maxCachedSessions,
+              let oldestID = liveSessionOrder.first(where: { $0 != threadID && liveSessions[$0]?.session.isResponding != true }) {
+            liveSessions.removeValue(forKey: oldestID)
+            liveSessionOrder.removeAll { $0 == oldestID }
+        }
         activeProfileLabel = route.displayLabel
         return session
     }

@@ -21,7 +21,7 @@ struct ConversationCanvasView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 28) {
+                LazyVStack(alignment: .leading, spacing: 28) {
                     ForEach(thread.sortedMessages) { message in
                         MessageRowView(
                             message: message,

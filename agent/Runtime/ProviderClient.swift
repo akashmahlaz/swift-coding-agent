@@ -4,7 +4,6 @@
 //
 
 import Foundation
-import os
 
 nonisolated struct ChatImagePayload: Sendable {
     let mimeType: String
@@ -195,6 +194,16 @@ private nonisolated struct InlineThinkTagParser {
 }
 
 nonisolated enum ProviderClient {
+    /// Dedicated pooled URLSession for long-running SSE reasoning streams (avoids URLSession.shared's
+    /// 60s request timeout on slow thinking models while preserving HTTP/2 connection reuse).
+    private static let streamingSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 180
+        config.timeoutIntervalForResource = 600
+        config.waitsForConnectivity = true
+        config.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: config)
+    }()
 
     // MARK: - Live Connection Test & Model Discovery
 
@@ -444,7 +453,7 @@ nonisolated enum ProviderClient {
             continuation.yield(.networkMetricsCompleted(metrics))
         }
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: req, delegate: metricsDelegate)
+        let (bytes, response) = try await streamingSession.bytes(for: req, delegate: metricsDelegate)
         let ttfbMs = max(0, Int((Date().timeIntervalSince(startedAt) * 1000).rounded()))
         let httpStatus = (response as? HTTPURLResponse)?.statusCode
         continuation.yield(
@@ -632,7 +641,7 @@ nonisolated enum ProviderClient {
             continuation.yield(.networkMetricsCompleted(metrics))
         }
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: req, delegate: metricsDelegate)
+        let (bytes, response) = try await streamingSession.bytes(for: req, delegate: metricsDelegate)
         let ttfbMs = max(0, Int((Date().timeIntervalSince(startedAt) * 1000).rounded()))
         let httpStatus = (response as? HTTPURLResponse)?.statusCode
         continuation.yield(
@@ -787,7 +796,7 @@ nonisolated enum ProviderClient {
             continuation.yield(.networkMetricsCompleted(metrics))
         }
 
-        let (bytes, response) = try await URLSession.shared.bytes(for: req, delegate: metricsDelegate)
+        let (bytes, response) = try await streamingSession.bytes(for: req, delegate: metricsDelegate)
         let ttfbMs = max(0, Int((Date().timeIntervalSince(startedAt) * 1000).rounded()))
         let httpStatus = (response as? HTTPURLResponse)?.statusCode
         continuation.yield(

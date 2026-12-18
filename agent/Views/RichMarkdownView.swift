@@ -59,14 +59,17 @@ struct RichMarkdownView: View {
     /// without flickering into broken paragraphs (matching MUVX Copilot's StreamingText).
     private var normalizedStreamingText: String {
         guard isStreaming else { return text }
-        let fenceCount = text.components(separatedBy: .newlines).filter {
-            $0.trimmingCharacters(in: .whitespaces).hasPrefix("```")
-        }.count
+        var fenceCount = 0
+        text.enumerateLines { line, _ in
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                fenceCount += 1
+            }
+        }
         return fenceCount.isMultiple(of: 2) ? text : text + "\n```"
     }
 
     private var blocks: [MarkdownBlock] {
-        AppleMarkdownParser.parse(normalizedStreamingText)
+        AppleMarkdownParser.parse(normalizedStreamingText, cacheResult: !isStreaming)
     }
 
     var body: some View {
@@ -504,8 +507,24 @@ private struct MarkdownBlock: Identifiable {
     }
 }
 
+private final class ParsedMarkdownBox: NSObject {
+    let blocks: [MarkdownBlock]
+    init(_ blocks: [MarkdownBlock]) { self.blocks = blocks }
+}
+
 private enum AppleMarkdownParser {
-    static func parse(_ input: String) -> [MarkdownBlock] {
+    private static let cache: NSCache<NSString, ParsedMarkdownBox> = {
+        let c = NSCache<NSString, ParsedMarkdownBox>()
+        c.countLimit = 256
+        return c
+    }()
+
+    static func parse(_ input: String, cacheResult: Bool = true) -> [MarkdownBlock] {
+        let cacheKey = input as NSString
+        if cacheResult, let hit = cache.object(forKey: cacheKey) {
+            return hit.blocks
+        }
+
         let normalized = input.replacingOccurrences(of: "\r\n", with: "\n")
         guard !normalized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return []
@@ -736,7 +755,7 @@ private enum AppleMarkdownParser {
         }
 
         // Convert accumulated nodes into final MarkdownBlocks
-        return nodes.enumerated().map { idx, node in
+        let result: [MarkdownBlock] = nodes.enumerated().map { idx, node in
             switch node {
             case .heading(let id, let level, let content):
                 return MarkdownBlock(id: "h-\(id)-\(idx)", kind: .heading(level: level, content: content))
@@ -759,6 +778,10 @@ private enum AppleMarkdownParser {
                 return acc.finalize()
             }
         }
+        if cacheResult {
+            cache.setObject(ParsedMarkdownBox(result), forKey: cacheKey)
+        }
+        return result
     }
 
     private static func extractTaskListPrefix(from content: AttributedString) -> (Bool?, AttributedString) {
