@@ -137,21 +137,52 @@ nonisolated enum APFSShadowWorkspace {
 
     // MARK: - APFS CoW Clone Implementation (`copyfile(3)` + `COPYFILE_CLONE | COPYFILE_RECURSIVE`)
 
-    private static func sameVolumeShadowRoot(for workspaceURL: URL) -> URL {
-        // Place shadow root in user's home Caches if on the same volume as workspace,
-        // otherwise place a hidden temp dir next to the workspace's parent on the same APFS volume.
-        let cachesBase = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Caches", isDirectory: true)
-        let sameDev: Bool = {
-            var st1 = stat()
-            var st2 = stat()
-            guard stat(workspaceURL.path, &st1) == 0, stat(cachesBase.path, &st2) == 0 else { return false }
-            return st1.st_dev == st2.st_dev
-        }()
-        if sameDev {
-            return cachesBase.appendingPathComponent("akash.agent/shadows", isDirectory: true)
+    /// Reaps any orphaned `shadow_*` directories older than 1 hour (e.g. from a hard crash).
+    static func cleanupStaleShadows(for workspaceURL: URL) {
+        DispatchQueue.global(qos: .background).async {
+            let root = sameVolumeShadowRoot(for: workspaceURL)
+            let fm = FileManager.default
+            guard let items = try? fm.contentsOfDirectory(
+                at: root,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+            let cutoff = Date().addingTimeInterval(-3600)
+            for item in items where item.lastPathComponent.hasPrefix("shadow_") {
+                let mod = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                if mod < cutoff {
+                    try? fm.removeItem(at: item)
+                }
+            }
         }
-        return workspaceURL.deletingLastPathComponent().appendingPathComponent(".agent_shadows", isDirectory: true)
+    }
+
+    private static func sameVolumeShadowRoot(for workspaceURL: URL) -> URL {
+        // Prefer user Caches or system temporaryDirectory on the SAME APFS volume — NEVER pollute
+        // the user's parent directory (e.g. `~/work/.agent_shadows`).
+        let fm = FileManager.default
+        let cachesBase = fm.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Caches", isDirectory: true)
+        let tempBase = fm.temporaryDirectory
+
+        var wsStat = stat()
+        let hasWsStat = (stat(workspaceURL.path, &wsStat) == 0)
+
+        for candidate in [cachesBase, tempBase] {
+            let probePath = fm.fileExists(atPath: candidate.path)
+                ? candidate.path
+                : candidate.deletingLastPathComponent().path
+            var candStat = stat()
+            if hasWsStat && stat(probePath, &candStat) == 0 && wsStat.st_dev == candStat.st_dev {
+                let target = candidate.appendingPathComponent("akash.agent/shadows", isDirectory: true)
+                if (try? fm.createDirectory(at: target, withIntermediateDirectories: true)) != nil {
+                    return target
+                }
+            }
+        }
+
+        // Cross-volume fallback (external SSD): use tempBase cleanly (copyfile falls back to recursive copy)
+        return tempBase.appendingPathComponent("akash.agent/shadows", isDirectory: true)
     }
 
     private static func cloneWorkspaceTree(from src: URL, to dst: URL) throws {
@@ -160,42 +191,39 @@ nonisolated enum APFSShadowWorkspace {
         }
         defer { copyfile_state_free(state) }
 
-        // Skip transient git lockfiles that would poison a cloned repository
-        let skipCallback: copyfile_callback_t = { what, stage, _, srcPath, _, _ in
-            guard stage == COPYFILE_START, let srcPath else { return COPYFILE_CONTINUE }
-            let path = String(cString: srcPath)
-            if path.hasSuffix("/.git/index.lock")
-                || path.hasSuffix("/.git/HEAD.lock")
-                || path.hasSuffix("/.git/shallow.lock")
-                || path.hasSuffix("/.agent_shadows") {
-                return COPYFILE_SKIP
-            }
-            _ = what
-            return COPYFILE_CONTINUE
-        }
-
-        var cb = skipCallback
-        withUnsafePointer(to: &cb) { ptr in
-            _ = copyfile_state_set(state, UInt32(COPYFILE_STATE_STATUS_CB), UnsafeRawPointer(ptr.pointee))
-        }
-
         // COPYFILE_CLONE attempts APFS CoW clone first and automatically falls back to data copy
         // if the underlying filesystem does not support clones (non-APFS / EXDEV).
+        // Avoids C status callback pointer casts (PAC-safe on Apple Silicon arm64e & faster).
         let flags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_CLONE | COPYFILE_RECURSIVE | COPYFILE_NOFOLLOW_SRC)
         let rc = copyfile(src.path, dst.path, state, flags)
         if rc != 0 {
             let err = errno
-            // Explicit fallback to non-clone recursive copy if EXDEV / ENOTSUP
             if err == ENOTSUP || err == EXDEV {
                 let fallbackFlags = copyfile_flags_t(COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_NOFOLLOW_SRC)
                 let rc2 = copyfile(src.path, dst.path, state, fallbackFlags)
-                if rc2 == 0 { return }
+                if rc2 != 0 {
+                    throw NSError(
+                        domain: NSPOSIXErrorDomain,
+                        code: Int(errno),
+                        userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(errno))]
+                    )
+                }
+            } else {
+                throw NSError(
+                    domain: NSPOSIXErrorDomain,
+                    code: Int(err),
+                    userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(err))]
+                )
             }
-            throw NSError(
-                domain: NSPOSIXErrorDomain,
-                code: Int(err),
-                userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(err))]
-            )
+        }
+
+        // Remove any transient git lockfiles copied into the shadow clone so git commands never block
+        let fm = FileManager.default
+        for lockRel in [".git/index.lock", ".git/HEAD.lock", ".git/shallow.lock"] {
+            let lockURL = dst.appendingPathComponent(lockRel)
+            if fm.fileExists(atPath: lockURL.path) {
+                try? fm.removeItem(at: lockURL)
+            }
         }
     }
 

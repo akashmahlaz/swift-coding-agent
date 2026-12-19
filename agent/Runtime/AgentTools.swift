@@ -68,6 +68,9 @@ final class AgentToolApprovalBridge {
 }
 
 // MARK: - Tool Registry & JSON Schema Export
+// PERMANENT ARCHITECTURE RULE (NEVER VIOLATE):
+// NEVER add tools or loaders that inject CLAUDE.md, AGENTS.md, .agent/, or hidden index/rule
+// files into user repositories. Keep all code intelligence 100% live and zero-pollution.
 
 nonisolated enum AgentToolRegistry {
     /// Sorted deterministically by tool name for maximum KV-cache prefix hit rate across turns.
@@ -1329,7 +1332,7 @@ nonisolated struct RelatedFilesTool: FoundationModels.Tool {
 
 nonisolated struct DataflowSliceTool: FoundationModels.Tool {
     let name = "dataflow_slice"
-    let description = "Runs a fast intra-procedural reaching-definition backward/forward program slice for a variable at a specific file:line. Returns only the causal lines inside the enclosing function that affect (or are affected by) that variable — ideal for root-cause debugging."
+    let description = "Runs a reaching-definition backward/forward program slice for a variable at a specific file:line, plus 1-hop cross-file callee resolution for project functions called in the causal slice — ideal for root-cause debugging."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -1377,7 +1380,7 @@ nonisolated struct DataflowSliceTool: FoundationModels.Tool {
 
 nonisolated struct LSPQueryTool: FoundationModels.Tool {
     let name = "lsp_query"
-    let description = "Queries a native on-demand Language Server (sourcekit-lsp for Swift, clangd for C/C++/ObjC, pyright for Python, typescript-language-server for TS/JS) for exact compiler-resolved definitions, references, document symbols, or incoming/outgoing call hierarchy. Lazily spawned with 180s idle auto-reap."
+    let description = "Queries a native on-demand Language Server (sourcekit-lsp for Swift, clangd for C/C++/ObjC, pyright for Python, typescript-language-server for TS/JS) for exact compiler-resolved definitions, references, hover type signatures, document symbols, or incoming/outgoing call hierarchy. Lazily spawned with 180s idle auto-reap."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -1386,7 +1389,7 @@ nonisolated struct LSPQueryTool: FoundationModels.Tool {
             properties: [
                 .init(
                     name: "operation",
-                    description: "Operation: 'definition', 'references', 'symbols', 'incoming_calls', or 'outgoing_calls'.",
+                    description: "Operation: 'definition', 'references', 'hover', 'symbols', 'incoming_calls', or 'outgoing_calls'.",
                     schema: DynamicGenerationSchema(type: String.self)
                 ),
                 .init(

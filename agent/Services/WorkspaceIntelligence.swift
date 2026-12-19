@@ -744,11 +744,13 @@ nonisolated enum NativeCodeIntelligence {
         )
 
         var out: [String] = []
+        var scanState = BraceScanState()
         var i = 0
         while i < lines.count {
             let line = lines[i]
             let ns = line as NSString
-            let isFnStart = fnHeaderPattern?.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) != nil
+            let isFnStart = !scanState.inBlockComment && !scanState.inMultilineString
+                && fnHeaderPattern?.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) != nil
 
             if isFnStart {
                 // Find the opening brace of this function/computed-property (may span multiple signature lines)
@@ -758,8 +760,8 @@ nonisolated enum NativeCodeIntelligence {
                 while sigEnd < min(lines.count, i + 12) {
                     let sLine = lines[sigEnd]
                     out.append("\(sigEnd + 1): \(sLine)")
-                    let delta = braceDelta(in: sLine)
-                    if sLine.contains("{") { foundOpen = true }
+                    let (delta, sawOpen) = scanBraces(in: sLine, state: &scanState)
+                    if sawOpen { foundOpen = true }
                     depth += delta
                     if foundOpen { break }
                     sigEnd += 1
@@ -769,7 +771,8 @@ nonisolated enum NativeCodeIntelligence {
                     let bodyStart = sigEnd + 1
                     var cursor = bodyStart
                     while cursor < lines.count && depth > 0 {
-                        depth += braceDelta(in: lines[cursor])
+                        let (d, _) = scanBraces(in: lines[cursor], state: &scanState)
+                        depth += d
                         cursor += 1
                     }
                     let bodyEnd = cursor // 1-indexed closing brace line
@@ -793,6 +796,7 @@ nonisolated enum NativeCodeIntelligence {
                 }
             }
 
+            _ = scanBraces(in: line, state: &scanState)
             out.append("\(i + 1): \(line)")
             i += 1
         }
@@ -839,14 +843,40 @@ nonisolated enum NativeCodeIntelligence {
         return out
     }
 
-    private static func braceDelta(in line: String) -> Int {
+    private struct BraceScanState {
+        var inBlockComment = false
+        var inMultilineString = false
+    }
+
+    /// Tracks `{` / `}` accurately across multi-line block comments (`/* ... */`), Swift/Python
+    /// triple-quoted strings (`"""..."""`), single-line strings, and `//` line comments.
+    private static func scanBraces(in line: String, state: inout BraceScanState) -> (delta: Int, sawOpen: Bool) {
         var delta = 0
+        var sawOpen = false
         var inString: Character? = nil
         var escaped = false
         let chars = Array(line)
         var idx = 0
         while idx < chars.count {
             let ch = chars[idx]
+            if state.inBlockComment {
+                if ch == "*" && idx + 1 < chars.count && chars[idx + 1] == "/" {
+                    state.inBlockComment = false
+                    idx += 2
+                    continue
+                }
+                idx += 1
+                continue
+            }
+            if state.inMultilineString {
+                if ch == "\"" && idx + 2 < chars.count && chars[idx + 1] == "\"" && chars[idx + 2] == "\"" {
+                    state.inMultilineString = false
+                    idx += 3
+                    continue
+                }
+                idx += 1
+                continue
+            }
             if escaped { escaped = false; idx += 1; continue }
             if ch == "\\" && inString != nil { escaped = true; idx += 1; continue }
             if let q = inString {
@@ -855,12 +885,22 @@ nonisolated enum NativeCodeIntelligence {
                 continue
             }
             if ch == "/" && idx + 1 < chars.count && chars[idx + 1] == "/" { break }
+            if ch == "/" && idx + 1 < chars.count && chars[idx + 1] == "*" {
+                state.inBlockComment = true
+                idx += 2
+                continue
+            }
+            if ch == "\"" && idx + 2 < chars.count && chars[idx + 1] == "\"" && chars[idx + 2] == "\"" {
+                state.inMultilineString = true
+                idx += 3
+                continue
+            }
             if ch == "\"" || ch == "'" { inString = ch; idx += 1; continue }
-            if ch == "{" { delta += 1 }
+            if ch == "{" { delta += 1; sawOpen = true }
             else if ch == "}" { delta -= 1 }
             idx += 1
         }
-        return delta
+        return (delta, sawOpen)
     }
 
     // MARK: 6B. ARISE Lazy Intra-Procedural Def-Use Program Slicer (arXiv:2605.03117v1)
@@ -997,6 +1037,37 @@ nonisolated enum NativeCodeIntelligence {
         for idx in sortedLines {
             let marker = (idx == targetIdx) ? ">>>" : "   "
             out.append("\(marker) \(idx + 1): \(lines[idx])")
+        }
+
+        // 1-Hop Inter-Procedural Cross-File Callee Expansion: resolve up to 3 project functions called in causal lines
+        let callRegex = try? NSRegularExpression(pattern: #"\b([A-Za-z_][A-Za-z0-9_]{2,})\s*\("#, options: [])
+        var candidateCallees: [String] = []
+        var seenCallees = Set<String>([varName])
+        for idx in sortedLines where idx != fnStart {
+            guard let callRegex else { break }
+            let line = lines[idx]
+            let ns = line as NSString
+            for m in callRegex.matches(in: line, range: NSRange(location: 0, length: ns.length)) {
+                let name = ns.substring(with: m.range(at: 1))
+                if !keywords.contains(name), seenCallees.insert(name).inserted {
+                    candidateCallees.append(name)
+                }
+            }
+        }
+        var crossFileNotes: [String] = []
+        for callee in candidateCallees.prefix(3) {
+            let pattern = "(func|def|function|fn|fun)\\s+\\b" + NSRegularExpression.escapedPattern(for: callee) + "\\b"
+            let hits = CodingWorkspaceEngine.shared.searchCode(query: pattern, path: nil, fileGlob: nil, maxMatches: 3)
+            if !hits.hasPrefix("No matches") && !hits.hasPrefix("Error:") {
+                let firstHit = hits.components(separatedBy: .newlines).first ?? ""
+                if !firstHit.isEmpty && !firstHit.contains("\(url.lastPathComponent):\(fnStart + 1):") {
+                    crossFileNotes.append("  -> \(callee)(...): \(firstHit)")
+                }
+            }
+        }
+        if !crossFileNotes.isEmpty {
+            out.append("\n1-Hop Cross-File Callee Definitions:")
+            out.append(contentsOf: crossFileNotes)
         }
         return out.joined(separator: "\n")
     }
@@ -1165,8 +1236,19 @@ actor SerializedLSPActor {
                 let resp = try sendRequest(session: &session, method: method, params: ["item": item])
                 output = formatCallHierarchyResponse(resp, isIncoming: op == "incoming_calls")
 
+            case "hover":
+                let resp = try sendRequest(
+                    session: &session,
+                    method: "textDocument/hover",
+                    params: [
+                        "textDocument": ["uri": fileURI],
+                        "position": ["line": zeroLine, "character": zeroChar],
+                    ]
+                )
+                output = formatHoverResponse(resp)
+
             default:
-                return "Error: unsupported lsp_query operation '\(operation)'. Use: definition, references, symbols, incoming_calls, outgoing_calls."
+                return "Error: unsupported lsp_query operation '\(operation)'. Use: definition, references, hover, symbols, incoming_calls, outgoing_calls."
             }
 
             session.lastUsed = Date()
@@ -1368,6 +1450,25 @@ actor SerializedLSPActor {
         }
         walk(arr, indent: "  ")
         return lines.joined(separator: "\n")
+    }
+
+    private func formatHoverResponse(_ resp: [String: Any]) -> String {
+        guard let result = resp["result"] as? [String: Any], let contents = result["contents"] else {
+            return "Hover: no type or documentation info at this position."
+        }
+        if let str = contents as? String { return "Hover:\n\(str)" }
+        if let dict = contents as? [String: Any], let val = dict["value"] as? String {
+            return "Hover:\n\(val)"
+        }
+        if let arr = contents as? [Any] {
+            let parts = arr.compactMap { item -> String? in
+                if let s = item as? String { return s }
+                if let d = item as? [String: Any] { return d["value"] as? String }
+                return nil
+            }
+            if !parts.isEmpty { return "Hover:\n" + parts.joined(separator: "\n") }
+        }
+        return "Hover: no readable content."
     }
 
     private func formatCallHierarchyResponse(_ resp: [String: Any], isIncoming: Bool) -> String {

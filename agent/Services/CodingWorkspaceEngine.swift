@@ -29,6 +29,9 @@ nonisolated final class WorkspaceContextBridge: Sendable {
         let normalized = (cleaned?.isEmpty == true) ? nil : cleaned
         lock.withLock { $0 = normalized }
         WorkspaceFSEventsWatcher.shared.watch(workspacePath: normalized)
+        if let normalized {
+            APFSShadowWorkspace.cleanupStaleShadows(for: URL(fileURLWithPath: normalized))
+        }
     }
 
     /// Resolves a user/model path into a standardized file URL without restricting access.
@@ -157,20 +160,21 @@ private nonisolated enum LoginShellEnvironment {
     }
 }
 
-// MARK: - Workspace Context Loader (AGENTS.md / CLAUDE.md + Live Git Snapshot)
+// MARK: - Workspace Context Loader (Live Git Snapshot Only — Zero Repo Pollution)
 
+// PERMANENT ARCHITECTURE RULE (NEVER VIOLATE):
+// NEVER inject, auto-create, scan for, or require CLAUDE.md, AGENTS.md, .agent/rules.md,
+// or any hidden config/memory/index files inside user repositories.
+// This agent's mental model is 100% zero-pollution, zero-indexing, live-intelligence on demand.
 nonisolated enum WorkspaceContextLoader {
-    private static let maxInstructionsBytes = 32_768 // 32 KiB cap (matches OpenAI Codex CLI spec)
-
-    /// Builds a compact `<workspace_context>` block containing `cwd`, git branch/status snapshot,
-    /// and discovered `AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md` instructions (capped at 32 KiB).
-    /// Designed to be appended on Turn 1 or on mid-chat workspace switch without busting earlier cache prefixes.
+    /// Builds a compact `<workspace_context>` block containing ONLY live `cwd`, OS capabilities,
+    /// and current git branch/status snapshot — never injects external markdown rule files.
     static func buildContext(for workspacePath: String) -> String {
         let rootURL = URL(fileURLWithPath: workspacePath).standardizedFileURL
         var lines: [String] = [
             "<workspace_context>",
             "cwd: \(rootURL.path)",
-            "os: macOS (Apple Silicon, native direct filesystem & zsh access)",
+            "os: macOS (Apple Silicon, native direct filesystem, APFS CoW shadow & zsh access)",
         ]
 
         if let gitInfo = captureGitSnapshot(at: rootURL) {
@@ -181,12 +185,6 @@ nonisolated enum WorkspaceContextLoader {
                 lines.append("git_status_snapshot:")
                 lines.append(contentsOf: gitInfo.statusLines.map { "  \($0)" })
             }
-        }
-
-        let instructions = discoverInstructionFiles(from: rootURL)
-        if !instructions.isEmpty {
-            lines.append("project_instructions:")
-            lines.append(instructions)
         }
 
         lines.append("</workspace_context>")
@@ -237,62 +235,6 @@ nonisolated enum WorkspaceContextLoader {
         proc.waitUntilExit()
         guard proc.terminationStatus == 0 else { return nil }
         return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private static func discoverInstructionFiles(from cwdURL: URL) -> String {
-        let fm = FileManager.default
-        let gitRootPath = runQuickGit(["rev-parse", "--show-toplevel"], in: cwdURL)
-        let stopRoot = gitRootPath.map { URL(fileURLWithPath: $0).standardizedFileURL } ?? cwdURL
-
-        // Walk from git root down to cwd (most specific last)
-        var chain: [URL] = []
-        var cursor = cwdURL
-        while true {
-            chain.append(cursor)
-            if cursor.path == stopRoot.path || cursor.path == "/" { break }
-            let parent = cursor.deletingLastPathComponent().standardizedFileURL
-            if parent.path == cursor.path { break }
-            cursor = parent
-        }
-        chain.reverse()
-
-        let candidates = ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md"]
-        var blocks: [String] = []
-        var usedBytes = 0
-
-        for dir in chain {
-            for name in candidates {
-                let fileURL = dir.appendingPathComponent(name)
-                guard fm.fileExists(atPath: fileURL.path),
-                      let data = try? Data(contentsOf: fileURL),
-                      !data.isEmpty,
-                      var text = String(data: data, encoding: .utf8) else { continue }
-                text = stripHTMLComments(text).trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !text.isEmpty else { continue }
-
-                let header = "--- \(fileURL.path) ---\n"
-                let remaining = maxInstructionsBytes - usedBytes - header.utf8.count
-                guard remaining > 128 else { break }
-
-                if text.utf8.count > remaining {
-                    text = String(text.prefix(remaining)) + "\n… [Truncated at 32 KiB instruction cap]"
-                }
-                blocks.append(header + text)
-                usedBytes += header.utf8.count + text.utf8.count
-                break // max 1 instruction file per directory (matches Codex CLI spec)
-            }
-            if usedBytes >= maxInstructionsBytes { break }
-        }
-
-        return blocks.joined(separator: "\n\n")
-    }
-
-    private static func stripHTMLComments(_ text: String) -> String {
-        text.replacingOccurrences(
-            of: #"<!--[\s\S]*?-->"#,
-            with: "",
-            options: .regularExpression
-        )
     }
 }
 
@@ -404,8 +346,8 @@ nonisolated enum EditCheckpointStore {
 // MARK: - Fast Native Post-Edit Syntax Diagnostics (OpenCode / Aider Loop)
 
 private nonisolated enum PostEditDiagnostics {
-    /// Runs a lightweight (<2s) native syntax check right after an edit so the model catches
-    /// syntax typos immediately without misinterpreting the edit itself as failed.
+    /// Runs a lightweight (<2.5s) native syntax check right after an edit across Swift, JS/MJS/CJS,
+    /// Python, JSON, Shell, and C/C++ so the model catches syntax typos immediately.
     static func check(url: URL) -> String? {
         let ext = url.pathExtension.lowercased()
         switch ext {
@@ -429,11 +371,22 @@ private nonisolated enum PostEditDiagnostics {
                 args: ["-m", "py_compile", url.path],
                 label: "Python"
             )
+        case "js", "mjs", "cjs":
+            for node in ["/opt/homebrew/bin/node", "/usr/local/bin/node"] where FileManager.default.isExecutableFile(atPath: node) {
+                return runQuickCheck(executable: node, args: ["--check", url.path], label: "JavaScript")
+            }
+            return nil
         case "sh", "zsh":
             return runQuickCheck(
                 executable: "/bin/zsh",
                 args: ["-n", url.path],
                 label: "zsh"
+            )
+        case "c", "cc", "cpp":
+            return runQuickCheck(
+                executable: "/usr/bin/clang",
+                args: ["-fsyntax-only", url.path],
+                label: ext == "c" ? "C" : "C++"
             )
         default:
             return nil
