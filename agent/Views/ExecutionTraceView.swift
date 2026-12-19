@@ -452,7 +452,9 @@ struct ThinkingRunView: View {
 
                             if let output = step.outputPreview, !output.isEmpty {
                                 let editPath = extractEditedPath(from: step)
-                                let canRevert = editPath.map { EditCheckpointStore.hasCheckpoint(for: $0) } ?? false
+                                let isBatchTool = (step.toolName == "apply_patch" || step.toolName == "verify_in_shadow")
+                                let canRevertBatch = isBatchTool && EditCheckpointStore.hasBatchCheckpoint()
+                                let canRevertSingle = editPath.map { EditCheckpointStore.hasCheckpoint(for: $0) } ?? false
                                 let showDiff = isDiffOutput(output, toolName: step.toolName)
 
                                 VStack(alignment: .leading, spacing: 4) {
@@ -469,7 +471,26 @@ struct ThinkingRunView: View {
                                                 .font(.system(size: 10.5, weight: .medium))
                                                 .foregroundStyle(.green)
                                                 .lineLimit(1)
-                                        } else if canRevert, let path = editPath {
+                                        } else if canRevertBatch {
+                                            Button {
+                                                let result = EditCheckpointStore.revertLastBatch()
+                                                withAnimation(.snappy(duration: 0.18)) {
+                                                    revertedToolIDs[step.id] = result
+                                                }
+                                            } label: {
+                                                Label("Revert All", systemImage: "arrow.uturn.backward")
+                                                    .font(.system(size: 10.5, weight: .medium))
+                                                    .foregroundStyle(.orange)
+                                                    .padding(.horizontal, 7)
+                                                    .padding(.vertical, 2)
+                                                    .background(
+                                                        Capsule()
+                                                            .fill(Color.orange.opacity(colorScheme == .dark ? 0.16 : 0.12))
+                                                    )
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("Restore all files modified by this multi-file patch")
+                                        } else if canRevertSingle, let path = editPath {
                                             Button {
                                                 let result = EditCheckpointStore.revertFile(at: path)
                                                 withAnimation(.snappy(duration: 0.18)) {

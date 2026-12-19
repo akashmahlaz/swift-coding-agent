@@ -70,36 +70,47 @@ final class AgentToolApprovalBridge {
 // MARK: - Tool Registry & JSON Schema Export
 
 nonisolated enum AgentToolRegistry {
+    /// Sorted deterministically by tool name for maximum KV-cache prefix hit rate across turns.
     static var defaultTools: [any FoundationModels.Tool] {
         [
-            RepoMapTool(),
-            FindFilesTool(),
-            ReadFileTool(),
-            SearchCodeTool(),
-            EditFileTool(),
             ApplyPatchTool(),
-            RunShellTool(),
-            SpawnSubagentTool(),
-            GetCurrentDateTimeTool(),
-            SearchWebTool(),
-            FetchWebpageTool(),
             CalculateTool(),
-            SearchConversationsTool(),
+            DataflowSliceTool(),
+            EditFileTool(),
+            FetchWebpageTool(),
+            FindFilesTool(),
+            GetCurrentDateTimeTool(),
+            LSPQueryTool(),
             OpenURLTool(),
+            ReadFileTool(),
+            ReadSkeletonTool(),
+            ReadTerminalBufferTool(),
+            RelatedFilesTool(),
+            RepoMapTool(),
+            RunShellTool(),
+            SearchCodeTool(),
+            SearchConversationsTool(),
+            SearchWebTool(),
+            SpawnSubagentTool(),
+            VerifyInShadowTool(),
         ]
     }
 
     /// Read-only isolated toolset for parallel subagents (strictly depth 1 — cannot spawn nested subagents).
     static var readOnlySubagentTools: [any FoundationModels.Tool] {
         [
-            RepoMapTool(),
-            FindFilesTool(),
-            ReadFileTool(),
-            SearchCodeTool(),
-            GetCurrentDateTimeTool(),
-            SearchWebTool(),
-            FetchWebpageTool(),
             CalculateTool(),
+            DataflowSliceTool(),
+            FetchWebpageTool(),
+            FindFilesTool(),
+            GetCurrentDateTimeTool(),
+            LSPQueryTool(),
+            ReadFileTool(),
+            ReadSkeletonTool(),
+            RelatedFilesTool(),
+            RepoMapTool(),
+            SearchCodeTool(),
+            SearchWebTool(),
         ]
     }
 
@@ -108,9 +119,15 @@ nonisolated enum AgentToolRegistry {
         case "repo_map": return "folder.badge.gearshape"
         case "find_files": return "doc.text.magnifyingglass"
         case "read_file": return "doc.text"
+        case "read_skeleton": return "list.bullet.indent"
+        case "related_files": return "point.3.connected.trianglepath.dotted"
+        case "dataflow_slice": return "arrow.triangle.branch"
+        case "lsp_query": return "curlybraces.square"
         case "search_code": return "magnifyingglass"
         case "edit_file": return "pencil.and.outline"
         case "apply_patch": return "doc.badge.plus"
+        case "verify_in_shadow": return "checkmark.shield"
+        case "read_terminal_buffer": return "apple.terminal"
         case "run_shell": return "terminal"
         case "spawn_subagent": return "sparkles.rectangle.stack"
         case "get_current_datetime": return "clock"
@@ -141,6 +158,26 @@ nonisolated enum AgentToolRegistry {
                 return "Read \(compactFilename(p))"
             }
             return "Read file"
+        case "read_skeleton":
+            if let p = stringArg(args, keys: ["path"]) {
+                return "Skeletonized \(compactFilename(p))"
+            }
+            return "Read code skeleton"
+        case "related_files":
+            if let p = stringArg(args, keys: ["path"]) {
+                return "Checked co-change files for \(compactFilename(p))"
+            }
+            return "Checked git co-change coupling"
+        case "dataflow_slice":
+            if let v = stringArg(args, keys: ["variable"]), let p = stringArg(args, keys: ["path"]) {
+                return "Sliced \(v) in \(compactFilename(p))"
+            }
+            return "Computed dataflow slice"
+        case "lsp_query":
+            if let op = stringArg(args, keys: ["operation"]), let p = stringArg(args, keys: ["path"]) {
+                return "LSP \(op) in \(compactFilename(p))"
+            }
+            return "Queried language server"
         case "search_code":
             if let q = stringArg(args, keys: ["query"]) {
                 return "Searched code for \(quoted(q))"
@@ -153,6 +190,13 @@ nonisolated enum AgentToolRegistry {
             return "Edited file"
         case "apply_patch":
             return "Applied multi-file patch"
+        case "verify_in_shadow":
+            if let cmd = stringArg(args, keys: ["verify_command"]) {
+                return "Shadow-verified via \(truncated(cmd, max: 36))"
+            }
+            return "Verified patch in APFS shadow"
+        case "read_terminal_buffer":
+            return "Read live ⌘J terminal output"
         case "spawn_subagent":
             if let t = stringArg(args, keys: ["task"]) {
                 return "Subagent: \(truncated(t, max: 42))"
@@ -213,6 +257,26 @@ nonisolated enum AgentToolRegistry {
                 return "Reading \(compactFilename(p))"
             }
             return "Reading file"
+        case "read_skeleton":
+            if let p = stringArg(args, keys: ["path"]) {
+                return "Skeletonizing \(compactFilename(p))"
+            }
+            return "Reading code skeleton"
+        case "related_files":
+            if let p = stringArg(args, keys: ["path"]) {
+                return "Tracing git co-changes for \(compactFilename(p))"
+            }
+            return "Tracing git co-change coupling"
+        case "dataflow_slice":
+            if let v = stringArg(args, keys: ["variable"]) {
+                return "Slicing dataflow for \(v)"
+            }
+            return "Computing dataflow slice"
+        case "lsp_query":
+            if let op = stringArg(args, keys: ["operation"]), let p = stringArg(args, keys: ["path"]) {
+                return "Querying LSP \(op) in \(compactFilename(p))"
+            }
+            return "Querying language server"
         case "search_code":
             if let q = stringArg(args, keys: ["query"]) {
                 return "Searching code for \(quoted(q))"
@@ -225,6 +289,13 @@ nonisolated enum AgentToolRegistry {
             return "Editing file"
         case "apply_patch":
             return "Applying multi-file patch"
+        case "verify_in_shadow":
+            if let cmd = stringArg(args, keys: ["verify_command"]) {
+                return "Cloning APFS shadow & running \(truncated(cmd, max: 32))"
+            }
+            return "Verifying patch in APFS shadow clone"
+        case "read_terminal_buffer":
+            return "Reading ⌘J terminal buffer"
         case "spawn_subagent":
             if let t = stringArg(args, keys: ["task"]) {
                 return "Subagent researching \(truncated(t, max: 36))"
@@ -1094,7 +1165,7 @@ nonisolated struct SpawnSubagentTool: FoundationModels.Tool {
         let session = LanguageModelSession(profile: subProfile, history: [])
 
         var prompt = """
-        You are an isolated read-only codebase research subagent. Use your read-only tools (repo_map, find_files, read_file, search_code, search_web, fetch_webpage) to investigate thoroughly and return a dense, factual summary with exact file paths, line numbers, and symbol names. Do not ask follow-up questions.
+        You are an isolated read-only codebase research subagent. Use your read-only tools (repo_map, find_files, read_skeleton, read_file, search_code, related_files, dataflow_slice, lsp_query, search_web, fetch_webpage) to investigate thoroughly and return a dense, factual summary with exact file paths, line numbers, and symbol names. Do not ask follow-up questions.
         """
         if let focusPath, !focusPath.isEmpty {
             prompt += "\nFocus path: \(focusPath)"
@@ -1186,6 +1257,252 @@ nonisolated struct RunShellTool: FoundationModels.Tool {
             workingDirectory: cwd,
             timeoutSeconds: timeout
         )
+    }
+}
+
+// MARK: - Native Code Intelligence, APFS Shadow Verification & Terminal Bridge Tools
+
+nonisolated struct ReadSkeletonTool: FoundationModels.Tool {
+    let name = "read_skeleton"
+    let description = "Returns a structural skeleton of a source file: keeps imports, type/class/struct/protocol declarations, and function signatures with exact line numbers while folding long function bodies into `... // folded Lstart-Lend`. Saves 70-90% tokens before reading specific lines."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "ReadSkeletonArguments",
+            description: "Source file skeleton parameters.",
+            properties: [
+                .init(
+                    name: "path",
+                    description: "Relative or absolute path to the source file.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let path = (try? arguments.value(String.self, forProperty: "path")) ?? ""
+        guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "Error: path is required."
+        }
+        return NativeCodeIntelligence.readSkeleton(path: path)
+    }
+}
+
+nonisolated struct RelatedFilesTool: FoundationModels.Tool {
+    let name = "related_files"
+    let description = "Analyzes git co-change history (last 1,000 first-parent commits, filtering noisy bulk commits >25 files) to reveal files that frequently change together with the target file — catches cross-layer coupling (configs, shaders, tests, API contracts) that static imports miss."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "RelatedFilesArguments",
+            description: "Git co-change coupling query parameters.",
+            properties: [
+                .init(
+                    name: "path",
+                    description: "Relative or absolute path to the target file.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "max_results",
+                    description: "Optional max related files to return (default 12, max 30).",
+                    schema: DynamicGenerationSchema(type: Int.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let path = (try? arguments.value(String.self, forProperty: "path")) ?? ""
+        guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "Error: path is required."
+        }
+        let maxResults = (try? arguments.value(Int.self, forProperty: "max_results")) ?? 12
+        return GitCoChangeEngine.shared.relatedFiles(for: path, maxResults: maxResults)
+    }
+}
+
+nonisolated struct DataflowSliceTool: FoundationModels.Tool {
+    let name = "dataflow_slice"
+    let description = "Runs a fast intra-procedural reaching-definition backward/forward program slice for a variable at a specific file:line. Returns only the causal lines inside the enclosing function that affect (or are affected by) that variable — ideal for root-cause debugging."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "DataflowSliceArguments",
+            description: "Program slicing parameters.",
+            properties: [
+                .init(
+                    name: "path",
+                    description: "Relative or absolute path to the source file.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "line",
+                    description: "1-indexed target line number where the variable is observed or crashes.",
+                    schema: DynamicGenerationSchema(type: Int.self)
+                ),
+                .init(
+                    name: "variable",
+                    description: "Exact identifier name of the variable to slice.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "direction",
+                    description: "Optional slice direction: 'backward' (default, root-cause), 'forward' (impact), or 'both'.",
+                    schema: DynamicGenerationSchema(type: String.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let path = (try? arguments.value(String.self, forProperty: "path")) ?? ""
+        let line = (try? arguments.value(Int.self, forProperty: "line")) ?? 0
+        let variable = (try? arguments.value(String.self, forProperty: "variable")) ?? ""
+        let direction = (try? arguments.value(String.self, forProperty: "direction")) ?? "backward"
+        guard !path.isEmpty, line > 0, !variable.isEmpty else {
+            return "Error: path, positive line, and variable are required."
+        }
+        return NativeCodeIntelligence.dataflowSlice(path: path, line: line, variable: variable, direction: direction)
+    }
+}
+
+nonisolated struct LSPQueryTool: FoundationModels.Tool {
+    let name = "lsp_query"
+    let description = "Queries a native on-demand Language Server (sourcekit-lsp for Swift, clangd for C/C++/ObjC, pyright for Python, typescript-language-server for TS/JS) for exact compiler-resolved definitions, references, document symbols, or incoming/outgoing call hierarchy. Lazily spawned with 180s idle auto-reap."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "LSPQueryArguments",
+            description: "LSP semantic query parameters.",
+            properties: [
+                .init(
+                    name: "operation",
+                    description: "Operation: 'definition', 'references', 'symbols', 'incoming_calls', or 'outgoing_calls'.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "path",
+                    description: "Relative or absolute path to the source file.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "line",
+                    description: "1-indexed line number (use 1 for 'symbols').",
+                    schema: DynamicGenerationSchema(type: Int.self),
+                    isOptional: true
+                ),
+                .init(
+                    name: "character",
+                    description: "1-indexed column/character offset on that line (default 1).",
+                    schema: DynamicGenerationSchema(type: Int.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let op = (try? arguments.value(String.self, forProperty: "operation")) ?? ""
+        let path = (try? arguments.value(String.self, forProperty: "path")) ?? ""
+        let line = (try? arguments.value(Int.self, forProperty: "line")) ?? 1
+        let character = (try? arguments.value(Int.self, forProperty: "character")) ?? 1
+        guard !op.isEmpty, !path.isEmpty else {
+            return "Error: operation and path are required."
+        }
+        return await SerializedLSPActor.shared.query(operation: op, path: path, line: line, character: character)
+    }
+}
+
+nonisolated struct VerifyInShadowTool: FoundationModels.Tool {
+    let name = "verify_in_shadow"
+    let description = "macOS APFS Copy-on-Write superpower: clones the active workspace in O(1) (~0 MB extra disk), applies a Codex-style multi-file patch inside the isolated shadow clone, runs verify_command (e.g. 'swift build', 'swift test', 'pytest', 'npm test'), and atomically promotes ONLY the verified modified files to the real workspace if exit code is 0 (leaving the real tree 100% untouched if verification fails)."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "VerifyInShadowArguments",
+            description: "APFS Copy-on-Write shadow verification parameters.",
+            properties: [
+                .init(
+                    name: "patch",
+                    description: "Full Codex-style patch text starting with '*** Begin Patch' and ending with '*** End Patch'.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "verify_command",
+                    description: "Shell command to verify the patched shadow workspace (e.g. 'swift build', 'pytest -q').",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "promote_on_success",
+                    description: "Optional boolean (default true): atomically promote verified changes to the real workspace on exit 0.",
+                    schema: DynamicGenerationSchema(type: Bool.self),
+                    isOptional: true
+                ),
+                .init(
+                    name: "timeout_seconds",
+                    description: "Optional timeout for verify_command in seconds (default 180, max 600).",
+                    schema: DynamicGenerationSchema(type: Int.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let patch = (try? arguments.value(String.self, forProperty: "patch")) ?? ""
+        let verifyCmd = (try? arguments.value(String.self, forProperty: "verify_command")) ?? ""
+        let promote = (try? arguments.value(Bool.self, forProperty: "promote_on_success")) ?? true
+        let timeout = (try? arguments.value(Int.self, forProperty: "timeout_seconds")) ?? 180
+        guard !patch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !verifyCmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "Error: both patch and verify_command are required."
+        }
+        return await APFSShadowWorkspace.verifyPatchInShadow(
+            patchText: patch,
+            verifyCommand: verifyCmd,
+            timeoutSeconds: timeout,
+            promoteOnSuccess: promote
+        )
+    }
+}
+
+nonisolated struct ReadTerminalBufferTool: FoundationModels.Tool {
+    let name = "read_terminal_buffer"
+    let description = "Reads the live rolling output and current working directory from the user's built-in ⌘J interactive Glass terminal drawer. Use when the user references an error or output from their interactive terminal."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "ReadTerminalBufferArguments",
+            description: "Interactive terminal buffer read parameters.",
+            properties: [
+                .init(
+                    name: "max_lines",
+                    description: "Optional maximum trailing lines to read (default 80, max 120).",
+                    schema: DynamicGenerationSchema(type: Int.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let maxLines = (try? arguments.value(Int.self, forProperty: "max_lines")) ?? 80
+        return TerminalBufferBridge.shared.readTail(maxLines: maxLines)
     }
 }
 

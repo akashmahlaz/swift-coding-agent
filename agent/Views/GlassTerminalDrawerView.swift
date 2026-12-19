@@ -13,6 +13,7 @@ struct GlassTerminalDrawerView: View {
     let session: NativeTerminalSession
     let workspaceURL: URL?
     @Binding var drawerHeight: CGFloat
+    var onSendToAgent: ((String) -> Void)? = nil
     let onClose: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -105,6 +106,22 @@ struct GlassTerminalDrawerView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Change terminal directory to active project folder")
+                }
+
+                if let onSendToAgent {
+                    Button {
+                        let tail = TerminalBufferBridge.shared.readTail(maxLines: 50)
+                        onSendToAgent(tail)
+                    } label: {
+                        Label("Send to Agent", systemImage: "sparkles")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.primary.opacity(0.07), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Send recent terminal output to the agent composer")
                 }
 
                 Button {

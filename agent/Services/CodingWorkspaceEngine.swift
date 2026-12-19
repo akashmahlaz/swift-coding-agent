@@ -26,7 +26,9 @@ nonisolated final class WorkspaceContextBridge: Sendable {
 
     func setActiveWorkspacePath(_ path: String?) {
         let cleaned = path?.trimmingCharacters(in: .whitespacesAndNewlines)
-        lock.withLock { $0 = (cleaned?.isEmpty == true) ? nil : cleaned }
+        let normalized = (cleaned?.isEmpty == true) ? nil : cleaned
+        lock.withLock { $0 = normalized }
+        WorkspaceFSEventsWatcher.shared.watch(workspacePath: normalized)
     }
 
     /// Resolves a user/model path into a standardized file URL without restricting access.
@@ -299,6 +301,7 @@ nonisolated enum WorkspaceContextLoader {
 nonisolated enum EditCheckpointStore {
     private static let maxCheckpointsPerWorkspace = 100
     private static let latestBackupLock = OSAllocatedUnfairLock<[String: URL]>(initialState: [:])
+    private static let batchBackupLock = OSAllocatedUnfairLock<[[(url: URL, originalData: Data?)]]>(initialState: [])
 
     static func savePreEditBackup(of fileURL: URL, originalData: Data) {
         let fm = FileManager.default
@@ -356,10 +359,45 @@ nonisolated enum EditCheckpointStore {
         }
         do {
             try data.write(to: url, options: .atomic)
+            HashlineSnapshotStore.shared.invalidate(path: url.path)
             return "Reverted \(url.lastPathComponent) to pre-edit checkpoint."
         } catch {
             return "Revert failed: \(error.localizedDescription)"
         }
+    }
+
+    static func recordBatchCheckpoint(entries: [(url: URL, originalData: Data?)]) {
+        guard !entries.isEmpty else { return }
+        batchBackupLock.withLock { stack in
+            stack.append(entries)
+            if stack.count > 25 { stack.removeFirst(stack.count - 25) }
+        }
+    }
+
+    static func hasBatchCheckpoint() -> Bool {
+        batchBackupLock.withLock { !$0.isEmpty }
+    }
+
+    static func revertLastBatch() -> String {
+        guard let batch = batchBackupLock.withLock({ $0.popLast() }), !batch.isEmpty else {
+            return "No multi-file patch checkpoint available."
+        }
+        let fm = FileManager.default
+        var restored = 0
+        for entry in batch.reversed() {
+            if let orig = entry.originalData {
+                if (try? orig.write(to: entry.url, options: .atomic)) != nil {
+                    HashlineSnapshotStore.shared.invalidate(path: entry.url.path)
+                    restored += 1
+                }
+            } else {
+                if (try? fm.removeItem(at: entry.url)) != nil {
+                    HashlineSnapshotStore.shared.invalidate(path: entry.url.path)
+                    restored += 1
+                }
+            }
+        }
+        return "Reverted \(restored) file(s) from multi-file checkpoint."
     }
 }
 
@@ -782,13 +820,15 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
         let rawEnd = endLine ?? (requestedStart + defaultWindow - 1)
         let clampedEnd = min(totalLines, max(requestedStart, min(rawEnd, requestedStart + maxWindow - 1)))
 
+        let snapshot = HashlineSnapshotStore.shared.record(url: url, data: data, lines: allLines)
         let charBudget = 24_000
-        var out: [String] = ["File: \(url.path) (lines \(requestedStart)-\(clampedEnd) of \(totalLines))"]
+        var out: [String] = ["File: \(url.path) [#\(snapshot.fileTag)] (lines \(requestedStart)-\(clampedEnd) of \(totalLines))"]
         var charCount = out[0].count
         var actualEnd = requestedStart - 1
 
         for lineIdx in (requestedStart - 1)..<clampedEnd {
-            let formatted = "\(lineIdx + 1): \(allLines[lineIdx])"
+            let hash = lineIdx < snapshot.lineHashes.count ? snapshot.lineHashes[lineIdx] : HashlineSnapshotStore.lineHash(allLines[lineIdx])
+            let formatted = "\(lineIdx + 1):\(hash) | \(allLines[lineIdx])"
             if charCount + formatted.count + 1 > charBudget && actualEnd >= requestedStart {
                 out.append("… [Truncated at \(charBudget) chars; call read_file with start_line=\(lineIdx + 1) to continue]")
                 break
@@ -872,13 +912,13 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
         }
 
         let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
-        var formatted: [String] = []
-        for line in rawLines.prefix(limit) {
+        let relativeLines = rawLines.map { line -> String in
             let rel = line.hasPrefix(rootPrefix) ? String(line.dropFirst(rootPrefix.count)) : line
-            formatted.append(rel.count > 220 ? String(rel.prefix(220)) + "…" : rel)
+            return rel.count > 220 ? String(rel.prefix(220)) + "…" : rel
         }
+        var formatted = QLogBM25Ranker.rankSearchHits(relativeLines, query: query, limit: limit)
         if rawLines.count > limit {
-            formatted.append("[Showing first \(limit) of \(rawLines.count) matches. Narrow query or path.]")
+            formatted.append("[Showing top \(limit) q-log BM25 ranked of \(rawLines.count) matches. Narrow query or path.]")
         }
         return formatted.joined(separator: "\n")
     }
@@ -975,7 +1015,8 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
         defer { fileLock.unlock() }
 
         let fm = FileManager.default
-        let targetOld = oldText ?? ""
+        let targetOld = HashlineSnapshotStore.stripEchoedHashlinePrefixes(in: oldText ?? "")
+        let newText = HashlineSnapshotStore.stripEchoedHashlinePrefixes(in: newText)
 
         // Creating a new file or full overwrite when old_text is omitted/empty
         if targetOld.isEmpty {
@@ -1178,48 +1219,7 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
     }
 
     private func buildCompactUnifiedDiff(original: String, updated: String, maxLines: Int) -> String {
-        let oldLines = original.components(separatedBy: .newlines)
-        let newLines = updated.components(separatedBy: .newlines)
-
-        var prefixCount = 0
-        let minLen = min(oldLines.count, newLines.count)
-        while prefixCount < minLen && oldLines[prefixCount] == newLines[prefixCount] {
-            prefixCount += 1
-        }
-
-        var suffixCount = 0
-        while suffixCount < (minLen - prefixCount)
-            && oldLines[oldLines.count - 1 - suffixCount] == newLines[newLines.count - 1 - suffixCount] {
-            suffixCount += 1
-        }
-
-        let oldEnd = oldLines.count - suffixCount
-        let newEnd = newLines.count - suffixCount
-        let removedCount = max(0, oldEnd - prefixCount)
-        let addedCount = max(0, newEnd - prefixCount)
-
-        let ctxStart = max(0, prefixCount - 2)
-        let ctxEndOld = min(oldLines.count, oldEnd + 2)
-
-        var out: [String] = ["@@ -\(prefixCount + 1),\(removedCount) +\(prefixCount + 1),\(addedCount) @@"]
-        for i in ctxStart..<prefixCount {
-            out.append(" \(oldLines[i])")
-        }
-        for i in prefixCount..<oldEnd {
-            out.append("-\(oldLines[i])")
-        }
-        for i in prefixCount..<newEnd {
-            out.append("+\(newLines[i])")
-        }
-        for i in oldEnd..<ctxEndOld {
-            out.append(" \(oldLines[i])")
-        }
-
-        if out.count > maxLines {
-            let head = out.prefix(maxLines - 1)
-            return head.joined(separator: "\n") + "\n… [\(out.count - (maxLines - 1)) more diff lines]"
-        }
-        return out.joined(separator: "\n")
+        HistogramDiffEngine.unifiedDiff(original: original, updated: updated, contextLines: 2, maxLines: maxLines)
     }
 
     private func lineNumber(at index: String.Index, in text: String) -> Int {
@@ -1243,7 +1243,7 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
     /// `*** Begin Patch` / `*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** Move to:` / `@@` / `*** End Patch`.
     /// Validates every file and hunk in memory first, saves pre-edit checkpoints, writes atomically
     /// with full rollback on any I/O failure, and runs fast post-edit syntax diagnostics.
-    func applyPatch(_ patchText: String) -> String {
+    func applyPatch(_ patchText: String, saveCheckpoints: Bool = true) -> String {
         let normalized = patchText.replacingOccurrences(of: "\r\n", with: "\n")
         let rawLines = normalized.components(separatedBy: "\n")
 
@@ -1379,36 +1379,43 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
                     }
                     let prev = try? Data(contentsOf: url)
-                    if let prev { EditCheckpointStore.savePreEditBackup(of: url, originalData: prev) }
+                    if saveCheckpoints, let prev { EditCheckpointStore.savePreEditBackup(of: url, originalData: prev) }
                     try Data(content.utf8).write(to: url, options: .atomic)
+                    HashlineSnapshotStore.shared.invalidate(path: url.path)
                     appliedBackups.append((url, prev))
                     summaries.append("+ Added \(url.path)")
                     if let d = PostEditDiagnostics.check(url: url) { diagnostics.append(d) }
 
                 case .delete(let url):
                     let prev = try? Data(contentsOf: url)
-                    if let prev { EditCheckpointStore.savePreEditBackup(of: url, originalData: prev) }
+                    if saveCheckpoints, let prev { EditCheckpointStore.savePreEditBackup(of: url, originalData: prev) }
                     try fm.removeItem(at: url)
+                    HashlineSnapshotStore.shared.invalidate(path: url.path)
                     appliedBackups.append((url, prev))
                     summaries.append("- Deleted \(url.path)")
 
                 case .update(let url, let moveTo, let origData, let origText, let updatedText):
-                    EditCheckpointStore.savePreEditBackup(of: url, originalData: origData)
+                    if saveCheckpoints { EditCheckpointStore.savePreEditBackup(of: url, originalData: origData) }
                     let targetURL = moveTo ?? url
                     let parent = targetURL.deletingLastPathComponent()
                     if !fm.fileExists(atPath: parent.path) {
                         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
                     }
                     try Data(updatedText.utf8).write(to: targetURL, options: .atomic)
+                    HashlineSnapshotStore.shared.invalidate(path: targetURL.path)
                     appliedBackups.append((targetURL, targetURL == url ? origData : (try? Data(contentsOf: targetURL))))
                     if let moveTo, moveTo.path != url.path {
                         try fm.removeItem(at: url)
+                        HashlineSnapshotStore.shared.invalidate(path: url.path)
                         appliedBackups.append((url, origData))
                     }
                     let diff = buildCompactUnifiedDiff(original: origText, updated: updatedText, maxLines: 25)
                     summaries.append("~ Updated \(targetURL.path)\n\(diff)")
                     if let d = PostEditDiagnostics.check(url: targetURL) { diagnostics.append(d) }
                 }
+            }
+            if saveCheckpoints && appliedBackups.count > 1 {
+                EditCheckpointStore.recordBatchCheckpoint(entries: appliedBackups.map { ($0.url, $0.previousData) })
             }
         } catch {
             for entry in appliedBackups.reversed() {

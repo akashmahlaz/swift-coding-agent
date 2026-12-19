@@ -205,6 +205,9 @@ struct ContentView: View {
                                 session: terminalSession,
                                 workspaceURL: thread.resolvedWorkspaceURL,
                                 drawerHeight: $terminalHeight,
+                                onSendToAgent: { output in
+                                    draftText = "Diagnose and fix this terminal output:\n```\n\(output)\n```"
+                                },
                                 onClose: {
                                     withAnimation(.snappy(duration: 0.24)) {
                                         isTerminalOpen = false

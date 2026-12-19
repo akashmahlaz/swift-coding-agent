@@ -9,6 +9,35 @@ import Foundation
 import Observation
 import os
 
+// MARK: - Thread-Safe Terminal Output Bridge (Lets the Coding Agent Read Live ⌘J Terminal Output)
+
+nonisolated final class TerminalBufferBridge: Sendable {
+    static let shared = TerminalBufferBridge()
+
+    private let lock = OSAllocatedUnfairLock<(cwd: String, text: String)>(initialState: ("", ""))
+
+    private init() {}
+
+    func update(cwd: String, plainText: String) {
+        let lines = plainText.components(separatedBy: .newlines)
+        let tail = lines.count > 120 ? lines.suffix(120).joined(separator: "\n") : plainText
+        let capped = tail.count > 14_000 ? String(tail.suffix(14_000)) : tail
+        lock.withLock { $0 = (cwd, capped) }
+    }
+
+    func readTail(maxLines: Int = 80) -> String {
+        let state = lock.withLock { $0 }
+        let trimmed = state.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return "Interactive terminal buffer is empty (open with ⌘J and run a command first)."
+        }
+        let lines = trimmed.components(separatedBy: .newlines)
+        let clamped = max(10, min(maxLines, 120))
+        let slice = lines.suffix(clamped).joined(separator: "\n")
+        return "Interactive Terminal (cwd: \(state.cwd), last \(min(lines.count, clamped)) lines):\n\(slice)"
+    }
+}
+
 // MARK: - Native Darwin POSIX PTY Interactive Terminal Session (Zero Dependencies)
 
 /// Interactive macOS terminal session backed by a real Darwin POSIX PTY (`openpty` + `posix_spawn`
@@ -292,6 +321,7 @@ final class NativeTerminalSession {
         buffer.setAttributedString(NSAttributedString())
         cursorLineStartOffset = 0
         cursorOffset = 0
+        TerminalBufferBridge.shared.update(cwd: currentDirectory, plainText: "")
         outputVersion &+= 1
     }
 
@@ -425,6 +455,7 @@ final class NativeTerminalSession {
             cursorOffset = max(0, cursorOffset - dropLen)
         }
         buffer.endEditing()
+        TerminalBufferBridge.shared.update(cwd: currentDirectory, plainText: buffer.string)
 
         outputVersion &+= 1
     }
