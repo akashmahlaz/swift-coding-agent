@@ -11,6 +11,7 @@ import SwiftUI
 struct ConversationCanvasView: View {
     let thread: AgentThread
     let runtime: AgentRuntime
+    var bottomInset: CGFloat = 124
 
     @Environment(\.modelContext) private var modelContext
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
@@ -56,6 +57,7 @@ struct ConversationCanvasView: View {
                 .padding(.bottom, 24)
                 .frame(maxWidth: .infinity)
             }
+            .safeAreaPadding(.bottom, bottomInset)
             .defaultScrollAnchor(.top, for: .alignment)
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(.bottom, for: .sizeChanges)
@@ -78,9 +80,13 @@ struct ConversationCanvasView: View {
                 scrollPosition.scrollTo(edge: .bottom)
             }
             .onChange(of: thread.messages.count) { _, _ in
-                isNearBottom = true
-                withAnimation(.easeOut(duration: 0.2)) {
-                    scrollPosition.scrollTo(edge: .bottom)
+                // .defaultScrollAnchor(.bottom, for: .sizeChanges) natively pins the viewport when
+                // already at the bottom; only scroll explicitly if the user had scrolled up.
+                if !isNearBottom {
+                    isNearBottom = true
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        scrollPosition.scrollTo(edge: .bottom)
+                    }
                 }
             }
 
@@ -97,7 +103,7 @@ struct ConversationCanvasView: View {
                 }
                 .buttonStyle(.glass)
                 .buttonBorderShape(.circle)
-                .padding(.bottom, 14)
+                .padding(.bottom, bottomInset + 10)
                 .transition(.scale(scale: 0.85).combined(with: .opacity))
                 .accessibilityLabel("Scroll to bottom")
                 .help("Jump to latest message")
@@ -408,7 +414,14 @@ private struct MessageRowView: View {
                     }
                     .padding(.horizontal, 4)
                     .padding(.vertical, 2)
-                    .glassEffect(.clear.interactive(), in: .capsule)
+                    .background(
+                        Capsule()
+                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05))
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.05), lineWidth: 0.5)
+                    )
                     .opacity(isHovered || copied || isTelemetryPopoverPresented ? 1 : 0)
                     .animation(.easeInOut(duration: 0.16), value: isHovered)
                 }
@@ -465,7 +478,14 @@ private struct MessageRowView: View {
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
-        .glassEffect(.clear.interactive(), in: .capsule)
+        .background(
+            Capsule()
+                .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05))
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.05), lineWidth: 0.5)
+        )
         .opacity(isHovered || copied ? 1 : 0)
         .animation(.easeInOut(duration: 0.16), value: isHovered)
     }

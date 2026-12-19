@@ -27,6 +27,7 @@ struct ContentView: View {
     @State private var sidebarToggleCount: Int = 0
     @State private var newChatBounceCount: Int = 0
     @State private var handledNewThreadRequestCount: Int = 0
+    @State private var dockHeight: CGFloat = 112
 
     // Native SwiftUI async Markdown export state (zero NSSavePanel.runModal)
     @State private var isExportingMarkdown: Bool = false
@@ -139,65 +140,65 @@ struct ContentView: View {
             .toolbar(removing: .sidebarToggle)
         } detail: {
             ZStack {
+                // Native macOS 27 semantic canvas (underPageBackgroundColor gives real optical
+                // contrast behind Liquid Glass in both Light & Dark mode, with zero custom hex).
+                Color(nsColor: .underPageBackgroundColor)
+                    .ignoresSafeArea()
+
                 if let thread = activeThread {
                     let isEmpty = thread.messages.isEmpty
 
-                    // Native macOS 27 semantic canvas (underPageBackgroundColor gives real optical
-                    // contrast behind Liquid Glass in both Light & Dark mode, with zero custom hex).
-                    Color(nsColor: .underPageBackgroundColor)
-                        .ignoresSafeArea()
+                    // Keep ConversationCanvasView mounted continuously so sending the first
+                    // message never cold-mounts a ScrollView or tears down a safeAreaBar.
+                    ConversationCanvasView(
+                        thread: thread,
+                        runtime: runtime,
+                        bottomInset: max(112, dockHeight + 12)
+                    )
+                    .opacity(isEmpty ? 0 : 1)
+                    .allowsHitTesting(!isEmpty)
 
-                    if isEmpty {
-                        VStack(spacing: 0) {
-                            Spacer(minLength: 0)
+                    // Single persistent FloatingCommandDock across empty and active states:
+                    // NEVER destroy or cross-fade GlassEffectContainer / _NSGlassEffectWindow
+                    // when isEmpty flips true -> false, eliminating the 1-frame black flash
+                    // and AppKit pre-commit entanglement warnings.
+                    VStack(spacing: 0) {
+                        Spacer(minLength: 0)
 
+                        if isEmpty {
                             Text(heroGreeting)
                                 .font(heroFont)
                                 .tracking(heroTracking)
                                 .foregroundStyle(.primary.opacity(0.92))
                                 .multilineTextAlignment(.center)
                                 .padding(.bottom, 26)
-                                .transition(.opacity.combined(with: .move(edge: .top)))
+                                .transition(.opacity)
+                        }
 
-                            FloatingCommandDock(
-                                draftText: $draftText,
-                                attachments: $draftAttachments,
-                                selectedModelID: modelBinding(for: thread),
-                                workspaceURL: workspaceBinding(for: thread),
-                                runtime: runtime,
-                                isHeroCentered: true,
-                                onSend: { sendDraft(in: thread) },
-                                onStop: { runtime.stopGenerating() }
-                            )
+                        FloatingCommandDock(
+                            draftText: $draftText,
+                            attachments: $draftAttachments,
+                            selectedModelID: modelBinding(for: thread),
+                            workspaceURL: workspaceBinding(for: thread),
+                            runtime: runtime,
+                            isHeroCentered: isEmpty,
+                            onSend: { sendDraft(in: thread) },
+                            onStop: { runtime.stopGenerating() }
+                        )
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.size.height
+                        } action: { newHeight in
+                            if newHeight > 0 {
+                                dockHeight = newHeight
+                            }
+                        }
 
+                        if isEmpty {
                             Spacer(minLength: 0)
                         }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .transition(.opacity)
-                    } else {
-                        // Official macOS 27 safeAreaBar(edge: .bottom) natively insets the ScrollView
-                        // and extends the soft scroll edge effect behind the floating composer dock.
-                        ConversationCanvasView(
-                            thread: thread,
-                            runtime: runtime
-                        )
-                        .safeAreaBar(edge: .bottom, spacing: 0) {
-                            FloatingCommandDock(
-                                draftText: $draftText,
-                                attachments: $draftAttachments,
-                                selectedModelID: modelBinding(for: thread),
-                                workspaceURL: workspaceBinding(for: thread),
-                                runtime: runtime,
-                                isHeroCentered: false,
-                                onSend: { sendDraft(in: thread) },
-                                onStop: { runtime.stopGenerating() }
-                            )
-                        }
-                        .transition(.opacity)
                     }
-                } else {
-                    Color(nsColor: .underPageBackgroundColor)
-                        .ignoresSafeArea()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .animation(.spring(response: 0.36, dampingFraction: 0.90), value: isEmpty)
                 }
             }
             .overlay(alignment: .topLeading) {
@@ -238,7 +239,6 @@ struct ContentView: View {
                 .padding(.leading, columnVisibility == .detailOnly ? 78 : 14)
                 .animation(.snappy(duration: 0.25), value: columnVisibility)
             }
-            .animation(.spring(response: 0.45, dampingFraction: 0.88), value: activeThread?.messages.isEmpty ?? true)
             .navigationTitle("")
             .toolbar(removing: .title)
             .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)

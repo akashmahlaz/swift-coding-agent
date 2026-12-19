@@ -82,7 +82,11 @@ struct FloatingCommandDock: View {
             .onSubmit {
                 if canSend {
                     voiceInput?.stop()
-                    onSend()
+                    // Defer state mutation out of AppKit's synchronous NSTextField commit phase
+                    // to prevent NSCGSTransactionCreatedDuringCommitError and 1-frame glass flashes.
+                    DispatchQueue.main.async {
+                        onSend()
+                    }
                 }
             }
             .padding(.horizontal, 4)
@@ -95,58 +99,62 @@ struct FloatingCommandDock: View {
                     workspaceFolderPill(folderURL)
                 }
 
-                if runtime.isGenerating {
-                    HStack(spacing: 6) {
-                        ProgressView()
-                            .controlSize(.mini)
+                Group {
+                    if runtime.isGenerating {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.mini)
 
-                        Text(runtime.activeStatusText.isEmpty ? "Responding…" : runtime.activeStatusText)
-                            .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.leading, 2)
-                    .transition(.opacity)
-                } else if case .recording = voiceInput?.state {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 7, height: 7)
-                        Text("Listening…")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.leading, 2)
-                    .transition(.opacity)
-                } else if case .preparing(let status) = voiceInput?.state {
-                    HStack(spacing: 6) {
-                        ProgressView()
-                            .controlSize(.mini)
-                        Text(status)
-                            .font(.system(size: 12, weight: .regular))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.leading, 2)
-                    .transition(.opacity)
-                } else if case .error(let message) = voiceInput?.state {
-                    Text(message)
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundStyle(Color.red.opacity(0.85))
-                        .lineLimit(1)
+                            Text(runtime.activeStatusText.isEmpty ? "Responding…" : runtime.activeStatusText)
+                                .font(.system(size: 12, weight: .regular))
+                                .foregroundStyle(.secondary)
+                        }
                         .padding(.leading, 2)
                         .transition(.opacity)
-                } else if isDropTargeted {
-                    HStack(spacing: 5) {
-                        Image(systemName: "doc.badge.plus")
-                            .font(.system(size: 12, weight: .medium))
-                            .symbolRenderingMode(.hierarchical)
-                            .foregroundStyle(Color.accentColor)
-                        Text("Drop a folder, files, or images")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Color.accentColor)
+                    } else if case .recording = voiceInput?.state {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 7, height: 7)
+                            Text("Listening…")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.leading, 2)
+                        .transition(.opacity)
+                    } else if case .preparing(let status) = voiceInput?.state {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.mini)
+                            Text(status)
+                                .font(.system(size: 12, weight: .regular))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.leading, 2)
+                        .transition(.opacity)
+                    } else if case .error(let message) = voiceInput?.state {
+                        Text(message)
+                            .font(.system(size: 11.5, weight: .regular))
+                            .foregroundStyle(Color.red.opacity(0.85))
+                            .lineLimit(1)
+                            .padding(.leading, 2)
+                            .transition(.opacity)
+                    } else if isDropTargeted {
+                        HStack(spacing: 5) {
+                            Image(systemName: "doc.badge.plus")
+                                .font(.system(size: 12, weight: .medium))
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundStyle(Color.accentColor)
+                            Text("Drop a folder, files, or images")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .padding(.leading, 2)
+                        .transition(.opacity)
                     }
-                    .padding(.leading, 2)
-                    .transition(.opacity)
                 }
+                .animation(.easeInOut(duration: 0.16), value: runtime.isGenerating)
+                .animation(.easeInOut(duration: 0.15), value: isDropTargeted)
 
                 Spacer(minLength: 8)
 
@@ -157,6 +165,7 @@ struct FloatingCommandDock: View {
                 actionButton
             }
         }
+        .animation(.snappy(duration: 0.2), value: attachments.count)
         .padding(.horizontal, 16)
         .padding(.top, attachments.isEmpty ? 15 : 13)
         .padding(.bottom, 12)
@@ -171,9 +180,6 @@ struct FloatingCommandDock: View {
         .onDrop(of: [.image, .fileURL], isTargeted: $isDropTargeted) { providers in
             handleDroppedProviders(providers)
         }
-        .animation(.snappy(duration: 0.2), value: attachments.count)
-        .animation(.easeInOut(duration: 0.16), value: runtime.isGenerating)
-        .animation(.easeInOut(duration: 0.15), value: isDropTargeted)
         .onAppear {
             if isHeroCentered {
                 isComposerFocused = true
@@ -530,47 +536,44 @@ struct FloatingCommandDock: View {
         .accessibilityLabel(isRecording ? "Stop voice dictation" : "Start voice dictation")
     }
 
-    // MARK: - Interactive Liquid Glass Send / Stop Orb (SF Symbols Magic Replace)
+    // MARK: - Interactive Liquid Glass Send / Stop Orb (Single Persistent Glass Identity)
 
-    @ViewBuilder
     private var actionButton: some View {
-        if runtime.isGenerating {
-            Button(action: onStop) {
-                Image(systemName: "stop.fill")
-                    .font(.system(size: 11, weight: .semibold))
-                    .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
-                    .frame(width: 24, height: 24)
-            }
-            .buttonStyle(.glass)
-            .buttonBorderShape(.circle)
-            .accessibilityLabel("Stop generating")
-            .help("Stop generating")
-        } else if canSend {
-            Button {
+        let isGenerating = runtime.isGenerating
+        let isEnabled = isGenerating || canSend
+
+        return Button {
+            if isGenerating {
+                onStop()
+            } else if canSend {
                 voiceInput?.stop()
-                onSend()
-            } label: {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
-                    .frame(width: 24, height: 24)
+                DispatchQueue.main.async {
+                    onSend()
+                }
             }
-            .buttonStyle(.glassProminent)
-            .buttonBorderShape(.circle)
-            .keyboardShortcut(.return, modifiers: [.command])
-            .accessibilityLabel("Send message")
-            .help("Send (⌘Return)")
-        } else {
-            Button(action: {}) {
-                Image(systemName: "arrow.up")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .frame(width: 24, height: 24)
-            }
-            .buttonStyle(.glass)
-            .buttonBorderShape(.circle)
-            .disabled(true)
-            .accessibilityLabel("Send message")
+        } label: {
+            Image(systemName: isGenerating ? "stop.fill" : "arrow.up")
+                .font(.system(size: isGenerating ? 11 : 13.5, weight: .semibold))
+                .foregroundStyle(
+                    canSend
+                        ? Color.white
+                        : (isGenerating ? Color.primary : Color.secondary.opacity(0.5))
+                )
+                .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
+                .frame(width: 30, height: 30)
+                .contentShape(Circle())
         }
+        .buttonStyle(.plain)
+        .glassEffect(
+            canSend
+                ? .regular.tint(Color.accentColor).interactive()
+                : .regular.interactive(),
+            in: .circle
+        )
+        .disabled(!isEnabled)
+        .keyboardShortcut(.return, modifiers: [.command])
+        .accessibilityLabel(isGenerating ? "Stop generating" : "Send message")
+        .help(isGenerating ? "Stop generating" : "Send (⌘Return)")
     }
 
     // MARK: - Approval Bar
