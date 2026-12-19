@@ -296,8 +296,9 @@ nonisolated enum WorkspaceContextLoader {
 
 // MARK: - Lightweight Per-Edit Checkpoint Store (Zero Repo Pollution, Instant Rollback Trail)
 
-private nonisolated enum EditCheckpointStore {
+nonisolated enum EditCheckpointStore {
     private static let maxCheckpointsPerWorkspace = 100
+    private static let latestBackupLock = OSAllocatedUnfairLock<[String: URL]>(initialState: [:])
 
     static func savePreEditBackup(of fileURL: URL, originalData: Data) {
         let fm = FileManager.default
@@ -319,7 +320,10 @@ private nonisolated enum EditCheckpointStore {
         let stamp = Int(Date().timeIntervalSince1970 * 1000)
         let safeName = fileURL.lastPathComponent.replacingOccurrences(of: "/", with: "_")
         let dest = dir.appendingPathComponent("\(stamp)_\(safeName).bak")
-        try? originalData.write(to: dest, options: .atomic)
+        if (try? originalData.write(to: dest, options: .atomic)) != nil {
+            let canonical = fileURL.standardizedFileURL.path
+            latestBackupLock.withLock { $0[canonical] = dest }
+        }
 
         // Prune oldest backups beyond 100 per workspace
         if let items = try? fm.contentsOfDirectory(
@@ -336,6 +340,100 @@ private nonisolated enum EditCheckpointStore {
                 try? fm.removeItem(at: old)
             }
         }
+    }
+
+    static func hasCheckpoint(for rawPath: String) -> Bool {
+        let url = WorkspaceContextBridge.shared.resolveURL(for: rawPath)
+        guard let backup = latestBackupLock.withLock({ $0[url.path] }) else { return false }
+        return FileManager.default.fileExists(atPath: backup.path)
+    }
+
+    static func revertFile(at rawPath: String) -> String {
+        let url = WorkspaceContextBridge.shared.resolveURL(for: rawPath)
+        guard let backup = latestBackupLock.withLock({ $0[url.path] }),
+              let data = try? Data(contentsOf: backup) else {
+            return "No pre-edit checkpoint found for \(url.lastPathComponent)."
+        }
+        do {
+            try data.write(to: url, options: .atomic)
+            return "Reverted \(url.lastPathComponent) to pre-edit checkpoint."
+        } catch {
+            return "Revert failed: \(error.localizedDescription)"
+        }
+    }
+}
+
+// MARK: - Fast Native Post-Edit Syntax Diagnostics (OpenCode / Aider Loop)
+
+private nonisolated enum PostEditDiagnostics {
+    /// Runs a lightweight (<2s) native syntax check right after an edit so the model catches
+    /// syntax typos immediately without misinterpreting the edit itself as failed.
+    static func check(url: URL) -> String? {
+        let ext = url.pathExtension.lowercased()
+        switch ext {
+        case "json":
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            do {
+                _ = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+                return "Post-edit syntax check (JSON): OK"
+            } catch {
+                return "Post-edit diagnostics (JSON syntax error): \(error.localizedDescription)"
+            }
+        case "swift":
+            return runQuickCheck(
+                executable: "/usr/bin/swiftc",
+                args: ["-frontend", "-parse", "-swift-version", "5", url.path],
+                label: "Swift"
+            )
+        case "py":
+            return runQuickCheck(
+                executable: "/usr/bin/python3",
+                args: ["-m", "py_compile", url.path],
+                label: "Python"
+            )
+        case "sh", "zsh":
+            return runQuickCheck(
+                executable: "/bin/zsh",
+                args: ["-n", url.path],
+                label: "zsh"
+            )
+        default:
+            return nil
+        }
+    }
+
+    private static func runQuickCheck(executable: String, args: [String], label: String) -> String? {
+        guard FileManager.default.isExecutableFile(atPath: executable) else { return nil }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = args
+        proc.standardInput = FileHandle.nullDevice
+        let errPipe = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+        } catch {
+            return nil
+        }
+
+        let deadline = Date().addingTimeInterval(2.5)
+        while proc.isRunning && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        if proc.isRunning {
+            proc.terminate()
+            return nil
+        }
+        proc.waitUntilExit()
+        if proc.terminationStatus == 0 {
+            return "Post-edit syntax check (\(label)): OK"
+        }
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !errText.isEmpty else { return nil }
+        let capped = errText.components(separatedBy: .newlines).prefix(10).joined(separator: "\n")
+        return "Post-edit diagnostics (\(label) syntax errors):\n\(capped)"
     }
 }
 
@@ -1017,7 +1115,11 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
             }
             try outData.write(to: url, options: .atomic)
             let diff = buildCompactUnifiedDiff(original: originalText, updated: updatedText, maxLines: 45)
-            return "Edited \(url.path)\(matchNote) (atomic).\n\(diff)"
+            var response = "Edit applied successfully to \(url.path)\(matchNote) (atomic).\n\(diff)"
+            if let diag = PostEditDiagnostics.check(url: url) {
+                response += "\n\(diag)"
+            }
+            return response
         } catch {
             return "Error saving \(url.path): \(error.localizedDescription)"
         }
@@ -1135,7 +1237,235 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
         return ranges
     }
 
-    // MARK: - 6. Isolated Persistent Native /bin/zsh Shell Runner (Never Blocks File Reads!)
+    // MARK: - 6. Codex-Grade Multi-File Atomic Patch Applier (Verify-Then-Execute + 4-Pass Seek)
+
+    /// Parses and atomically applies a multi-file Codex `apply_patch` envelope:
+    /// `*** Begin Patch` / `*** Add File:` / `*** Update File:` / `*** Delete File:` / `*** Move to:` / `@@` / `*** End Patch`.
+    /// Validates every file and hunk in memory first, saves pre-edit checkpoints, writes atomically
+    /// with full rollback on any I/O failure, and runs fast post-edit syntax diagnostics.
+    func applyPatch(_ patchText: String) -> String {
+        let normalized = patchText.replacingOccurrences(of: "\r\n", with: "\n")
+        let rawLines = normalized.components(separatedBy: "\n")
+
+        guard let beginIdx = rawLines.firstIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "*** Begin Patch" }),
+              let endIdx = rawLines.lastIndex(where: { $0.trimmingCharacters(in: .whitespaces) == "*** End Patch" }),
+              beginIdx < endIdx else {
+            return "Error: patch must start with '*** Begin Patch' and end with '*** End Patch'."
+        }
+
+        enum PatchOp {
+            case add(url: URL, content: String)
+            case delete(url: URL)
+            case update(url: URL, moveTo: URL?, originalData: Data, originalText: String, updatedText: String)
+        }
+
+        var ops: [PatchOp] = []
+        let fm = FileManager.default
+        var idx = beginIdx + 1
+
+        while idx < endIdx {
+            let line = rawLines[idx]
+            if line.hasPrefix("*** Add File: ") {
+                let path = String(line.dropFirst("*** Add File: ".count)).trimmingCharacters(in: .whitespaces)
+                let url = WorkspaceContextBridge.shared.resolveURL(for: path)
+                idx += 1
+                var addedLines: [String] = []
+                while idx < endIdx && !rawLines[idx].hasPrefix("*** ") {
+                    let l = rawLines[idx]
+                    if l.hasPrefix("+") {
+                        addedLines.append(String(l.dropFirst()))
+                    } else if !l.isEmpty {
+                        return "Error: invalid line inside '*** Add File: \(path)' (lines must start with '+')."
+                    }
+                    idx += 1
+                }
+                ops.append(.add(url: url, content: addedLines.joined(separator: "\n")))
+            } else if line.hasPrefix("*** Delete File: ") {
+                let path = String(line.dropFirst("*** Delete File: ".count)).trimmingCharacters(in: .whitespaces)
+                let url = WorkspaceContextBridge.shared.resolveURL(for: path)
+                guard fm.fileExists(atPath: url.path) else {
+                    return "Error: cannot delete non-existent file: \(url.path)"
+                }
+                ops.append(.delete(url: url))
+                idx += 1
+            } else if line.hasPrefix("*** Update File: ") {
+                let path = String(line.dropFirst("*** Update File: ".count)).trimmingCharacters(in: .whitespaces)
+                let url = WorkspaceContextBridge.shared.resolveURL(for: path)
+                idx += 1
+                var moveTo: URL? = nil
+                if idx < endIdx && rawLines[idx].hasPrefix("*** Move to: ") {
+                    let destPath = String(rawLines[idx].dropFirst("*** Move to: ".count)).trimmingCharacters(in: .whitespaces)
+                    moveTo = WorkspaceContextBridge.shared.resolveURL(for: destPath)
+                    idx += 1
+                }
+                guard fm.fileExists(atPath: url.path),
+                      let origData = try? Data(contentsOf: url),
+                      let origText = String(data: origData, encoding: .utf8) else {
+                    return "Error: cannot read UTF-8 file for update: \(url.path)"
+                }
+
+                var hunks: [(oldLines: [String], newLines: [String])] = []
+                var currentOld: [String] = []
+                var currentNew: [String] = []
+                var inHunk = false
+
+                while idx < endIdx && !rawLines[idx].hasPrefix("*** ") {
+                    let l = rawLines[idx]
+                    if l.hasPrefix("@@") {
+                        if inHunk && (!currentOld.isEmpty || !currentNew.isEmpty) {
+                            hunks.append((currentOld, currentNew))
+                            currentOld = []
+                            currentNew = []
+                        }
+                        inHunk = true
+                    } else if l.hasPrefix(" ") {
+                        inHunk = true
+                        let body = String(l.dropFirst())
+                        currentOld.append(body)
+                        currentNew.append(body)
+                    } else if l.hasPrefix("-") {
+                        inHunk = true
+                        currentOld.append(String(l.dropFirst()))
+                    } else if l.hasPrefix("+") {
+                        inHunk = true
+                        currentNew.append(String(l.dropFirst()))
+                    } else if l == "*** End of File" {
+                        break
+                    }
+                    idx += 1
+                }
+                if inHunk && (!currentOld.isEmpty || !currentNew.isEmpty) {
+                    hunks.append((currentOld, currentNew))
+                }
+
+                let usesCRLF = origText.contains("\r\n")
+                let nl = usesCRLF ? "\r\n" : "\n"
+                var fileLines = origText.components(separatedBy: nl)
+                var searchCursor = 0
+
+                for (hunkIdx, hunk) in hunks.enumerated() {
+                    if hunk.oldLines.isEmpty {
+                        fileLines.append(contentsOf: hunk.newLines)
+                        continue
+                    }
+                    guard let matchPos = seekSequence4Pass(in: fileLines, needle: hunk.oldLines, startAt: searchCursor) else {
+                        return "Error: hunk #\(hunkIdx + 1) failed to match in \(url.path). Re-read the file with read_file."
+                    }
+                    fileLines.replaceSubrange(matchPos..<(matchPos + hunk.oldLines.count), with: hunk.newLines)
+                    searchCursor = matchPos + hunk.newLines.count
+                }
+
+                let updatedText = fileLines.joined(separator: nl)
+                ops.append(.update(url: url, moveTo: moveTo, originalData: origData, originalText: origText, updatedText: updatedText))
+            } else {
+                idx += 1
+            }
+        }
+
+        guard !ops.isEmpty else {
+            return "Error: patch contained no file operations."
+        }
+
+        var appliedBackups: [(url: URL, previousData: Data?)] = []
+        var summaries: [String] = []
+        var diagnostics: [String] = []
+
+        do {
+            for op in ops {
+                switch op {
+                case .add(let url, let content):
+                    let parent = url.deletingLastPathComponent()
+                    if !fm.fileExists(atPath: parent.path) {
+                        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                    }
+                    let prev = try? Data(contentsOf: url)
+                    if let prev { EditCheckpointStore.savePreEditBackup(of: url, originalData: prev) }
+                    try Data(content.utf8).write(to: url, options: .atomic)
+                    appliedBackups.append((url, prev))
+                    summaries.append("+ Added \(url.path)")
+                    if let d = PostEditDiagnostics.check(url: url) { diagnostics.append(d) }
+
+                case .delete(let url):
+                    let prev = try? Data(contentsOf: url)
+                    if let prev { EditCheckpointStore.savePreEditBackup(of: url, originalData: prev) }
+                    try fm.removeItem(at: url)
+                    appliedBackups.append((url, prev))
+                    summaries.append("- Deleted \(url.path)")
+
+                case .update(let url, let moveTo, let origData, let origText, let updatedText):
+                    EditCheckpointStore.savePreEditBackup(of: url, originalData: origData)
+                    let targetURL = moveTo ?? url
+                    let parent = targetURL.deletingLastPathComponent()
+                    if !fm.fileExists(atPath: parent.path) {
+                        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                    }
+                    try Data(updatedText.utf8).write(to: targetURL, options: .atomic)
+                    appliedBackups.append((targetURL, targetURL == url ? origData : (try? Data(contentsOf: targetURL))))
+                    if let moveTo, moveTo.path != url.path {
+                        try fm.removeItem(at: url)
+                        appliedBackups.append((url, origData))
+                    }
+                    let diff = buildCompactUnifiedDiff(original: origText, updated: updatedText, maxLines: 25)
+                    summaries.append("~ Updated \(targetURL.path)\n\(diff)")
+                    if let d = PostEditDiagnostics.check(url: targetURL) { diagnostics.append(d) }
+                }
+            }
+        } catch {
+            for entry in appliedBackups.reversed() {
+                if let prev = entry.previousData {
+                    try? prev.write(to: entry.url, options: .atomic)
+                } else {
+                    try? fm.removeItem(at: entry.url)
+                }
+            }
+            return "Error applying patch (all changes rolled back): \(error.localizedDescription)"
+        }
+
+        var out = "Patch applied successfully (\(ops.count) file(s)):\n" + summaries.joined(separator: "\n\n")
+        if !diagnostics.isEmpty {
+            out += "\n\n" + diagnostics.joined(separator: "\n")
+        }
+        return out
+    }
+
+    /// Codex 4-pass sequence locator: exact -> rstrip -> trim -> Unicode-normalized.
+    private func seekSequence4Pass(in haystack: [String], needle: [String], startAt: Int) -> Int? {
+        let passes: [(String, String) -> Bool] = [
+            { $0 == $1 },
+            { $0.trimmingTrailingWhitespace() == $1.trimmingTrailingWhitespace() },
+            { $0.trimmingCharacters(in: .whitespaces) == $1.trimmingCharacters(in: .whitespaces) },
+            { $0.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespaces) == $1.precomposedStringWithCanonicalMapping.trimmingCharacters(in: .whitespaces) },
+        ]
+        let limit = haystack.count - needle.count
+        guard limit >= 0 else { return nil }
+        let clampedStart = max(0, min(startAt, limit))
+
+        for compare in passes {
+            for i in clampedStart...limit {
+                var ok = true
+                for j in 0..<needle.count {
+                    if !compare(haystack[i + j], needle[j]) { ok = false; break }
+                }
+                if ok { return i }
+            }
+            if clampedStart > 0 {
+                for i in 0..<clampedStart {
+                    var ok = true
+                    for j in 0..<needle.count {
+                        if !compare(haystack[i + j], needle[j]) { ok = false; break }
+                    }
+                    if ok { return i }
+                }
+            }
+        }
+        return nil
+    }
+
+    // MARK: - 7. Shared Login Shell Environment & Isolated Persistent /bin/zsh Runner
+
+    func resolvedLoginEnvironment() -> [String: String] {
+        LoginShellEnvironment.resolvedEnvironment()
+    }
 
     func runShell(command: String, workingDirectory: String? = nil, timeoutSeconds: Int = 120) async -> String {
         await shellRunner.run(command: command, workingDirectory: workingDirectory, timeoutSeconds: timeoutSeconds)

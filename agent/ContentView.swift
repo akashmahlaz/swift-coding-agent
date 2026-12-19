@@ -28,6 +28,9 @@ struct ContentView: View {
     @State private var newChatBounceCount: Int = 0
     @State private var handledNewThreadRequestCount: Int = 0
     @State private var dockHeight: CGFloat = 112
+    @State private var terminalSession = NativeTerminalSession()
+    @State private var isTerminalOpen: Bool = false
+    @State private var terminalHeight: CGFloat = 280
 
     // Native SwiftUI async Markdown export state (zero NSSavePanel.runModal)
     @State private var isExportingMarkdown: Bool = false
@@ -153,7 +156,7 @@ struct ContentView: View {
                     ConversationCanvasView(
                         thread: thread,
                         runtime: runtime,
-                        bottomInset: max(112, dockHeight + 12)
+                        bottomInset: max(112, dockHeight + 12) + (isTerminalOpen ? terminalHeight + 16 : 0)
                     )
                     .opacity(isEmpty ? 0 : 1)
                     .allowsHitTesting(!isEmpty)
@@ -165,7 +168,7 @@ struct ContentView: View {
                     VStack(spacing: 0) {
                         Spacer(minLength: 0)
 
-                        if isEmpty {
+                        if isEmpty && !isTerminalOpen {
                             Text(heroGreeting)
                                 .font(heroFont)
                                 .tracking(heroTracking)
@@ -181,7 +184,7 @@ struct ContentView: View {
                             selectedModelID: modelBinding(for: thread),
                             workspaceURL: workspaceBinding(for: thread),
                             runtime: runtime,
-                            isHeroCentered: isEmpty,
+                            isHeroCentered: isEmpty && !isTerminalOpen,
                             onSend: { sendDraft(in: thread) },
                             onStop: { runtime.stopGenerating() }
                         )
@@ -193,12 +196,29 @@ struct ContentView: View {
                             }
                         }
 
-                        if isEmpty {
+                        if isEmpty && !isTerminalOpen {
                             Spacer(minLength: 0)
+                        }
+
+                        if isTerminalOpen {
+                            GlassTerminalDrawerView(
+                                session: terminalSession,
+                                workspaceURL: thread.resolvedWorkspaceURL,
+                                drawerHeight: $terminalHeight,
+                                onClose: {
+                                    withAnimation(.snappy(duration: 0.24)) {
+                                        isTerminalOpen = false
+                                    }
+                                }
+                            )
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 12)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .animation(.spring(response: 0.36, dampingFraction: 0.90), value: isEmpty)
+                    .animation(.snappy(duration: 0.24), value: isTerminalOpen)
                 }
             }
             .overlay(alignment: .topLeading) {
@@ -233,6 +253,21 @@ struct ContentView: View {
                         .buttonBorderShape(.circle)
                         .help("New Conversation (⌘N)")
                         .accessibilityLabel("New Conversation")
+
+                        Button {
+                            withAnimation(.snappy(duration: 0.24)) {
+                                isTerminalOpen.toggle()
+                            }
+                        } label: {
+                            Image(systemName: "terminal")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(isTerminalOpen ? Color.accentColor : Color.primary)
+                                .frame(width: 28, height: 28)
+                        }
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.circle)
+                        .help(isTerminalOpen ? "Hide Terminal (⌘J)" : "Open Terminal (⌘J)")
+                        .accessibilityLabel(isTerminalOpen ? "Hide Terminal" : "Open Terminal")
                     }
                 }
                 .padding(.top, 12)
@@ -306,6 +341,11 @@ struct ContentView: View {
         .onChange(of: runtime.pendingExportRequestCount) { _, _ in
             if let thread = activeThread, !thread.messages.isEmpty {
                 beginMarkdownExport(for: thread)
+            }
+        }
+        .onChange(of: runtime.pendingToggleTerminalCount) { _, _ in
+            withAnimation(.snappy(duration: 0.24)) {
+                isTerminalOpen.toggle()
             }
         }
         .onContinueUserActivity(CSSearchableItemActionType) { userActivity in

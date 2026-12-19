@@ -53,6 +53,7 @@ final class AgentRuntime {
     var pendingNewThreadPrompt: String? = nil
     var pendingNewThreadRequestCount: Int = 0
     var pendingExportRequestCount: Int = 0
+    var pendingToggleTerminalCount: Int = 0
 
     private struct LiveThreadSession {
         let session: LanguageModelSession
@@ -110,6 +111,10 @@ final class AgentRuntime {
 
     func requestExportActiveConversation() {
         pendingExportRequestCount += 1
+    }
+
+    func requestToggleTerminal() {
+        pendingToggleTerminalCount += 1
     }
 
     /// Checks the app's own code signature for `com.apple.developer.private-cloud-compute`
@@ -580,6 +585,9 @@ final class AgentRuntime {
                     self.activeTrace = trace
                     self.persistActiveTrace()
                 }
+
+                // Expose active route for isolated read-only subagents spawned during this turn
+                ActiveRouteBridge.shared.setActiveRoute(targetRoute)
 
                 // Single live macOS 27 LanguageModelSession per thread backed by AgentDynamicProfile
                 let session = self.dynamicSession(

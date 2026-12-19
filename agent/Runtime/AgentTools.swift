@@ -6,7 +6,26 @@
 import AppKit
 import Foundation
 import FoundationModels
+import os
 import SwiftData
+
+// MARK: - Active Model Route Bridge (Allows Parallel Subagents to Inherit the Thread's Active Model)
+
+nonisolated final class ActiveRouteBridge: Sendable {
+    static let shared = ActiveRouteBridge()
+
+    private let lock = OSAllocatedUnfairLock<ActiveModelRoute>(initialState: .onDevice)
+
+    private init() {}
+
+    var currentRoute: ActiveModelRoute {
+        lock.withLock { $0 }
+    }
+
+    func setActiveRoute(_ route: ActiveModelRoute) {
+        lock.withLock { $0 = route }
+    }
+}
 
 // MARK: - Approval Bridge (Only for External / Sensitive Actions)
 
@@ -58,13 +77,29 @@ nonisolated enum AgentToolRegistry {
             ReadFileTool(),
             SearchCodeTool(),
             EditFileTool(),
+            ApplyPatchTool(),
             RunShellTool(),
+            SpawnSubagentTool(),
             GetCurrentDateTimeTool(),
             SearchWebTool(),
             FetchWebpageTool(),
             CalculateTool(),
             SearchConversationsTool(),
             OpenURLTool(),
+        ]
+    }
+
+    /// Read-only isolated toolset for parallel subagents (strictly depth 1 — cannot spawn nested subagents).
+    static var readOnlySubagentTools: [any FoundationModels.Tool] {
+        [
+            RepoMapTool(),
+            FindFilesTool(),
+            ReadFileTool(),
+            SearchCodeTool(),
+            GetCurrentDateTimeTool(),
+            SearchWebTool(),
+            FetchWebpageTool(),
+            CalculateTool(),
         ]
     }
 
@@ -75,7 +110,9 @@ nonisolated enum AgentToolRegistry {
         case "read_file": return "doc.text"
         case "search_code": return "magnifyingglass"
         case "edit_file": return "pencil.and.outline"
+        case "apply_patch": return "doc.badge.plus"
         case "run_shell": return "terminal"
+        case "spawn_subagent": return "sparkles.rectangle.stack"
         case "get_current_datetime": return "clock"
         case "search_web": return "magnifyingglass"
         case "fetch_webpage": return "globe"
@@ -114,6 +151,13 @@ nonisolated enum AgentToolRegistry {
                 return "Edited \(compactFilename(p))"
             }
             return "Edited file"
+        case "apply_patch":
+            return "Applied multi-file patch"
+        case "spawn_subagent":
+            if let t = stringArg(args, keys: ["task"]) {
+                return "Subagent: \(truncated(t, max: 42))"
+            }
+            return "Completed subagent task"
         case "run_shell":
             if let cmd = stringArg(args, keys: ["command"]) {
                 return "Ran \(truncated(cmd, max: 44))"
@@ -179,6 +223,13 @@ nonisolated enum AgentToolRegistry {
                 return "Editing \(compactFilename(p))"
             }
             return "Editing file"
+        case "apply_patch":
+            return "Applying multi-file patch"
+        case "spawn_subagent":
+            if let t = stringArg(args, keys: ["task"]) {
+                return "Subagent researching \(truncated(t, max: 36))"
+            }
+            return "Running parallel subagent"
         case "run_shell":
             if let cmd = stringArg(args, keys: ["command"]) {
                 return "Running \(truncated(cmd, max: 40))"
@@ -972,6 +1023,125 @@ nonisolated struct EditFileTool: FoundationModels.Tool {
             newText: newText,
             replaceAll: replaceAll
         )
+    }
+}
+
+nonisolated struct ApplyPatchTool: FoundationModels.Tool {
+    let name = "apply_patch"
+    let description = "Applies a Codex-style multi-file atomic patch (*** Begin Patch / *** Add File: / *** Update File: / *** Delete File: / *** Move to: / @@ / *** End Patch). Validates all hunks in memory with 4-pass fuzzy matching, saves pre-edit checkpoints, rolls back atomically on failure, and runs post-edit syntax diagnostics."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "ApplyPatchArguments",
+            description: "Multi-file atomic patch payload.",
+            properties: [
+                .init(
+                    name: "patch",
+                    description: "Full patch text starting with '*** Begin Patch' and ending with '*** End Patch'.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let patch = (try? arguments.value(String.self, forProperty: "patch")) ?? ""
+        guard !patch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "Error: patch text cannot be empty."
+        }
+        return CodingWorkspaceEngine.shared.applyPatch(patch)
+    }
+}
+
+nonisolated struct SpawnSubagentTool: FoundationModels.Tool {
+    let name = "spawn_subagent"
+    let description = "Spawns an isolated read-only subagent with its own clean context window to research files, trace symbols, or inspect documentation in parallel without polluting the main conversation context. Call multiple spawn_subagent tools in parallel for independent codebase areas."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "SpawnSubagentArguments",
+            description: "Isolated read-only subagent task parameters.",
+            properties: [
+                .init(
+                    name: "task",
+                    description: "Clear, self-contained research or code-inspection task for the subagent.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "focus_path",
+                    description: "Optional subdirectory or file path to focus on.",
+                    schema: DynamicGenerationSchema(type: String.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let task = (try? arguments.value(String.self, forProperty: "task"))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !task.isEmpty else { return "Error: task cannot be empty." }
+        let focusPath = try? arguments.value(String.self, forProperty: "focus_path")
+
+        let route = ActiveRouteBridge.shared.currentRoute
+        let readOnlyTools = AgentToolRegistry.readOnlySubagentTools
+
+        let subProfile = IsolatedReadOnlySubagentProfile(route: route, tools: readOnlyTools)
+        let session = LanguageModelSession(profile: subProfile, history: [])
+
+        var prompt = """
+        You are an isolated read-only codebase research subagent. Use your read-only tools (repo_map, find_files, read_file, search_code, search_web, fetch_webpage) to investigate thoroughly and return a dense, factual summary with exact file paths, line numbers, and symbol names. Do not ask follow-up questions.
+        """
+        if let focusPath, !focusPath.isEmpty {
+            prompt += "\nFocus path: \(focusPath)"
+        }
+        prompt += "\n\nTask: \(task)"
+
+        do {
+            let response = try await session.respond(to: prompt)
+            let answer = response.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if answer.isEmpty {
+                return "Subagent completed with no textual summary."
+            }
+            return answer.count > 12_000
+                ? String(answer.prefix(12_000)) + "\n… [Subagent summary truncated at 12,000 chars]"
+                : answer
+        } catch {
+            return "Subagent error: \(error.localizedDescription)"
+        }
+    }
+}
+
+private nonisolated struct IsolatedReadOnlySubagentProfile: LanguageModelSession.DynamicProfile {
+    let route: ActiveModelRoute
+    let tools: [any FoundationModels.Tool]
+
+    var body: some LanguageModelSession.DynamicProfile {
+        switch route {
+        case .onDevice:
+            Profile { tools }
+                .model(SystemLanguageModel.default)
+                .toolCallingMode(.allowed)
+                .transcriptErrorHandlingPolicy(.preserveTranscript)
+        case .privateCloud:
+            Profile { tools }
+                .model(PrivateCloudComputeLanguageModel())
+                .toolCallingMode(.allowed)
+                .transcriptErrorHandlingPolicy(.preserveTranscript)
+        case .coreAI(let coreModel):
+            Profile {}
+                .model(coreModel)
+                .transcriptErrorHandlingPolicy(.preserveTranscript)
+        case .external(let extModel):
+            Profile { tools }
+                .model(extModel)
+                .toolCallingMode(.allowed)
+                .transcriptErrorHandlingPolicy(.preserveTranscript)
+        }
     }
 }
 

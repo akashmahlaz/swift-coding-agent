@@ -145,6 +145,11 @@ struct agentApp: App {
                     QuickAskPanelController.shared.toggle()
                 }
 
+                Button("Toggle Terminal") {
+                    runtime.requestToggleTerminal()
+                }
+                .keyboardShortcut("j", modifiers: .command)
+
                 Divider()
 
                 Button("Export Conversation as Markdown…") {

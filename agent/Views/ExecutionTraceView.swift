@@ -134,6 +134,7 @@ struct ThinkingRunView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var isOpen: Bool = true
     @State private var expandedToolIDs: Set<String> = []
+    @State private var revertedToolIDs: [String: String] = [:]
     @State private var isHovered: Bool = false
 
     private let gutterWidth: CGFloat = 14
@@ -450,16 +451,55 @@ struct ThinkingRunView: View {
                             }
 
                             if let output = step.outputPreview, !output.isEmpty {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("OUTPUT")
-                                        .font(.system(size: 9.5, weight: .semibold))
-                                        .tracking(0.5)
-                                        .foregroundStyle(.tertiary)
-                                    Text(output)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .textSelection(.enabled)
-                                        .lineLimit(8)
+                                let editPath = extractEditedPath(from: step)
+                                let canRevert = editPath.map { EditCheckpointStore.hasCheckpoint(for: $0) } ?? false
+                                let showDiff = isDiffOutput(output, toolName: step.toolName)
+
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 8) {
+                                        Text(showDiff ? "DIFF & DIAGNOSTICS" : "OUTPUT")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .tracking(0.5)
+                                            .foregroundStyle(.tertiary)
+
+                                        Spacer(minLength: 4)
+
+                                        if let revertStatus = revertedToolIDs[step.id] {
+                                            Label(revertStatus, systemImage: "arrow.uturn.backward.circle.fill")
+                                                .font(.system(size: 10.5, weight: .medium))
+                                                .foregroundStyle(.green)
+                                                .lineLimit(1)
+                                        } else if canRevert, let path = editPath {
+                                            Button {
+                                                let result = EditCheckpointStore.revertFile(at: path)
+                                                withAnimation(.snappy(duration: 0.18)) {
+                                                    revertedToolIDs[step.id] = result
+                                                }
+                                            } label: {
+                                                Label("Revert", systemImage: "arrow.uturn.backward")
+                                                    .font(.system(size: 10.5, weight: .medium))
+                                                    .foregroundStyle(.orange)
+                                                    .padding(.horizontal, 7)
+                                                    .padding(.vertical, 2)
+                                                    .background(
+                                                        Capsule()
+                                                            .fill(Color.orange.opacity(colorScheme == .dark ? 0.16 : 0.12))
+                                                    )
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("Restore pre-edit checkpoint for this file")
+                                        }
+                                    }
+
+                                    if showDiff {
+                                        diffOutputView(output)
+                                    } else {
+                                        Text(output)
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .textSelection(.enabled)
+                                            .lineLimit(10)
+                                    }
                                 }
                             }
                         }
@@ -470,6 +510,91 @@ struct ThinkingRunView: View {
                 }
             }
         }
+    }
+
+    private func isDiffOutput(_ output: String, toolName: String) -> Bool {
+        guard toolName == "edit_file" || toolName == "apply_patch" else { return false }
+        return output.contains("@@ ") || output.contains("\n+") || output.contains("\n-")
+    }
+
+    private func extractEditedPath(from step: TraceStep) -> String? {
+        guard step.toolName == "edit_file" || step.toolName == "apply_patch" else { return nil }
+        if let detail = step.detail, !detail.isEmpty,
+           let data = detail.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let path = obj["path"] as? String, !path.isEmpty {
+            return path
+        }
+        if let output = step.outputPreview {
+            let prefixes = ["Edit applied successfully to ", "~ Updated ", "Wrote "]
+            for line in output.components(separatedBy: .newlines) {
+                for prefix in prefixes where line.hasPrefix(prefix) {
+                    let rest = String(line.dropFirst(prefix.count))
+                    if let token = rest.split(separator: " ").first {
+                        let cleaned = String(token).trimmingCharacters(in: CharacterSet(charactersIn: ".:"))
+                        if !cleaned.isEmpty { return cleaned }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    @ViewBuilder
+    private func diffOutputView(_ output: String) -> some View {
+        let lines = Array(output.components(separatedBy: .newlines).prefix(60))
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 1) {
+                ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                    Text(line.isEmpty ? " " : line)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(diffLineColor(line))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(diffLineBackground(line))
+                }
+            }
+            .textSelection(.enabled)
+        }
+        .frame(maxHeight: 220)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.08), lineWidth: 0.75)
+        )
+    }
+
+    private func diffLineColor(_ line: String) -> Color {
+        if line.hasPrefix("+") && !line.hasPrefix("+++") {
+            return colorScheme == .dark ? Color(red: 0.48, green: 0.90, blue: 0.56) : Color(red: 0.08, green: 0.48, blue: 0.18)
+        }
+        if line.hasPrefix("-") && !line.hasPrefix("---") {
+            return colorScheme == .dark ? Color(red: 0.98, green: 0.52, blue: 0.52) : Color(red: 0.72, green: 0.14, blue: 0.14)
+        }
+        if line.hasPrefix("@@") {
+            return .accentColor
+        }
+        if line.hasPrefix("Post-edit syntax check") {
+            return .green
+        }
+        if line.hasPrefix("Post-edit diagnostics") {
+            return .orange
+        }
+        return .secondary
+    }
+
+    private func diffLineBackground(_ line: String) -> Color {
+        if line.hasPrefix("+") && !line.hasPrefix("+++") {
+            return Color.green.opacity(colorScheme == .dark ? 0.14 : 0.10)
+        }
+        if line.hasPrefix("-") && !line.hasPrefix("---") {
+            return Color.red.opacity(colorScheme == .dark ? 0.14 : 0.10)
+        }
+        if line.hasPrefix("@@") {
+            return Color.accentColor.opacity(colorScheme == .dark ? 0.12 : 0.08)
+        }
+        return .clear
     }
 
     // MARK: - Quiet Inline Telemetry Tail (Inside Expanded Rail Only)
