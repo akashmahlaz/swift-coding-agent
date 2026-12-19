@@ -706,12 +706,27 @@ final class AgentRuntime {
                     }
                 }
             } catch is CancellationError {
+                self.resetSession(for: threadID)
                 if assistantMessage.content.isEmpty {
                     assistantMessage.content = "Generation stopped."
                 }
             } catch {
+                // Reset the live LanguageModelSession so a failed offline or HTTP turn never
+                // leaves a dangling prompt/tool state in the session transcript on retry.
+                self.resetSession(for: threadID)
                 self.lastErrorMessage = error.localizedDescription
-                assistantMessage.content = "Error: \(error.localizedDescription)"
+                if let urlError = error as? URLError {
+                    switch urlError.code {
+                    case .notConnectedToInternet, .networkConnectionLost, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed:
+                        assistantMessage.content = "No internet connection. Reconnect and try again."
+                    case .timedOut:
+                        assistantMessage.content = "Request timed out. Please try again."
+                    default:
+                        assistantMessage.content = "Error: \(urlError.localizedDescription)"
+                    }
+                } else {
+                    assistantMessage.content = "Error: \(error.localizedDescription)"
+                }
             }
         }
     }
@@ -996,7 +1011,20 @@ final class AgentRuntime {
     }
 
     private func buildHistoryEntries(from messages: [AgentMessage]) -> [Transcript.Entry] {
-        messages.compactMap { msg in
+        // Drop synthetic error/offline assistant placeholders (and their paired failed user turns)
+        // so reconnecting and retrying in the same thread sends a clean, valid history.
+        var cleaned: [AgentMessage] = []
+        for msg in messages {
+            if msg.role == .assistant && Self.isSyntheticErrorPlaceholder(msg.content) {
+                if cleaned.last?.role == .user {
+                    cleaned.removeLast()
+                }
+                continue
+            }
+            cleaned.append(msg)
+        }
+
+        return cleaned.compactMap { msg in
             var segments: [Transcript.Segment] = []
             let docBlocks = msg.attachments.compactMap(\.promptContextBlock)
             let fullText: String = {
@@ -1029,6 +1057,15 @@ final class AgentRuntime {
                 return nil
             }
         }
+    }
+
+    private static func isSyntheticErrorPlaceholder(_ content: String) -> Bool {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty
+            || trimmed.hasPrefix("Error: ")
+            || trimmed == "Generation stopped."
+            || trimmed == "No internet connection. Reconnect and try again."
+            || trimmed == "Request timed out. Please try again."
     }
 
     private func resolveCustomProvider(

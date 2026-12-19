@@ -200,7 +200,7 @@ nonisolated enum ProviderClient {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 180
         config.timeoutIntervalForResource = 600
-        config.waitsForConnectivity = true
+        config.waitsForConnectivity = false
         config.httpMaximumConnectionsPerHost = 6
         return URLSession(configuration: config)
     }()
@@ -982,6 +982,8 @@ nonisolated enum ProviderClient {
                 continue
             }
             if turn.images.isEmpty {
+                let trimmedTurn = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedTurn.isEmpty else { continue }
                 inputItems.append([
                     "role": turn.role,
                     "content": turn.content,
