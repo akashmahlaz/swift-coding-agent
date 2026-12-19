@@ -28,7 +28,8 @@ struct ContentView: View {
     @State private var newChatBounceCount: Int = 0
     @State private var handledNewThreadRequestCount: Int = 0
     @State private var dockHeight: CGFloat = 112
-    @State private var terminalSession = NativeTerminalSession()
+    @State private var detailCanvasHeight: CGFloat = 700
+    @State private var terminalStore = TerminalPanelStore()
     @State private var isTerminalOpen: Bool = false
     @State private var terminalHeight: CGFloat = 280
 
@@ -151,15 +152,17 @@ struct ContentView: View {
                 if let thread = activeThread {
                     let isEmpty = thread.messages.isEmpty
 
+                    let isTerminalFull = isTerminalOpen && terminalStore.isMaximized
+
                     // Keep ConversationCanvasView mounted continuously so sending the first
                     // message never cold-mounts a ScrollView or tears down a safeAreaBar.
                     ConversationCanvasView(
                         thread: thread,
                         runtime: runtime,
-                        bottomInset: max(112, dockHeight + 12) + (isTerminalOpen ? terminalHeight + 16 : 0)
+                        bottomInset: max(112, dockHeight + 12) + (isTerminalOpen ? terminalHeight : 0)
                     )
-                    .opacity(isEmpty ? 0 : 1)
-                    .allowsHitTesting(!isEmpty)
+                    .opacity((isEmpty || isTerminalFull) ? 0 : 1)
+                    .allowsHitTesting(!isEmpty && !isTerminalFull)
 
                     // Single persistent FloatingCommandDock across empty and active states:
                     // NEVER destroy or cross-fade GlassEffectContainer / _NSGlassEffectWindow
@@ -178,21 +181,23 @@ struct ContentView: View {
                                 .transition(.opacity)
                         }
 
-                        FloatingCommandDock(
-                            draftText: $draftText,
-                            attachments: $draftAttachments,
-                            selectedModelID: modelBinding(for: thread),
-                            workspaceURL: workspaceBinding(for: thread),
-                            runtime: runtime,
-                            isHeroCentered: isEmpty && !isTerminalOpen,
-                            onSend: { sendDraft(in: thread) },
-                            onStop: { runtime.stopGenerating() }
-                        )
-                        .onGeometryChange(for: CGFloat.self) { proxy in
-                            proxy.size.height
-                        } action: { newHeight in
-                            if newHeight > 0 {
-                                dockHeight = newHeight
+                        if !isTerminalFull {
+                            FloatingCommandDock(
+                                draftText: $draftText,
+                                attachments: $draftAttachments,
+                                selectedModelID: modelBinding(for: thread),
+                                workspaceURL: workspaceBinding(for: thread),
+                                runtime: runtime,
+                                isHeroCentered: isEmpty && !isTerminalOpen,
+                                onSend: { sendDraft(in: thread) },
+                                onStop: { runtime.stopGenerating() }
+                            )
+                            .onGeometryChange(for: CGFloat.self) { proxy in
+                                proxy.size.height
+                            } action: { newHeight in
+                                if newHeight > 0 {
+                                    dockHeight = newHeight
+                                }
                             }
                         }
 
@@ -202,26 +207,34 @@ struct ContentView: View {
 
                         if isTerminalOpen {
                             GlassTerminalDrawerView(
-                                session: terminalSession,
+                                store: terminalStore,
                                 workspaceURL: thread.resolvedWorkspaceURL,
                                 drawerHeight: $terminalHeight,
+                                availableHeight: max(220, detailCanvasHeight - 52),
                                 onSendToAgent: { output in
+                                    terminalStore.isMaximized = false
                                     draftText = "Diagnose and fix this terminal output:\n```\n\(output)\n```"
                                 },
                                 onClose: {
-                                    withAnimation(.snappy(duration: 0.24)) {
+                                    withAnimation(.snappy(duration: 0.22)) {
                                         isTerminalOpen = false
                                     }
                                 }
                             )
-                            .padding(.horizontal, 16)
-                            .padding(.bottom, 12)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .animation(.spring(response: 0.36, dampingFraction: 0.90), value: isEmpty)
-                    .animation(.snappy(duration: 0.24), value: isTerminalOpen)
+                    .animation(.snappy(duration: 0.22), value: isTerminalOpen)
+                    .animation(.snappy(duration: 0.20), value: terminalStore.isMaximized)
+                }
+            }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { newHeight in
+                if newHeight > 100 {
+                    detailCanvasHeight = newHeight
                 }
             }
             .overlay(alignment: .topLeading) {
@@ -256,21 +269,6 @@ struct ContentView: View {
                         .buttonBorderShape(.circle)
                         .help("New Conversation (⌘N)")
                         .accessibilityLabel("New Conversation")
-
-                        Button {
-                            withAnimation(.snappy(duration: 0.24)) {
-                                isTerminalOpen.toggle()
-                            }
-                        } label: {
-                            Image(systemName: "terminal")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(isTerminalOpen ? Color.accentColor : Color.primary)
-                                .frame(width: 28, height: 28)
-                        }
-                        .buttonStyle(.glass)
-                        .buttonBorderShape(.circle)
-                        .help(isTerminalOpen ? "Hide Terminal (⌘J)" : "Open Terminal (⌘J)")
-                        .accessibilityLabel(isTerminalOpen ? "Hide Terminal" : "Open Terminal")
                     }
                 }
                 .padding(.top, 12)

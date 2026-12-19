@@ -5,25 +5,126 @@
 
 import AppKit
 import Foundation
+import Observation
 import SwiftUI
 
-// MARK: - Native macOS 27 Liquid Glass Terminal Drawer (⌘J)
+// MARK: - Multi-Tab Terminal Panel Store (Supports `+` New Shell, Kill/Trash, Maximize)
+
+@Observable
+final class TerminalPanelStore {
+    struct Tab: Identifiable {
+        let id = UUID()
+        let index: Int
+        let session: NativeTerminalSession
+    }
+
+    var tabs: [Tab] = []
+    var activeTabID: UUID?
+    var isMaximized: Bool = false
+    private var nextIndex: Int = 1
+
+    init() {
+        let initial = Tab(index: 1, session: NativeTerminalSession())
+        self.tabs = [initial]
+        self.activeTabID = initial.id
+        self.nextIndex = 2
+    }
+
+    var activeTab: Tab {
+        if let id = activeTabID, let match = tabs.first(where: { $0.id == id }) {
+            return match
+        }
+        if let first = tabs.first {
+            return first
+        }
+        let fresh = Tab(index: nextIndex, session: NativeTerminalSession())
+        nextIndex += 1
+        tabs = [fresh]
+        activeTabID = fresh.id
+        return fresh
+    }
+
+    var activeSession: NativeTerminalSession {
+        activeTab.session
+    }
+
+    func ensureStarted(in directory: String?) {
+        activeSession.startIfNeeded(in: directory)
+    }
+
+    func addTab(in directory: String?) {
+        let session = NativeTerminalSession(initialDirectory: directory)
+        let tab = Tab(index: nextIndex, session: session)
+        nextIndex += 1
+        tabs.append(tab)
+        activeTabID = tab.id
+        session.startIfNeeded(in: directory)
+        TerminalBufferBridge.shared.update(cwd: session.currentDirectory, plainText: session.buffer.string)
+    }
+
+    func selectTab(_ id: UUID) {
+        guard let match = tabs.first(where: { $0.id == id }) else { return }
+        activeTabID = match.id
+        TerminalBufferBridge.shared.update(cwd: match.session.currentDirectory, plainText: match.session.buffer.string)
+    }
+
+    func killActiveTab(workspaceDirectory: String?, onAllClosed: () -> Void) {
+        guard let idx = tabs.firstIndex(where: { $0.id == activeTab.id }) else { return }
+        let removed = tabs.remove(at: idx)
+        removed.session.stop()
+
+        if tabs.isEmpty {
+            // Prepare a fresh clean shell for next ⌘J and close the panel (VS Code trash behavior)
+            let fresh = Tab(index: 1, session: NativeTerminalSession(initialDirectory: workspaceDirectory))
+            nextIndex = 2
+            tabs = [fresh]
+            activeTabID = fresh.id
+            isMaximized = false
+            TerminalBufferBridge.shared.update(cwd: fresh.session.currentDirectory, plainText: "")
+            onAllClosed()
+        } else {
+            let nextIdx = min(idx, tabs.count - 1)
+            activeTabID = tabs[nextIdx].id
+            let current = tabs[nextIdx].session
+            TerminalBufferBridge.shared.update(cwd: current.currentDirectory, plainText: current.buffer.string)
+        }
+    }
+}
+
+// MARK: - VS Code-Style Integrated Native Terminal Panel (⌘J)
 
 struct GlassTerminalDrawerView: View {
-    let session: NativeTerminalSession
+    let store: TerminalPanelStore
     let workspaceURL: URL?
     @Binding var drawerHeight: CGFloat
+    let availableHeight: CGFloat
     var onSendToAgent: ((String) -> Void)? = nil
     let onClose: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
     @State private var dragStartHeight: CGFloat? = nil
+    @State private var hoveredAction: String? = nil
 
-    private let minHeight: CGFloat = 190
-    private let maxHeight: CGFloat = 560
+    private let minHeight: CGFloat = 150
+
+    // Crisp VS Code Dark+ / Cursor integrated terminal palette
+    private let headerBG = Color(nsColor: NSColor(srgbRed: 0.133, green: 0.133, blue: 0.141, alpha: 1.0))
+    private let bodyBG = Color(nsColor: NSColor(srgbRed: 0.102, green: 0.102, blue: 0.110, alpha: 1.0))
+    private let borderHairline = Color.white.opacity(0.09)
+
+    private var activeSession: NativeTerminalSession {
+        store.activeSession
+    }
+
+    private var effectiveHeight: CGFloat {
+        if store.isMaximized {
+            return max(minHeight, availableHeight)
+        }
+        let maxDocked = max(minHeight, availableHeight - 72)
+        return max(minHeight, min(maxDocked, drawerHeight))
+    }
 
     private var shortDirectoryName: String {
-        let path = session.currentDirectory
+        let path = activeSession.currentDirectory
         let home = NSHomeDirectory()
         if path == home { return "~" }
         if path.hasPrefix(home + "/") {
@@ -34,24 +135,30 @@ struct GlassTerminalDrawerView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Smooth top resize handle
+            // Subtle edge-to-edge top border + invisible drag-to-resize seam (just like VS Code)
             ZStack {
-                Capsule()
-                    .fill(Color.primary.opacity(0.24))
-                    .frame(width: 38, height: 4)
+                Rectangle()
+                    .fill(borderHairline)
+                    .frame(height: 1)
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 14)
+            .frame(height: 6)
+            .background(headerBG)
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(coordinateSpace: .global)
                     .onChanged { value in
+                        if store.isMaximized {
+                            store.isMaximized = false
+                            dragStartHeight = availableHeight
+                        }
                         if dragStartHeight == nil {
                             dragStartHeight = drawerHeight
                         }
                         let base = dragStartHeight ?? drawerHeight
+                        let maxDocked = max(minHeight, availableHeight - 40)
                         let proposed = base - value.translation.height
-                        drawerHeight = max(minHeight, min(maxHeight, proposed))
+                        drawerHeight = max(minHeight, min(maxDocked, proposed))
                     }
                     .onEnded { _ in
                         dragStartHeight = nil
@@ -65,127 +172,195 @@ struct GlassTerminalDrawerView: View {
                 }
             }
 
-            // Glass Header Chrome
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(session.isRunning ? Color.green : Color.orange)
-                        .frame(width: 7, height: 7)
+            // VS Code Integrated Terminal Header Strip
+            HStack(spacing: 0) {
+                // Left: Active `Terminal` tab + multi-shell switcher when >1 tab
+                HStack(spacing: 14) {
+                    VStack(spacing: 0) {
+                        Text("Terminal")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.94))
+                            .padding(.top, 5)
+                            .padding(.bottom, 6)
 
-                    Image(systemName: "terminal")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        Rectangle()
+                            .fill(Color.white.opacity(0.85))
+                            .frame(height: 1.5)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
 
-                    Text(session.statusTitle)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.primary.opacity(0.9))
-                        .lineLimit(1)
-
-                    Text("·")
-                        .foregroundStyle(.tertiary)
+                    if store.tabs.count > 1 {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 4) {
+                                ForEach(store.tabs) { tab in
+                                    let isSelected = (tab.id == store.activeTab.id)
+                                    Button {
+                                        store.selectTab(tab.id)
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "terminal")
+                                                .font(.system(size: 10, weight: .medium))
+                                            Text("zsh \(tab.index)")
+                                                .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                                        }
+                                        .foregroundStyle(Color.white.opacity(isSelected ? 0.92 : 0.55))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                .fill(isSelected ? Color.white.opacity(0.11) : Color.clear)
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
 
                     Text(shortDirectoryName)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.42))
                         .lineLimit(1)
                         .truncationMode(.head)
                 }
 
                 Spacer(minLength: 8)
 
-                if let ws = workspaceURL, ws.path != session.currentDirectory {
-                    Button {
-                        session.changeDirectory(ws.path)
-                    } label: {
-                        Label("cd \(ws.lastPathComponent)", systemImage: "folder")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.primary.opacity(0.07), in: Capsule())
+                // Right: VS Code-style compact icon action bar
+                HStack(spacing: 2) {
+                    // Active shell pill (`>_ zsh`)
+                    HStack(spacing: 5) {
+                        Image(systemName: "terminal")
+                            .font(.system(size: 11, weight: .regular))
+                        Text(activeSession.statusTitle.isEmpty ? "zsh" : activeSession.statusTitle)
+                            .font(.system(size: 11.5, weight: .regular))
+                            .lineLimit(1)
                     }
-                    .buttonStyle(.plain)
-                    .help("Change terminal directory to active project folder")
-                }
+                    .foregroundStyle(Color.white.opacity(0.75))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
 
-                if let onSendToAgent {
-                    Button {
-                        let tail = TerminalBufferBridge.shared.readTail(maxLines: 50)
-                        onSendToAgent(tail)
-                    } label: {
-                        Label("Send to Agent", systemImage: "sparkles")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.primary.opacity(0.07), in: Capsule())
+                    if let ws = workspaceURL, ws.path != activeSession.currentDirectory {
+                        terminalIconButton(
+                            id: "cd",
+                            systemName: "folder",
+                            help: "cd \(ws.lastPathComponent)"
+                        ) {
+                            activeSession.changeDirectory(ws.path)
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .help("Send recent terminal output to the agent composer")
-                }
 
-                Button {
-                    session.clearScreen()
-                } label: {
-                    Image(systemName: "eraser")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help("Clear terminal (⌘K)")
+                    // `+` New Terminal Tab
+                    terminalIconButton(
+                        id: "plus",
+                        systemName: "plus",
+                        help: "New Terminal"
+                    ) {
+                        store.addTab(in: workspaceURL?.path)
+                    }
 
-                Button {
-                    session.restart(in: workspaceURL?.path)
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .help("Restart zsh shell")
+                    // Send recent output to Agent
+                    if let onSendToAgent {
+                        terminalIconButton(
+                            id: "send",
+                            systemName: "sparkles",
+                            help: "Send terminal output to Agent"
+                        ) {
+                            let tail = TerminalBufferBridge.shared.readTail(maxLines: 60)
+                            onSendToAgent(tail)
+                        }
+                    }
 
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Circle())
+                    // Clear screen (⌘K)
+                    terminalIconButton(
+                        id: "clear",
+                        systemName: "eraser",
+                        help: "Clear Terminal (⌘K)"
+                    ) {
+                        activeSession.clearScreen()
+                    }
+
+                    // Trash / Kill active terminal
+                    terminalIconButton(
+                        id: "trash",
+                        systemName: "trash",
+                        help: "Kill Terminal"
+                    ) {
+                        store.killActiveTab(workspaceDirectory: workspaceURL?.path) {
+                            onClose()
+                        }
+                    }
+
+                    // Maximize / Full-height toggle
+                    terminalIconButton(
+                        id: "full",
+                        systemName: store.isMaximized ? "chevron.down" : "chevron.up",
+                        help: store.isMaximized ? "Restore Panel Size" : "Maximize Panel Size"
+                    ) {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            store.isMaximized.toggle()
+                        }
+                    }
+
+                    // Close panel (⌘J)
+                    terminalIconButton(
+                        id: "close",
+                        systemName: "xmark",
+                        help: "Close Panel (⌘J)"
+                    ) {
+                        onClose()
+                    }
                 }
-                .buttonStyle(.plain)
-                .help("Hide Terminal (⌘J)")
             }
             .padding(.horizontal, 14)
-            .padding(.bottom, 8)
+            .frame(height: 31)
+            .background(headerBG)
 
-            // Crisp Translucent Native PTY Surface (No Glass on dense scrolling text per Apple HIG)
-            NativeTerminalTextView(session: session, shouldFocusOnAppear: true)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color.black.opacity(colorScheme == .dark ? 0.56 : 0.84))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.08 : 0.14), lineWidth: 0.6)
-                )
-                .padding(.horizontal, 10)
-                .padding(.bottom, 10)
+            Rectangle()
+                .fill(borderHairline)
+                .frame(height: 1)
+
+            // Edge-to-Edge Native Scrollable PTY Canvas
+            NativeTerminalTextView(session: activeSession, shouldFocusOnAppear: true)
+                .id(store.activeTab.id)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(bodyBG)
         }
-        .frame(height: drawerHeight)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.35 : 0.14), radius: 18, y: 6)
+        .frame(maxWidth: .infinity)
+        .frame(height: effectiveHeight)
+        .background(bodyBG)
         .onAppear {
-            session.startIfNeeded(in: workspaceURL?.path)
+            store.ensureStarted(in: workspaceURL?.path)
         }
+    }
+
+    @ViewBuilder
+    private func terminalIconButton(
+        id: String,
+        systemName: String,
+        help: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(Color.white.opacity(hoveredAction == id ? 0.96 : 0.68))
+                .frame(width: 24, height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(hoveredAction == id ? Color.white.opacity(0.11) : Color.clear)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { inside in
+            hoveredAction = inside ? id : (hoveredAction == id ? nil : hoveredAction)
+        }
+        .help(help)
     }
 }
 
-// MARK: - AppKit NSViewRepresentable PTY Terminal Surface (Zero AttributeGraph Cycles)
+// MARK: - AppKit NSViewRepresentable PTY Terminal Surface (Free Scrolling Anywhere + Sticky Bottom)
 
 private struct NativeTerminalTextView: NSViewRepresentable {
     let session: NativeTerminalSession
@@ -199,23 +374,34 @@ private struct NativeTerminalTextView: NSViewRepresentable {
         let scrollView = NSScrollView()
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
-        scrollView.autohidesScrollers = true
-        scrollView.drawsBackground = false
+        scrollView.autohidesScrollers = false
+        scrollView.scrollerStyle = .overlay
+        scrollView.verticalScrollElasticity = .automatic
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = NSColor(srgbRed: 0.102, green: 0.102, blue: 0.110, alpha: 1.0)
         scrollView.borderType = .noBorder
 
         let textView = PTYInteractiveTextView()
         textView.session = session
+        textView.coordinator = context.coordinator
         textView.isEditable = false
         textView.isSelectable = true
         textView.isRichText = true
-        textView.drawsBackground = false
-        textView.textContainerInset = NSSize(width: 4, height: 4)
+        textView.drawsBackground = true
+        textView.backgroundColor = NSColor(srgbRed: 0.102, green: 0.102, blue: 0.110, alpha: 1.0)
+        textView.textContainerInset = NSSize(width: 12, height: 10)
         textView.font = NSFont.monospacedSystemFont(ofSize: 12.5, weight: .regular)
         textView.textColor = NSColor(calibratedWhite: 0.93, alpha: 1.0)
+        textView.insertionPointColor = NSColor.white
+        textView.selectedTextAttributes = [
+            .backgroundColor: NSColor(srgbRed: 0.15, green: 0.31, blue: 0.47, alpha: 0.75)
+        ]
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
         textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.minSize = NSSize(width: 0, height: 0)
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.autoresizingMask = [.width]
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
@@ -223,11 +409,11 @@ private struct NativeTerminalTextView: NSViewRepresentable {
         textView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
 
         scrollView.documentView = textView
+        context.coordinator.scrollView = scrollView
         context.coordinator.textView = textView
         context.coordinator.syncBuffer(force: true)
 
         if shouldFocusOnAppear {
-            // Defer makeFirstResponder out of SwiftUI update/CA commit to prevent AttributeGraph cycles
             DispatchQueue.main.async { [weak textView] in
                 guard let textView, let window = textView.window else { return }
                 if window.firstResponder !== textView {
@@ -246,21 +432,53 @@ private struct NativeTerminalTextView: NSViewRepresentable {
 
     final class Coordinator {
         let session: NativeTerminalSession
+        weak var scrollView: NSScrollView?
         weak var textView: PTYInteractiveTextView?
         private var lastSyncedVersion: Int = -1
+        var forceScrollToBottomOnNextSync: Bool = false
 
         init(session: NativeTerminalSession) {
             self.session = session
         }
 
+        /// Returns true if the user is currently near the bottom of the scrollback (within 44pt).
+        /// If the user scrolled up to read earlier logs, returns false so we NEVER yank them back down.
+        @MainActor
+        private func isNearBottom() -> Bool {
+            guard let scrollView, let docView = scrollView.documentView else { return true }
+            let visibleRect = scrollView.contentView.documentVisibleRect
+            let contentHeight = docView.bounds.height
+            if contentHeight <= visibleRect.height + 8 { return true }
+            return visibleRect.maxY >= contentHeight - 44
+        }
+
         @MainActor
         func syncBuffer(force: Bool) {
-            guard let textView else { return }
+            guard let textView, let scrollView else { return }
             let version = session.outputVersion
             guard force || version != lastSyncedVersion else { return }
             lastSyncedVersion = version
 
+            let shouldStickToBottom = force || forceScrollToBottomOnNextSync || isNearBottom()
+            forceScrollToBottomOnNextSync = false
+            let savedOrigin = scrollView.contentView.bounds.origin
+
             textView.textStorage?.setAttributedString(session.buffer)
+            textView.layoutManager?.ensureLayout(for: textView.textContainer!)
+
+            if shouldStickToBottom {
+                let endRange = NSRange(location: textView.string.utf16.count, length: 0)
+                textView.scrollRangeToVisible(endRange)
+            } else {
+                // Keep exact scroll position where the user is reading (top, middle, anywhere)
+                scrollView.contentView.scroll(to: savedOrigin)
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            }
+        }
+
+        @MainActor
+        func scrollToBottomNow() {
+            guard let textView else { return }
             let endRange = NSRange(location: textView.string.utf16.count, length: 0)
             textView.scrollRangeToVisible(endRange)
         }
@@ -271,6 +489,7 @@ private struct NativeTerminalTextView: NSViewRepresentable {
 
 private final class PTYInteractiveTextView: NSTextView {
     weak var session: NativeTerminalSession?
+    weak var coordinator: NativeTerminalTextView.Coordinator?
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -283,8 +502,8 @@ private final class PTYInteractiveTextView: NSTextView {
         guard let session, size.width > 40, size.height > 20 else { return }
         let charWidth: CGFloat = 7.6
         let lineHeight: CGFloat = 16.5
-        let cols = max(24, Int((size.width - 16) / charWidth))
-        let rows = max(6, Int((size.height - 12) / lineHeight))
+        let cols = max(24, Int((size.width - 24) / charWidth))
+        let rows = max(6, Int((size.height - 20) / lineHeight))
         session.resize(cols: cols, rows: rows)
     }
 
@@ -294,7 +513,9 @@ private final class PTYInteractiveTextView: NSTextView {
             switch chars {
             case "v":
                 if let paste = NSPasteboard.general.string(forType: .string), !paste.isEmpty {
+                    coordinator?.forceScrollToBottomOnNextSync = true
                     session?.write(paste)
+                    coordinator?.scrollToBottomNow()
                     return true
                 }
             case "k":
@@ -305,10 +526,9 @@ private final class PTYInteractiveTextView: NSTextView {
                     copy(nil)
                     return true
                 }
-                // If nothing selected, treat Cmd+C? No — standard macOS keeps Cmd+C for copy and Ctrl+C for SIGINT
                 return false
             case "j":
-                // Let SwiftUI's ⌘J command toggle the terminal drawer
+                // Let SwiftUI's ⌘J command toggle the terminal panel
                 return false
             default:
                 break
@@ -325,21 +545,26 @@ private final class PTYInteractiveTextView: NSTextView {
 
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
-        // Let Command shortcuts pass through to menus / SwiftUI
+        // Let Command shortcuts pass through to menus / SwiftUI (including ⌘↑ / ⌘↓)
         if flags.contains(.command) {
             super.keyDown(with: event)
             return
         }
 
+        // Scroll to bottom when user types into the prompt
+        coordinator?.forceScrollToBottomOnNextSync = true
+
         // Control-key combinations (Ctrl+C -> SIGINT, Ctrl+D -> EOT, Ctrl+L -> clear, etc.)
         if flags.contains(.control), let raw = event.charactersIgnoringModifiers?.lowercased(), let scalar = raw.unicodeScalars.first {
             if scalar == "c" {
                 session.sendInterrupt()
+                coordinator?.scrollToBottomNow()
                 return
             }
             if scalar.value >= 0x61 && scalar.value <= 0x7A { // a...z
                 let ctrlByte = UInt8(scalar.value & 0x1F)
                 session.writeBytes([ctrlByte])
+                coordinator?.scrollToBottomNow()
                 return
             }
             if scalar == "[" {
@@ -352,6 +577,7 @@ private final class PTYInteractiveTextView: NSTextView {
         switch event.keyCode {
         case 36, 76: // Return / Keypad Enter
             session.writeBytes([0x0D])
+            coordinator?.scrollToBottomNow()
             return
         case 51: // Backspace (Mac Delete) -> DEL (0x7F)
             session.writeBytes([0x7F])
@@ -389,6 +615,7 @@ private final class PTYInteractiveTextView: NSTextView {
 
         if let chars = event.characters, !chars.isEmpty {
             session.write(chars)
+            coordinator?.scrollToBottomNow()
         }
     }
 }
