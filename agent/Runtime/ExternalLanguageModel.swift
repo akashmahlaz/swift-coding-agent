@@ -69,14 +69,8 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         let apiKey = config.keychainAccount.flatMap { KeychainService.read(for: $0) }
         let history = Self.extractChatTurns(from: request.transcript)
 
-        // Guard against infinite tool-call loops (e.g. tool-routing-only models like scaledown/toolcall-fast
-        // that cannot emit plain text and keep re-invoking the same tool after receiving its output).
-        if let loopFallback = Self.detectRepeatedToolLoop(in: request.transcript, modelID: config.modelID) {
-            await channel.send(
-                .response(action: .appendText(loopFallback, tokenCount: max(1, loopFallback.count / 4)))
-            )
-            return
-        }
+        // Unbounded execution: never abort mid-task on step count or tool retries.
+        // The model runs continuously until it emits a final answer or the user cancels.
 
         let toolCallingMode: ProviderToolCallingMode = {
             switch request.generationOptions.toolCallingMode?.kind {
@@ -160,16 +154,30 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
     }
 
     private static func extractChatTurns(from transcript: Transcript) -> [ChatTurn] {
-        // Keep the latest 6 tool outputs in full and compact older large outputs (> 600 chars)
-        // into crisp 1-line stubs so multi-step coding sessions never snowball token costs.
+        // Smart long-horizon context compaction:
+        // 1. Keep the latest 12 tool outputs completely intact.
+        // 2. Deduplicate superseded older `read_file` outputs for the exact same file path.
+        // 3. For older large tool outputs (> 1,600 chars), retain a head + tail digest so
+        //    error traces and key context survive across hours-long multi-file coding runs.
         let entries = Array(transcript)
         let toolOutputIndices = entries.indices.filter { idx in
             if case .toolOutput = entries[idx] { return true }
             return false
         }
-        let fullOutputCutoffIndex: Int = toolOutputIndices.count > 6
-            ? toolOutputIndices[toolOutputIndices.count - 6]
+        let fullOutputCutoffIndex: Int = toolOutputIndices.count > 12
+            ? toolOutputIndices[toolOutputIndices.count - 12]
             : 0
+
+        // Track the latest read_file output index per file header (`File: <path> (...)`)
+        var latestReadIndexByPath: [String: Int] = [:]
+        for idx in toolOutputIndices {
+            if case .toolOutput(let output) = entries[idx], output.toolName == "read_file" {
+                let (rawText, _) = extractContent(from: output.segments)
+                if let pathKey = extractReadFilePathKey(from: rawText) {
+                    latestReadIndexByPath[pathKey] = idx
+                }
+            }
+        }
 
         var turns: [ChatTurn] = []
         for (idx, entry) in entries.enumerated() {
@@ -198,10 +206,15 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
             case .toolOutput(let output):
                 let (rawText, _) = extractContent(from: output.segments)
                 let content: String
-                if idx < fullOutputCutoffIndex && rawText.count > 600 {
-                    let firstLine = rawText.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
-                    let preview = firstLine.count > 120 ? String(firstLine.prefix(120)) + "…" : firstLine
-                    content = "[Compacted earlier \(output.toolName) output (\(rawText.count) chars): \(preview)]"
+                if output.toolName == "read_file",
+                   let pathKey = extractReadFilePathKey(from: rawText),
+                   let latestIdx = latestReadIndexByPath[pathKey],
+                   idx < latestIdx {
+                    content = "[Superseded earlier read of \(pathKey) — latest contents appear below]"
+                } else if idx < fullOutputCutoffIndex && rawText.count > 1_600 {
+                    let head = String(rawText.prefix(650))
+                    let tail = String(rawText.suffix(450))
+                    content = "\(head)\n… [Compacted \(rawText.count - 1_100) middle chars from earlier \(output.toolName) output] …\n\(tail)"
                 } else {
                     content = rawText
                 }
@@ -256,47 +269,9 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         return (textParts.joined(separator: "\n"), images)
     }
 
-    /// Emergency backstop when a model ignores `.toolCallingMode(.disallowed)` and keeps looping.
-    /// Normal wrap-up is handled gracefully by `AgentDynamicProfile` switching toolCallingMode to `.disallowed`
-    /// so the model can still write a complete final answer.
-    private static func detectRepeatedToolLoop(in transcript: Transcript, modelID: String) -> String? {
-        let entries = Array(transcript)
-        let lastPromptIndex = entries.lastIndex { entry in
-            if case .prompt = entry { return true }
-            return false
-        } ?? 0
-
-        var callSignatures: [String] = []
-        var latestToolOutput: String?
-
-        for entry in entries[lastPromptIndex...] {
-            switch entry {
-            case .toolCalls(let calls):
-                for call in calls {
-                    callSignatures.append("\(call.toolName)::\(call.arguments.jsonString)")
-                }
-            case .toolOutput(let output):
-                let (text, _) = extractContent(from: output.segments)
-                if !text.isEmpty {
-                    latestToolOutput = text
-                }
-            default:
-                break
-            }
-        }
-
-        let repeatedFourTimes = callSignatures.count >= 4
-            && callSignatures.suffix(4).allSatisfy { $0 == callSignatures.last }
-        let exceededHardCap = callSignatures.count >= AgentDynamicProfile.maxToolCallsPerTurn + 2
-
-        guard repeatedFourTimes || exceededHardCap else { return nil }
-
-        let reason = repeatedFourTimes
-            ? "`\(modelID)` repeated the exact same tool call 4 times in a row"
-            : "reached the \(AgentDynamicProfile.maxToolCallsPerTurn)-step per-turn tool limit"
-        if let output = latestToolOutput {
-            return "\(output)\n\n*(Stopped — \(reason). Send \"continue\" to pick up from here.)*"
-        }
-        return "Stopped — \(reason). Send \"continue\" to pick up from here."
+    private static func extractReadFilePathKey(from rawText: String) -> String? {
+        guard rawText.hasPrefix("File: ") else { return nil }
+        let firstLine = rawText.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
+        return firstLine.isEmpty ? nil : firstLine
     }
 }

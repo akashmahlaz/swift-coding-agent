@@ -3,6 +3,7 @@
 //  agent
 //
 
+import CryptoKit
 import Darwin
 import Foundation
 import os
@@ -49,12 +50,306 @@ nonisolated final class WorkspaceContextBridge: Sendable {
     }
 }
 
-// MARK: - Native Off-MainActor Coding Engine (Zero Bloat, Zero Permission Popups)
+// MARK: - One-Time Native Login Shell Environment Capture (Homebrew, JAVA_HOME, ANDROID_HOME, nvm, cargo)
 
-/// Dedicated Swift `actor` handling all local filesystem inspection, symbol repo-mapping,
-/// atomic Search/Replace patching, code search, and persistent `/bin/zsh` execution
-/// completely off `@MainActor` so SwiftUI stays locked at 120fps.
-actor CodingWorkspaceEngine {
+private nonisolated enum LoginShellEnvironment {
+    private static let cacheLock = OSAllocatedUnfairLock<[String: String]?>(initialState: nil)
+
+    /// Captures the user's real macOS login shell environment once per app launch (5s timeout, `< /dev/null`)
+    /// so GUI-launched builds inherit Homebrew, `JAVA_HOME`, `ANDROID_HOME`, `nvm`, `pyenv`, `cargo`, etc.
+    static func resolvedEnvironment() -> [String: String] {
+        if let cached = cacheLock.withLock({ $0 }) {
+            return cached
+        }
+
+        var merged = ProcessInfo.processInfo.environment
+        if let probed = probeLoginShellEnv() {
+            let skipKeys: Set<String> = ["_", "PWD", "OLDPWD", "SHLVL", "PS1", "PROMPT", "RPROMPT"]
+            for (k, v) in probed where !skipKeys.contains(k) {
+                merged[k] = v
+            }
+        }
+
+        // Ensure Homebrew always stays ahead of /usr/bin (avoids system Python/tool shadowing)
+        let brewPrefix = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin"
+        let currentPath = merged["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        if !currentPath.hasPrefix("/opt/homebrew/bin") {
+            let parts = currentPath.split(separator: ":").map(String.init)
+            let filtered = parts.filter { $0 != "/opt/homebrew/bin" && $0 != "/opt/homebrew/sbin" }
+            merged["PATH"] = "\(brewPrefix):\(filtered.joined(separator: ":"))"
+        }
+
+        merged["TERM"] = "dumb"
+        merged["PAGER"] = "cat"
+        merged["GIT_PAGER"] = "cat"
+        merged["CLICOLOR"] = "0"
+
+        let finalEnv = merged
+        cacheLock.withLock { $0 = finalEnv }
+        return finalEnv
+    }
+
+    private static func probeLoginShellEnv() -> [String: String]? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        proc.arguments = ["-l", "-c", "printf '__AGENT_ENV_START__'; /usr/bin/env -0; printf '__AGENT_ENV_END__'"]
+        proc.standardInput = FileHandle.nullDevice
+
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+
+        do {
+            try proc.run()
+        } catch {
+            return nil
+        }
+
+        let deadline = Date().addingTimeInterval(5.0)
+        var data = Data()
+        let fd = outPipe.fileHandleForReading.fileDescriptor
+        var chunk = [UInt8](repeating: 0, count: 8192)
+
+        while Date() < deadline {
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pfd, 1, 100)
+            if ready > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
+                let n = read(fd, &chunk, chunk.count)
+                if n > 0 {
+                    data.append(contentsOf: chunk[0..<n])
+                } else {
+                    break
+                }
+            } else if ready > 0 && (pfd.revents & Int16(POLLHUP | POLLERR)) != 0 {
+                break
+            } else if !proc.isRunning {
+                break
+            }
+        }
+
+        if proc.isRunning {
+            proc.terminate()
+        } else {
+            proc.waitUntilExit()
+        }
+
+        let startMarker = Data("__AGENT_ENV_START__".utf8)
+        let endMarker = Data("__AGENT_ENV_END__".utf8)
+        guard let startRange = data.range(of: startMarker),
+              let endRange = data.range(of: endMarker, in: startRange.upperBound..<data.endIndex) else {
+            return nil
+        }
+
+        let payload = data[startRange.upperBound..<endRange.lowerBound]
+        var result: [String: String] = [:]
+        for entry in payload.split(separator: 0) {
+            guard let line = String(data: Data(entry), encoding: .utf8),
+                  let eq = line.firstIndex(of: "=") else { continue }
+            let key = String(line[..<eq])
+            let val = String(line[line.index(after: eq)...])
+            if !key.isEmpty {
+                result[key] = val
+            }
+        }
+        return result.isEmpty ? nil : result
+    }
+}
+
+// MARK: - Workspace Context Loader (AGENTS.md / CLAUDE.md + Live Git Snapshot)
+
+nonisolated enum WorkspaceContextLoader {
+    private static let maxInstructionsBytes = 32_768 // 32 KiB cap (matches OpenAI Codex CLI spec)
+
+    /// Builds a compact `<workspace_context>` block containing `cwd`, git branch/status snapshot,
+    /// and discovered `AGENTS.override.md` / `AGENTS.md` / `CLAUDE.md` instructions (capped at 32 KiB).
+    /// Designed to be appended on Turn 1 or on mid-chat workspace switch without busting earlier cache prefixes.
+    static func buildContext(for workspacePath: String) -> String {
+        let rootURL = URL(fileURLWithPath: workspacePath).standardizedFileURL
+        var lines: [String] = [
+            "<workspace_context>",
+            "cwd: \(rootURL.path)",
+            "os: macOS (Apple Silicon, native direct filesystem & zsh access)",
+        ]
+
+        if let gitInfo = captureGitSnapshot(at: rootURL) {
+            if !gitInfo.branch.isEmpty {
+                lines.append("git_branch: \(gitInfo.branch)")
+            }
+            if !gitInfo.statusLines.isEmpty {
+                lines.append("git_status_snapshot:")
+                lines.append(contentsOf: gitInfo.statusLines.map { "  \($0)" })
+            }
+        }
+
+        let instructions = discoverInstructionFiles(from: rootURL)
+        if !instructions.isEmpty {
+            lines.append("project_instructions:")
+            lines.append(instructions)
+        }
+
+        lines.append("</workspace_context>")
+        return lines.joined(separator: "\n")
+    }
+
+    private struct GitSnapshot {
+        let gitRoot: URL?
+        let branch: String
+        let statusLines: [String]
+    }
+
+    private static func captureGitSnapshot(at dirURL: URL) -> GitSnapshot? {
+        guard let topLevel = runQuickGit(["rev-parse", "--show-toplevel"], in: dirURL),
+              !topLevel.isEmpty else {
+            return nil
+        }
+        let branch = runQuickGit(["branch", "--show-current"], in: dirURL) ?? ""
+        let rawStatus = runQuickGit(["status", "--short"], in: dirURL) ?? ""
+        let statusLines = rawStatus
+            .components(separatedBy: .newlines)
+            .filter { !$0.isEmpty }
+        let cappedStatus = statusLines.count > 30
+            ? Array(statusLines.prefix(30)) + ["… (\(statusLines.count - 30) more modified files)"]
+            : statusLines
+        return GitSnapshot(
+            gitRoot: URL(fileURLWithPath: topLevel).standardizedFileURL,
+            branch: branch,
+            statusLines: cappedStatus
+        )
+    }
+
+    private static func runQuickGit(_ args: [String], in dirURL: URL) -> String? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        proc.arguments = args
+        proc.currentDirectoryURL = dirURL
+        proc.standardInput = FileHandle.nullDevice
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+        } catch {
+            return nil
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else { return nil }
+        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func discoverInstructionFiles(from cwdURL: URL) -> String {
+        let fm = FileManager.default
+        let gitRootPath = runQuickGit(["rev-parse", "--show-toplevel"], in: cwdURL)
+        let stopRoot = gitRootPath.map { URL(fileURLWithPath: $0).standardizedFileURL } ?? cwdURL
+
+        // Walk from git root down to cwd (most specific last)
+        var chain: [URL] = []
+        var cursor = cwdURL
+        while true {
+            chain.append(cursor)
+            if cursor.path == stopRoot.path || cursor.path == "/" { break }
+            let parent = cursor.deletingLastPathComponent().standardizedFileURL
+            if parent.path == cursor.path { break }
+            cursor = parent
+        }
+        chain.reverse()
+
+        let candidates = ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md", ".claude/CLAUDE.md"]
+        var blocks: [String] = []
+        var usedBytes = 0
+
+        for dir in chain {
+            for name in candidates {
+                let fileURL = dir.appendingPathComponent(name)
+                guard fm.fileExists(atPath: fileURL.path),
+                      let data = try? Data(contentsOf: fileURL),
+                      !data.isEmpty,
+                      var text = String(data: data, encoding: .utf8) else { continue }
+                text = stripHTMLComments(text).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { continue }
+
+                let header = "--- \(fileURL.path) ---\n"
+                let remaining = maxInstructionsBytes - usedBytes - header.utf8.count
+                guard remaining > 128 else { break }
+
+                if text.utf8.count > remaining {
+                    text = String(text.prefix(remaining)) + "\n… [Truncated at 32 KiB instruction cap]"
+                }
+                blocks.append(header + text)
+                usedBytes += header.utf8.count + text.utf8.count
+                break // max 1 instruction file per directory (matches Codex CLI spec)
+            }
+            if usedBytes >= maxInstructionsBytes { break }
+        }
+
+        return blocks.joined(separator: "\n\n")
+    }
+
+    private static func stripHTMLComments(_ text: String) -> String {
+        text.replacingOccurrences(
+            of: #"<!--[\s\S]*?-->"#,
+            with: "",
+            options: .regularExpression
+        )
+    }
+}
+
+// MARK: - Lightweight Per-Edit Checkpoint Store (Zero Repo Pollution, Instant Rollback Trail)
+
+private nonisolated enum EditCheckpointStore {
+    private static let maxCheckpointsPerWorkspace = 100
+
+    static func savePreEditBackup(of fileURL: URL, originalData: Data) {
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
+
+        let workspaceRoot = WorkspaceContextBridge.shared.activeWorkspacePath ?? fileURL.deletingLastPathComponent().path
+        let digest = SHA256.hash(data: Data(workspaceRoot.utf8))
+        let wsHash = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+
+        let dir = appSupport
+            .appendingPathComponent("akash.agent/checkpoints", isDirectory: true)
+            .appendingPathComponent(wsHash, isDirectory: true)
+
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        let stamp = Int(Date().timeIntervalSince1970 * 1000)
+        let safeName = fileURL.lastPathComponent.replacingOccurrences(of: "/", with: "_")
+        let dest = dir.appendingPathComponent("\(stamp)_\(safeName).bak")
+        try? originalData.write(to: dest, options: .atomic)
+
+        // Prune oldest backups beyond 100 per workspace
+        if let items = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ), items.count > maxCheckpointsPerWorkspace {
+            let sorted = items.sorted { a, b in
+                let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                return da < db
+            }
+            for old in sorted.prefix(items.count - maxCheckpointsPerWorkspace) {
+                try? fm.removeItem(at: old)
+            }
+        }
+    }
+}
+
+// MARK: - Native Lock-Free Parallel Coding Engine (Zero Bloat, Zero Permission Popups)
+
+/// Native macOS coding engine architected for true concurrent read parallelism:
+/// - Read-only tools (`repoMap`, `findFiles`, `readFile`, `searchCode`) are lock-free `nonisolated`
+///   methods that execute concurrently across cores (never blocked by a running shell build!).
+/// - `editFile` uses a lightweight per-path lock so edits to different files run in parallel while
+///   same-file edits stay atomic, with a 3-pass whitespace/indentation-safe matching cascade,
+///   automatic pre-edit checkpoint backups, and compact unified diff output.
+/// - `runShell` runs in its own isolated `ShellRunnerActor` with real login-shell toolchain `PATH`
+///   and full process-group (`killpg`) cancellation when the user clicks Stop.
+nonisolated final class CodingWorkspaceEngine: Sendable {
     static let shared = CodingWorkspaceEngine()
 
     private static let ignoredDirectoryNames: Set<String> = [
@@ -69,15 +364,25 @@ actor CodingWorkspaceEngine {
     ]
 
     private static let symbolRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"^\s*(?:(?:public|private|fileprivate|internal|open|final|nonisolated|static|class|override|mutating|async|export|default|pub|async)\s+)*(?:struct|class|actor|enum|protocol|extension|func|def|interface|type|function|fn|trait|impl)\s+[A-Za-z_][A-Za-z0-9_<>:\s,\(\)\-\>\.\?]*"#,
+        pattern: #"^\s*(?:(?:public|private|fileprivate|internal|open|final|nonisolated|static|class|override|mutating|async|export|default|pub|suspend|data|sealed|abstract)\s+)*(?:struct|class|actor|enum|protocol|extension|func|def|interface|type|function|fn|trait|impl|fun|object)\s+[A-Za-z_][A-Za-z0-9_<>:\s,\(\)\-\>\.\?]*"#,
         options: []
     )
 
-    private var shellSession: PersistentZshSession?
+    private let editLocksMap = OSAllocatedUnfairLock<[String: NSLock]>(initialState: [:])
+    private let shellRunner = ShellRunnerActor()
 
     private init() {}
 
-    // MARK: - 1. Compact Symbol Repo Map (~1k tokens)
+    private func lockForPath(_ canonicalPath: String) -> NSLock {
+        editLocksMap.withLock { map in
+            if let existing = map[canonicalPath] { return existing }
+            let created = NSLock()
+            map[canonicalPath] = created
+            return created
+        }
+    }
+
+    // MARK: - 1. Compact Symbol Repo Map (~1k tokens, Lock-Free Parallel)
 
     func repoMap(path: String?, maxFiles: Int = 80) -> String {
         let rootURL = WorkspaceContextBridge.shared.resolveURL(for: path)
@@ -103,7 +408,6 @@ actor CodingWorkspaceEngine {
         }
 
         var collectedFiles: [(relativePath: String, url: URL, size: Int)] = []
-        var skippedDirs = 0
 
         for case let fileURL as URL in enumerator {
             let name = fileURL.lastPathComponent
@@ -113,7 +417,6 @@ actor CodingWorkspaceEngine {
             if values.isDirectory == true {
                 if Self.ignoredDirectoryNames.contains(name) || (name.hasPrefix(".") && name != ".github") {
                     enumerator.skipDescendants()
-                    skippedDirs += 1
                 }
                 continue
             }
@@ -143,7 +446,7 @@ actor CodingWorkspaceEngine {
                 }
             }
             if totalChars + block.count + 1 > charBudget {
-                lines.append("… [Repo map reached \(charBudget) char budget; pass a narrower subdirectory path to inspect more]")
+                lines.append("… [Repo map reached \(charBudget) char budget; use find_files or pass a narrower subdirectory]")
                 break
             }
             lines.append(block)
@@ -151,7 +454,7 @@ actor CodingWorkspaceEngine {
         }
 
         if totalFound > cappedMaxFiles {
-            lines.append("[Showing \(cappedMaxFiles) of \(totalFound)+ files. Pass a subdirectory path to drill in.]")
+            lines.append("[Showing \(cappedMaxFiles) of \(totalFound)+ files. Use find_files(pattern) or pass a subdirectory to drill in.]")
         }
         return lines.joined(separator: "\n")
     }
@@ -201,7 +504,147 @@ actor CodingWorkspaceEngine {
         return results
     }
 
-    // MARK: - 2. Token-Safe Line-Range File Reader
+    // MARK: - 2. High-Speed File Finder / Glob (`rg --files` + Pure-Swift Fallback, Lock-Free Parallel)
+
+    func findFiles(pattern: String, path: String? = nil, maxResults: Int = 120) -> String {
+        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePattern = trimmed.isEmpty ? "*" : trimmed
+        let rootURL = WorkspaceContextBridge.shared.resolveURL(for: path).resolvingSymlinksInPath()
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: rootURL.path) else {
+            return "Error: path does not exist: \(rootURL.path)"
+        }
+
+        let limit = max(1, min(maxResults, 200))
+
+        // Fast path: native ripgrep `--files` (respects .gitignore automatically, <10ms)
+        let rgCandidates = ["/opt/homebrew/bin/rg", "/usr/local/bin/rg", "/usr/bin/rg"]
+        if let rgPath = rgCandidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
+            let rgGlob = effectivePattern.contains("/") || effectivePattern.contains("*")
+                ? effectivePattern
+                : "*\(effectivePattern)*"
+            if let output = runRipgrepFiles(rgPath: rgPath, glob: rgGlob, rootURL: rootURL, limit: limit) {
+                return output
+            }
+        }
+
+        // Pure-Swift zero-dependency fallback (sorted by mtime newest-first)
+        return runPureSwiftFindFiles(pattern: effectivePattern, rootURL: rootURL, limit: limit)
+    }
+
+    private func runRipgrepFiles(rgPath: String, glob: String, rootURL: URL, limit: Int) -> String? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: rgPath)
+        process.arguments = ["--files", "--iglob", glob, rootURL.path]
+        process.standardInput = FileHandle.nullDevice
+
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+
+        let text = String(data: data, encoding: .utf8) ?? ""
+        let rawLines = text.components(separatedBy: .newlines).filter { !$0.isEmpty }
+        if rawLines.isEmpty {
+            return "No files matched \"\(glob)\" in \(rootURL.path)."
+        }
+
+        let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+        let rels = rawLines.map { $0.hasPrefix(rootPrefix) ? String($0.dropFirst(rootPrefix.count)) : $0 }
+        let shown = Array(rels.prefix(limit))
+        var out = shown.joined(separator: "\n")
+        if rels.count > limit {
+            out += "\n[Showing \(limit) of \(rels.count) matching files. Narrow pattern or path.]"
+        }
+        return out
+    }
+
+    private func runPureSwiftFindFiles(pattern: String, rootURL: URL, limit: Int) -> String {
+        let fm = FileManager.default
+        let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
+        let regex = globToRegex(pattern)
+
+        guard let enumerator = fm.enumerator(
+            at: rootURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .contentModificationDateKey],
+            options: [.skipsPackageDescendants]
+        ) else {
+            return "Error: unable to enumerate \(rootURL.path)"
+        }
+
+        var hits: [(rel: String, mtime: Date)] = []
+        for case let url as URL in enumerator {
+            let name = url.lastPathComponent
+            guard let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .contentModificationDateKey]) else { continue }
+            if vals.isDirectory == true {
+                if Self.ignoredDirectoryNames.contains(name) || (name.hasPrefix(".") && name != ".github") {
+                    enumerator.skipDescendants()
+                }
+                continue
+            }
+            guard vals.isRegularFile == true else { continue }
+            let rel = url.path.hasPrefix(rootPrefix) ? String(url.path.dropFirst(rootPrefix.count)) : name
+            let matched: Bool
+            if let regex {
+                let target = pattern.contains("/") ? rel : name
+                let ns = target as NSString
+                matched = regex.firstMatch(in: target, range: NSRange(location: 0, length: ns.length)) != nil
+            } else {
+                matched = rel.localizedCaseInsensitiveContains(pattern)
+            }
+            if matched {
+                hits.append((rel, vals.contentModificationDate ?? .distantPast))
+            }
+        }
+
+        if hits.isEmpty {
+            return "No files matched \"\(pattern)\" in \(rootURL.path)."
+        }
+
+        hits.sort { $0.mtime > $1.mtime }
+        let shown = hits.prefix(limit).map(\.rel)
+        var out = shown.joined(separator: "\n")
+        if hits.count > limit {
+            out += "\n[Showing \(limit) of \(hits.count) matching files. Narrow pattern or path.]"
+        }
+        return out
+    }
+
+    private func globToRegex(_ glob: String) -> NSRegularExpression? {
+        let target = (glob.contains("*") || glob.contains("?")) ? glob : "*\(glob)*"
+        var pattern = "^"
+        var idx = target.startIndex
+        while idx < target.endIndex {
+            let ch = target[idx]
+            if ch == "*" {
+                let next = target.index(after: idx)
+                if next < target.endIndex && target[next] == "*" {
+                    pattern += ".*"
+                    idx = target.index(after: next)
+                    continue
+                } else {
+                    pattern += "[^/]*"
+                }
+            } else if ch == "?" {
+                pattern += "."
+            } else {
+                pattern += NSRegularExpression.escapedPattern(for: String(ch))
+            }
+            idx = target.index(after: idx)
+        }
+        pattern += "$"
+        return try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+    }
+
+    // MARK: - 3. Token-Safe Line-Range File Reader (Lock-Free Parallel)
 
     func readFile(path: String, startLine: Int? = nil, endLine: Int? = nil) -> String {
         let url = WorkspaceContextBridge.shared.resolveURL(for: path)
@@ -211,7 +654,7 @@ actor CodingWorkspaceEngine {
             return "Error: file not found at \(url.path)"
         }
         if isDir.boolValue {
-            return "Error: \(url.path) is a directory. Use repo_map to inspect directories."
+            return "Error: \(url.path) is a directory. Use find_files or repo_map to inspect directories."
         }
         guard let data = try? Data(contentsOf: url) else {
             return "Error: could not read \(url.path)"
@@ -263,7 +706,7 @@ actor CodingWorkspaceEngine {
         return out.joined(separator: "\n")
     }
 
-    // MARK: - 3. High-Speed Native Code Search (ripgrep if present, pure-Swift fallback)
+    // MARK: - 4. High-Speed Native Code Search (ripgrep + Pure-Swift Fallback, Lock-Free Parallel)
 
     func searchCode(query: String, path: String? = nil, fileGlob: String? = nil, maxMatches: Int = 40) -> String {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -277,7 +720,6 @@ actor CodingWorkspaceEngine {
 
         let limit = max(1, min(maxMatches, 80))
 
-        // Fast path: native ripgrep if installed on this Mac (respects .gitignore automatically)
         let rgCandidates = ["/opt/homebrew/bin/rg", "/usr/local/bin/rg", "/usr/bin/rg"]
         if let rgPath = rgCandidates.first(where: { fm.isExecutableFile(atPath: $0) }) {
             if let rgOutput = runRipgrep(rgPath: rgPath, query: trimmed, rootURL: rootURL, fileGlob: fileGlob, limit: limit) {
@@ -285,7 +727,6 @@ actor CodingWorkspaceEngine {
             }
         }
 
-        // Pure-Swift zero-dependency fallback
         return runPureSwiftSearch(query: trimmed, rootURL: rootURL, fileGlob: fileGlob, limit: limit)
     }
 
@@ -311,6 +752,7 @@ actor CodingWorkspaceEngine {
         }
         args.append(contentsOf: ["--", query, rootURL.path])
         process.arguments = args
+        process.standardInput = FileHandle.nullDevice
 
         let pipe = Pipe()
         process.standardOutput = pipe
@@ -421,7 +863,7 @@ actor CodingWorkspaceEngine {
         return hits.joined(separator: "\n")
     }
 
-    // MARK: - 4. Atomic Search/Replace Editor & File Creator (Zero Permission Popups)
+    // MARK: - 5. Atomic 3-Pass Indentation-Safe Editor + Pre-Edit Checkpoint + Unified Diff
 
     func editFile(
         path: String,
@@ -430,6 +872,10 @@ actor CodingWorkspaceEngine {
         replaceAll: Bool = false
     ) -> String {
         let url = WorkspaceContextBridge.shared.resolveURL(for: path)
+        let fileLock = lockForPath(url.path)
+        fileLock.lock()
+        defer { fileLock.unlock() }
+
         let fm = FileManager.default
         let targetOld = oldText ?? ""
 
@@ -440,10 +886,13 @@ actor CodingWorkspaceEngine {
                 if !fm.fileExists(atPath: parent.path) {
                     try fm.createDirectory(at: parent, withIntermediateDirectories: true)
                 }
+                let existed = fm.fileExists(atPath: url.path)
+                if existed, let existingData = try? Data(contentsOf: url) {
+                    EditCheckpointStore.savePreEditBackup(of: url, originalData: existingData)
+                }
                 guard let data = newText.data(using: .utf8) else {
                     return "Error: failed to UTF-8 encode content."
                 }
-                let existed = fm.fileExists(atPath: url.path)
                 try data.write(to: url, options: .atomic)
                 let lineCount = newText.isEmpty ? 0 : newText.components(separatedBy: .newlines).count
                 return existed
@@ -454,7 +903,6 @@ actor CodingWorkspaceEngine {
             }
         }
 
-        // Exact Search/Replace patch on existing file
         guard fm.fileExists(atPath: url.path) else {
             return "Error: file does not exist at \(url.path). Omit old_text to create a new file."
         }
@@ -463,40 +911,217 @@ actor CodingWorkspaceEngine {
             return "Error: could not read UTF-8 text from \(url.path)."
         }
 
-        let matchRanges = findAllRanges(of: targetOld, in: content)
-        if matchRanges.isEmpty {
-            return "Error: old_text not found in \(url.path). Re-read the target lines with read_file to match exact whitespace and indentation."
-        }
-        if matchRanges.count > 1 && !replaceAll {
-            let lineNumbers = matchRanges.prefix(6).map { range -> String in
-                let prefix = content[..<range.lowerBound]
-                let line = prefix.reduce(into: 1) { if $1 == "\n" { $0 += 1 } }
-                return "L\(line)"
-            }.joined(separator: ", ")
-            return "Error: old_text matched \(matchRanges.count) locations (\(lineNumbers)) in \(url.path). Include 1-2 more surrounding lines to make it unique, or set replace_all=true."
+        // Pass 1: Exact substring match (strictest, safest)
+        let exactRanges = findAllRanges(of: targetOld, in: content)
+        if !exactRanges.isEmpty {
+            if exactRanges.count > 1 && !replaceAll {
+                let lineNumbers = exactRanges.prefix(6).map { "L\(lineNumber(at: $0.lowerBound, in: content))" }.joined(separator: ", ")
+                return "Error: old_text matched \(exactRanges.count) locations (\(lineNumbers)) in \(url.path). Include 1-2 more surrounding lines to make it unique, or set replace_all=true."
+            }
+
+            let updated: String
+            if replaceAll {
+                updated = content.replacingOccurrences(of: targetOld, with: newText)
+            } else {
+                var mutable = content
+                mutable.replaceSubrange(exactRanges[0], with: newText)
+                updated = mutable
+            }
+
+            return persistEditedFile(
+                url: url,
+                originalData: existingData,
+                originalText: content,
+                updatedText: updated,
+                matchNote: replaceAll && exactRanges.count > 1 ? " across \(exactRanges.count) occurrences" : ""
+            )
         }
 
-        let updated: String
-        if replaceAll {
-            updated = content.replacingOccurrences(of: targetOld, with: newText)
-        } else {
-            var mutable = content
-            mutable.replaceSubrange(matchRanges[0], with: newText)
-            updated = mutable
+        // Pass 2 & Pass 3: Line-level fallback matching (rstrip -> trimmed + indentation-preserving re-indent)
+        let usesCRLF = content.contains("\r\n")
+        let newline = usesCRLF ? "\r\n" : "\n"
+        let fileLines = content.components(separatedBy: newline)
+        let oldLines = targetOld.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+        let newLines = newText.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+
+        guard !oldLines.isEmpty, oldLines.count <= fileLines.count else {
+            return "Error: old_text not found in \(url.path). Re-read the target lines with read_file to match exact lines."
         }
 
+        // Pass 2: Trailing-whitespace-insensitive match
+        let rstripMatches = findLineBlockMatches(
+            in: fileLines,
+            needle: oldLines,
+            compare: { $0.trimmingTrailingWhitespace() == $1.trimmingTrailingWhitespace() }
+        )
+        if !rstripMatches.isEmpty {
+            if rstripMatches.count > 1 && !replaceAll {
+                let locs = rstripMatches.prefix(6).map { "L\($0 + 1)" }.joined(separator: ", ")
+                return "Error: old_text matched \(rstripMatches.count) locations (\(locs)) in \(url.path). Include 1-2 more surrounding lines."
+            }
+            var resultLines = fileLines
+            for startIdx in rstripMatches.reversed() {
+                resultLines.replaceSubrange(startIdx..<(startIdx + oldLines.count), with: newLines)
+                if !replaceAll { break }
+            }
+            return persistEditedFile(
+                url: url,
+                originalData: existingData,
+                originalText: content,
+                updatedText: resultLines.joined(separator: newline),
+                matchNote: " (matched ignoring trailing whitespace)"
+            )
+        }
+
+        // Pass 3: Trimmed-line match with automatic indentation-delta preservation (prevents Python/Kotlin indent bugs)
+        let trimmedMatches = findLineBlockMatches(
+            in: fileLines,
+            needle: oldLines,
+            compare: { $0.trimmingCharacters(in: .whitespaces) == $1.trimmingCharacters(in: .whitespaces) }
+        )
+        if trimmedMatches.count == 1, let startIdx = trimmedMatches.first {
+            let matchedSlice = Array(fileLines[startIdx..<(startIdx + oldLines.count)])
+            let reindentedNew = applyIndentationDelta(
+                fileMatchedLines: matchedSlice,
+                oldLines: oldLines,
+                newLines: newLines
+            )
+            var resultLines = fileLines
+            resultLines.replaceSubrange(startIdx..<(startIdx + oldLines.count), with: reindentedNew)
+            return persistEditedFile(
+                url: url,
+                originalData: existingData,
+                originalText: content,
+                updatedText: resultLines.joined(separator: newline),
+                matchNote: " (indent-aligned match at L\(startIdx + 1))"
+            )
+        } else if trimmedMatches.count > 1 {
+            let locs = trimmedMatches.prefix(6).map { "L\($0 + 1)" }.joined(separator: ", ")
+            return "Error: old_text matched \(trimmedMatches.count) locations (\(locs)) in \(url.path) when ignoring indentation. Include more surrounding lines."
+        }
+
+        return "Error: old_text not found in \(url.path). Re-read the target lines with read_file to match exact text."
+    }
+
+    private func persistEditedFile(
+        url: URL,
+        originalData: Data,
+        originalText: String,
+        updatedText: String,
+        matchNote: String
+    ) -> String {
         do {
-            guard let outData = updated.data(using: .utf8) else {
+            EditCheckpointStore.savePreEditBackup(of: url, originalData: originalData)
+            guard let outData = updatedText.data(using: .utf8) else {
                 return "Error: failed to encode updated file."
             }
             try outData.write(to: url, options: .atomic)
-            let removedLines = targetOld.components(separatedBy: .newlines).count * (replaceAll ? matchRanges.count : 1)
-            let addedLines = newText.components(separatedBy: .newlines).count * (replaceAll ? matchRanges.count : 1)
-            let countNote = replaceAll && matchRanges.count > 1 ? " across \(matchRanges.count) occurrences" : ""
-            return "Edited \(url.path)\(countNote) (-\(removedLines)/+\(addedLines) lines, atomic)."
+            let diff = buildCompactUnifiedDiff(original: originalText, updated: updatedText, maxLines: 45)
+            return "Edited \(url.path)\(matchNote) (atomic).\n\(diff)"
         } catch {
             return "Error saving \(url.path): \(error.localizedDescription)"
         }
+    }
+
+    private func findLineBlockMatches(
+        in haystack: [String],
+        needle: [String],
+        compare: (String, String) -> Bool
+    ) -> [Int] {
+        var matches: [Int] = []
+        let limit = haystack.count - needle.count
+        guard limit >= 0 else { return [] }
+        for i in 0...limit {
+            var allEqual = true
+            for j in 0..<needle.count {
+                if !compare(haystack[i + j], needle[j]) {
+                    allEqual = false
+                    break
+                }
+            }
+            if allEqual {
+                matches.append(i)
+            }
+        }
+        return matches
+    }
+
+    private func applyIndentationDelta(
+        fileMatchedLines: [String],
+        oldLines: [String],
+        newLines: [String]
+    ) -> [String] {
+        guard let firstNonEmptyIdx = oldLines.firstIndex(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }),
+              firstNonEmptyIdx < fileMatchedLines.count else {
+            return newLines
+        }
+        let fileIndent = leadingWhitespace(of: fileMatchedLines[firstNonEmptyIdx])
+        let oldIndent = leadingWhitespace(of: oldLines[firstNonEmptyIdx])
+        if fileIndent == oldIndent { return newLines }
+
+        return newLines.map { line in
+            if line.trimmingCharacters(in: .whitespaces).isEmpty { return line }
+            if !oldIndent.isEmpty && line.hasPrefix(oldIndent) {
+                return fileIndent + String(line.dropFirst(oldIndent.count))
+            }
+            if oldIndent.isEmpty {
+                return fileIndent + line
+            }
+            return line
+        }
+    }
+
+    private func leadingWhitespace(of line: String) -> String {
+        String(line.prefix(while: { $0 == " " || $0 == "\t" }))
+    }
+
+    private func buildCompactUnifiedDiff(original: String, updated: String, maxLines: Int) -> String {
+        let oldLines = original.components(separatedBy: .newlines)
+        let newLines = updated.components(separatedBy: .newlines)
+
+        var prefixCount = 0
+        let minLen = min(oldLines.count, newLines.count)
+        while prefixCount < minLen && oldLines[prefixCount] == newLines[prefixCount] {
+            prefixCount += 1
+        }
+
+        var suffixCount = 0
+        while suffixCount < (minLen - prefixCount)
+            && oldLines[oldLines.count - 1 - suffixCount] == newLines[newLines.count - 1 - suffixCount] {
+            suffixCount += 1
+        }
+
+        let oldEnd = oldLines.count - suffixCount
+        let newEnd = newLines.count - suffixCount
+        let removedCount = max(0, oldEnd - prefixCount)
+        let addedCount = max(0, newEnd - prefixCount)
+
+        let ctxStart = max(0, prefixCount - 2)
+        let ctxEndOld = min(oldLines.count, oldEnd + 2)
+
+        var out: [String] = ["@@ -\(prefixCount + 1),\(removedCount) +\(prefixCount + 1),\(addedCount) @@"]
+        for i in ctxStart..<prefixCount {
+            out.append(" \(oldLines[i])")
+        }
+        for i in prefixCount..<oldEnd {
+            out.append("-\(oldLines[i])")
+        }
+        for i in prefixCount..<newEnd {
+            out.append("+\(newLines[i])")
+        }
+        for i in oldEnd..<ctxEndOld {
+            out.append(" \(oldLines[i])")
+        }
+
+        if out.count > maxLines {
+            let head = out.prefix(maxLines - 1)
+            return head.joined(separator: "\n") + "\n… [\(out.count - (maxLines - 1)) more diff lines]"
+        }
+        return out.joined(separator: "\n")
+    }
+
+    private func lineNumber(at index: String.Index, in text: String) -> Int {
+        text[..<index].reduce(into: 1) { if $1 == "\n" { $0 += 1 } }
     }
 
     private func findAllRanges(of needle: String, in haystack: String) -> [Range<String.Index>] {
@@ -510,14 +1135,40 @@ actor CodingWorkspaceEngine {
         return ranges
     }
 
-    // MARK: - 5. Persistent Native /bin/zsh Shell Runner (Token-Capped + Timeout Safe)
+    // MARK: - 6. Isolated Persistent Native /bin/zsh Shell Runner (Never Blocks File Reads!)
 
-    func runShell(command: String, workingDirectory: String? = nil, timeoutSeconds: Int = 60) async -> String {
+    func runShell(command: String, workingDirectory: String? = nil, timeoutSeconds: Int = 120) async -> String {
+        await shellRunner.run(command: command, workingDirectory: workingDirectory, timeoutSeconds: timeoutSeconds)
+    }
+}
+
+private extension String {
+    nonisolated func trimmingTrailingWhitespace() -> String {
+        var end = endIndex
+        while end > startIndex {
+            let prev = index(before: end)
+            let ch = self[prev]
+            if ch == " " || ch == "\t" || ch == "\r" {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return String(self[..<end])
+    }
+}
+
+// MARK: - Isolated Shell Runner Actor (Real Login PATH + Process-Group Cancellation)
+
+private actor ShellRunnerActor {
+    private var shellSession: PersistentZshSession?
+
+    func run(command: String, workingDirectory: String?, timeoutSeconds: Int) async -> String {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "Error: command cannot be empty." }
 
         let cwdURL = WorkspaceContextBridge.shared.resolveURL(for: workingDirectory)
-        let clampedTimeout = max(5, min(timeoutSeconds, 300))
+        let clampedTimeout = max(5, min(timeoutSeconds, 600))
 
         if shellSession == nil || shellSession?.isRunning == false {
             shellSession = try? PersistentZshSession(initialDirectory: cwdURL.path)
@@ -538,14 +1189,18 @@ actor CodingWorkspaceEngine {
             return nil
         }()
 
-        let result = await session.execute(
-            command: trimmed,
-            cdPath: explicitCwd,
-            timeoutSeconds: clampedTimeout
-        )
+        let result = await withTaskCancellationHandler {
+            await session.execute(
+                command: trimmed,
+                cdPath: explicitCwd,
+                timeoutSeconds: clampedTimeout
+            )
+        } onCancel: {
+            session.terminateProcessTree()
+        }
 
-        if result.timedOut {
-            session.terminate()
+        if result.timedOut || result.cancelled || !session.isRunning {
+            session.terminateProcessTree()
             shellSession = nil
         }
 
@@ -553,12 +1208,17 @@ actor CodingWorkspaceEngine {
     }
 
     private func formatShellOutput(_ result: ShellCommandResult) -> String {
-        let maxInlineChars = 12_000
+        let maxInlineChars = 12_500
         let raw = result.output.trimmingCharacters(in: .newlines)
+
+        if result.cancelled {
+            let preview = raw.isEmpty ? "(no output)" : String(raw.suffix(2_000))
+            return "Command cancelled (process group terminated).\n\(preview)"
+        }
 
         if result.timedOut {
             let preview = raw.isEmpty ? "(no output)" : String(raw.suffix(3_000))
-            return "Command timed out after \(result.timeoutSeconds)s (shell restarted).\n\(preview)"
+            return "Command timed out after \(result.timeoutSeconds)s (process group terminated & shell restarted).\n\(preview)"
         }
 
         var body: String
@@ -568,20 +1228,21 @@ actor CodingWorkspaceEngine {
             let logPath = "/tmp/agent_shell_\(UUID().uuidString.prefix(8)).log"
             try? raw.write(toFile: logPath, atomically: true, encoding: .utf8)
             let head = String(raw.prefix(4_000))
-            let tail = String(raw.suffix(7_500))
-            body = "\(head)\n\n… [Truncated \(raw.count - 11_500) chars; full log saved at \(logPath)] …\n\n\(tail)"
+            let tail = String(raw.suffix(8_000))
+            body = "\(head)\n\n… [Truncated \(raw.count - 12_000) chars; full log saved at \(logPath)] …\n\n\(tail)"
         }
 
         return "[exit \(result.exitCode)]\n\(body)"
     }
 }
 
-// MARK: - Persistent /bin/zsh Process Session (Sentinel-Delimited)
+// MARK: - Persistent /bin/zsh Process Session (Login Env + Process-Group Isolation)
 
 private nonisolated struct ShellCommandResult: Sendable {
     let output: String
     let exitCode: Int
     let timedOut: Bool
+    let cancelled: Bool
     let timeoutSeconds: Int
 }
 
@@ -589,6 +1250,7 @@ private nonisolated final class PersistentZshSession: @unchecked Sendable {
     private let process: Process
     private let stdinPipe: Pipe
     private let stdoutPipe: Pipe
+    private let cancelFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
     var lastSyncedWorkspacePath: String?
 
     var isRunning: Bool { process.isRunning }
@@ -596,43 +1258,47 @@ private nonisolated final class PersistentZshSession: @unchecked Sendable {
     init(initialDirectory: String) throws {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        proc.arguments = ["-f"] // fast clean zsh without slow rc prompts
+        proc.arguments = ["-f"]
         proc.currentDirectoryURL = URL(fileURLWithPath: initialDirectory)
-
-        var env = ProcessInfo.processInfo.environment
-        env["TERM"] = "dumb"
-        env["PAGER"] = "cat"
-        env["GIT_PAGER"] = "cat"
-        env["CLICOLOR"] = "0"
-        let defaultPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-        if let existing = env["PATH"], !existing.isEmpty {
-            env["PATH"] = existing.contains("/opt/homebrew/bin") ? existing : "/opt/homebrew/bin:/usr/local/bin:\(existing)"
-        } else {
-            env["PATH"] = defaultPath
-        }
-        proc.environment = env
+        proc.environment = LoginShellEnvironment.resolvedEnvironment()
 
         let inPipe = Pipe()
         let outPipe = Pipe()
         proc.standardInput = inPipe
         proc.standardOutput = outPipe
-        proc.standardError = outPipe // interleave stderr with stdout in chronological order
+        proc.standardError = outPipe
 
         try proc.run()
+        // Place shell in its own process group so SIGTERM/SIGKILL reaps all child Gradle/Node/swiftc processes
+        let pid = proc.processIdentifier
+        if pid > 0 {
+            _ = setpgid(pid, pid)
+        }
         self.process = proc
         self.stdinPipe = inPipe
         self.stdoutPipe = outPipe
         self.lastSyncedWorkspacePath = initialDirectory
     }
 
-    func terminate() {
+    func terminateProcessTree() {
+        cancelFlag.withLock { $0 = true }
+        let pid = process.processIdentifier
+        guard pid > 0 else { return }
+        // Escalating process-group kill (matches OpenAI Codex CLI 2s grace period)
+        _ = kill(-pid, SIGTERM)
         if process.isRunning {
             process.terminate()
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) { [process] in
+            if process.isRunning {
+                _ = kill(-pid, SIGKILL)
+            }
         }
     }
 
     func execute(command: String, cdPath: String?, timeoutSeconds: Int) async -> ShellCommandResult {
-        await withCheckedContinuation { continuation in
+        cancelFlag.withLock { $0 = false }
+        return await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async { [self] in
                 let sentinel = "__AGENT_SHELL_DONE_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))__"
                 let cdPrefix: String = {
@@ -643,14 +1309,14 @@ private nonisolated final class PersistentZshSession: @unchecked Sendable {
 
                 let script = "\(cdPrefix){\n\(command)\n} < /dev/null\n__agent_ec=$?\nprintf '\\n\(sentinel):%d\\n' \"$__agent_ec\"\n"
                 guard let payload = script.data(using: .utf8) else {
-                    continuation.resume(returning: ShellCommandResult(output: "Error: invalid command encoding", exitCode: 1, timedOut: false, timeoutSeconds: timeoutSeconds))
+                    continuation.resume(returning: ShellCommandResult(output: "Error: invalid command encoding", exitCode: 1, timedOut: false, cancelled: false, timeoutSeconds: timeoutSeconds))
                     return
                 }
 
                 do {
                     try stdinPipe.fileHandleForWriting.write(contentsOf: payload)
                 } catch {
-                    continuation.resume(returning: ShellCommandResult(output: "Error writing to shell: \(error.localizedDescription)", exitCode: 1, timedOut: false, timeoutSeconds: timeoutSeconds))
+                    continuation.resume(returning: ShellCommandResult(output: "Error writing to shell: \(error.localizedDescription)", exitCode: 1, timedOut: false, cancelled: false, timeoutSeconds: timeoutSeconds))
                     return
                 }
 
@@ -661,15 +1327,21 @@ private nonisolated final class PersistentZshSession: @unchecked Sendable {
                 let sentinelPrefix = "\(sentinel):"
 
                 while true {
+                    if cancelFlag.withLock({ $0 }) {
+                        let partial = String(data: buffer, encoding: .utf8) ?? ""
+                        continuation.resume(returning: ShellCommandResult(output: partial, exitCode: 130, timedOut: false, cancelled: true, timeoutSeconds: timeoutSeconds))
+                        return
+                    }
+
                     let remaining = deadline.timeIntervalSinceNow
                     if remaining <= 0 {
                         let partial = String(data: buffer, encoding: .utf8) ?? ""
-                        continuation.resume(returning: ShellCommandResult(output: partial, exitCode: 124, timedOut: true, timeoutSeconds: timeoutSeconds))
+                        continuation.resume(returning: ShellCommandResult(output: partial, exitCode: 124, timedOut: true, cancelled: false, timeoutSeconds: timeoutSeconds))
                         return
                     }
 
                     var pfd = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
-                    let pollMs = Int32(min(250, max(10, remaining * 1000)))
+                    let pollMs = Int32(min(200, max(10, remaining * 1000)))
                     let ready = poll(&pfd, 1, pollMs)
 
                     if ready > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
@@ -682,17 +1354,17 @@ private nonisolated final class PersistentZshSession: @unchecked Sendable {
                                 let codeStr = String(text[markerRange.upperBound..<newlineAfter]).trimmingCharacters(in: .whitespacesAndNewlines)
                                 let exitCode = Int(codeStr) ?? 0
                                 let output = String(text[..<markerRange.lowerBound])
-                                continuation.resume(returning: ShellCommandResult(output: output, exitCode: exitCode, timedOut: false, timeoutSeconds: timeoutSeconds))
+                                continuation.resume(returning: ShellCommandResult(output: output, exitCode: exitCode, timedOut: false, cancelled: false, timeoutSeconds: timeoutSeconds))
                                 return
                             }
                         } else {
                             let partial = String(data: buffer, encoding: .utf8) ?? ""
-                            continuation.resume(returning: ShellCommandResult(output: partial, exitCode: Int(process.terminationStatus), timedOut: false, timeoutSeconds: timeoutSeconds))
+                            continuation.resume(returning: ShellCommandResult(output: partial, exitCode: Int(process.terminationStatus), timedOut: false, cancelled: cancelFlag.withLock { $0 }, timeoutSeconds: timeoutSeconds))
                             return
                         }
                     } else if ready > 0 && (pfd.revents & Int16(POLLHUP | POLLERR)) != 0 {
                         let partial = String(data: buffer, encoding: .utf8) ?? ""
-                        continuation.resume(returning: ShellCommandResult(output: partial, exitCode: Int(process.terminationStatus), timedOut: false, timeoutSeconds: timeoutSeconds))
+                        continuation.resume(returning: ShellCommandResult(output: partial, exitCode: Int(process.terminationStatus), timedOut: false, cancelled: cancelFlag.withLock { $0 }, timeoutSeconds: timeoutSeconds))
                         return
                     }
                 }

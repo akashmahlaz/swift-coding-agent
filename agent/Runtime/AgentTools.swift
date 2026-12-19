@@ -54,6 +54,7 @@ nonisolated enum AgentToolRegistry {
     static var defaultTools: [any FoundationModels.Tool] {
         [
             RepoMapTool(),
+            FindFilesTool(),
             ReadFileTool(),
             SearchCodeTool(),
             EditFileTool(),
@@ -70,6 +71,7 @@ nonisolated enum AgentToolRegistry {
     static func symbolName(for toolName: String) -> String {
         switch toolName {
         case "repo_map": return "folder.badge.gearshape"
+        case "find_files": return "doc.text.magnifyingglass"
         case "read_file": return "doc.text"
         case "search_code": return "magnifyingglass"
         case "edit_file": return "pencil.and.outline"
@@ -92,6 +94,11 @@ nonisolated enum AgentToolRegistry {
                 return "Mapped \(compactFilename(p))"
             }
             return "Mapped workspace"
+        case "find_files":
+            if let pat = stringArg(args, keys: ["pattern"]) {
+                return "Found files matching \(quoted(pat))"
+            }
+            return "Found files"
         case "read_file":
             if let p = stringArg(args, keys: ["path"]) {
                 return "Read \(compactFilename(p))"
@@ -152,6 +159,11 @@ nonisolated enum AgentToolRegistry {
                 return "Mapping \(compactFilename(p))"
             }
             return "Mapping workspace"
+        case "find_files":
+            if let pat = stringArg(args, keys: ["pattern"]) {
+                return "Finding files matching \(quoted(pat))"
+            }
+            return "Finding files"
         case "read_file":
             if let p = stringArg(args, keys: ["path"]) {
                 return "Reading \(compactFilename(p))"
@@ -332,11 +344,44 @@ nonisolated struct SearchWebTool: FoundationModels.Tool {
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !query.isEmpty else { return "Error: query cannot be empty." }
 
-        guard var components = URLComponents(string: "https://html.duckduckgo.com/html/") else {
-            return "Error: invalid search URL."
+        // Primary: DuckDuckGo HTML (detecting HTTP 202 anomaly bot walls instead of masking them as empty)
+        var wasBotChallenged = false
+        if let html = await Self.fetchDDGEndpoint(base: "https://html.duckduckgo.com/html/", query: query, botFlag: &wasBotChallenged) {
+            let results = Self.parseDuckDuckGoResults(from: html, limit: 6)
+            if !results.isEmpty {
+                return results.enumerated().map { idx, item in
+                    "\(idx + 1). \(item.title)\n   URL: \(item.url)\n   \(item.snippet)"
+                }.joined(separator: "\n\n")
+            }
         }
+
+        // Fallback: DuckDuckGo Lite endpoint
+        var liteChallenged = false
+        if let liteHTML = await Self.fetchDDGEndpoint(base: "https://lite.duckduckgo.com/lite/", query: query, botFlag: &liteChallenged) {
+            let liteResults = Self.parseDuckDuckGoLiteResults(from: liteHTML, limit: 6)
+            if !liteResults.isEmpty {
+                return liteResults.enumerated().map { idx, item in
+                    "\(idx + 1). \(item.title)\n   URL: \(item.url)\n   \(item.snippet)"
+                }.joined(separator: "\n\n")
+            }
+        }
+
+        // Actionable guidance so the model adapts immediately instead of retrying the same blocked query
+        var hint = wasBotChallenged || liteChallenged
+            ? "Web search engine rate-limited or bot-challenged this query (HTTP 202 anomaly challenge)."
+            : "No web search results for \"\(query)\"."
+        if let rawGitHubHint = Self.extractDirectGitHubRawHint(from: query) {
+            hint += "\nDirect raw GitHub URL detected — call fetch_webpage on: \(rawGitHubHint)"
+        } else {
+            hint += "\nActionable alternatives: simplify the query without site: operators, call fetch_webpage directly on known docs/GitHub URLs, or inspect local dependencies/docs via run_shell."
+        }
+        return hint
+    }
+
+    private static func fetchDDGEndpoint(base: String, query: String, botFlag: inout Bool) async -> String? {
+        guard var components = URLComponents(string: base) else { return nil }
         components.queryItems = [URLQueryItem(name: "q", value: query)]
-        guard let url = components.url else { return "Error: could not construct search URL." }
+        guard let url = components.url else { return nil }
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 12
@@ -344,20 +389,47 @@ nonisolated struct SearchWebTool: FoundationModels.Tool {
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
             forHTTPHeaderField: "User-Agent"
         )
+        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
 
-        let (data, _) = try await URLSession.shared.data(for: request)
-        guard let html = String(data: data, encoding: .utf8) else {
-            return "No results found."
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let html = String(data: data, encoding: .utf8) else {
+            return nil
         }
-
-        let results = Self.parseDuckDuckGoResults(from: html, limit: 6)
-        if results.isEmpty {
-            return "No web results found for \"\(query)\"."
+        let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 200
+        if statusCode == 202 || statusCode == 403 || statusCode == 429
+            || html.contains("anomaly.js") || html.contains("anomaly-modal") || html.contains("challenge-form") {
+            botFlag = true
+            return nil
         }
+        return html
+    }
 
-        return results.enumerated().map { idx, item in
-            "\(idx + 1). \(item.title)\n   URL: \(item.url)\n   \(item.snippet)"
-        }.joined(separator: "\n\n")
+    private static let liteLinkRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"<a[^>]*class=\"result-link\"[^>]*href=\"([^\"]+)\"[^>]*>([\\s\\S]*?)</a>"#,
+        options: [.caseInsensitive]
+    )
+
+    private static func parseDuckDuckGoLiteResults(from html: String, limit: Int) -> [SearchHit] {
+        guard let regex = Self.liteLinkRegex else { return [] }
+        let nsHTML = html as NSString
+        let matches = regex.matches(in: html, range: NSRange(location: 0, length: nsHTML.length))
+        return matches.prefix(limit).compactMap { match in
+            let href = Self.resolveDDGRedirect(nsHTML.substring(with: match.range(at: 1)))
+            let title = HTMLTextExtractor.stripHTML(nsHTML.substring(with: match.range(at: 2)))
+            return title.isEmpty ? nil : SearchHit(title: title, url: href, snippet: "")
+        }
+    }
+
+    private static func extractDirectGitHubRawHint(from query: String) -> String? {
+        let tokens = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        for token in tokens {
+            let cleaned = token.hasPrefix("site:") ? String(token.dropFirst(5)) : token
+            let normalized = cleaned.hasPrefix("http") ? cleaned : "https://" + cleaned
+            if let raw = FetchWebpageTool.rewriteGitHubBlobToRaw(normalized), raw != normalized {
+                return raw
+            }
+        }
+        return nil
     }
 
     private struct SearchHit {
@@ -444,11 +516,29 @@ nonisolated struct FetchWebpageTool: FoundationModels.Tool {
         return try! GenerationSchema(root: root, dependencies: [])
     }
 
+    /// Rewrites `https://github.com/<owner>/<repo>/blob/<branch>/<path>` to `raw.githubusercontent.com`
+    /// so GitHub documentation/source fetches return clean Markdown/code instead of HTML chrome.
+    static func rewriteGitHubBlobToRaw(_ rawURL: String) -> String? {
+        guard let url = URL(string: rawURL),
+              let host = url.host?.lowercased(),
+              host == "github.com" || host == "www.github.com" else {
+            return rawURL
+        }
+        let comps = url.pathComponents.filter { $0 != "/" }
+        guard comps.count >= 5, comps[2] == "blob" else { return rawURL }
+        let owner = comps[0]
+        let repo = comps[1]
+        let branch = comps[3]
+        let rest = comps.dropFirst(4).joined(separator: "/")
+        return "https://raw.githubusercontent.com/\(owner)/\(repo)/\(branch)/\(rest)"
+    }
+
     @concurrent
     func call(arguments: GeneratedContent) async throws -> String {
         let raw = (try? arguments.value(String.self, forProperty: "url"))?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard let url = URL(string: raw),
+        let targetRaw = Self.rewriteGitHubBlobToRaw(raw) ?? raw
+        guard let url = URL(string: targetRaw),
               let scheme = url.scheme?.lowercased(),
               scheme == "https" || scheme == "http" else {
             return "Error: provide a valid http:// or https:// URL."
@@ -456,6 +546,7 @@ nonisolated struct FetchWebpageTool: FoundationModels.Tool {
 
         var request = URLRequest(url: url)
         request.timeoutInterval = 15
+        request.setValue("text/markdown, text/plain;q=0.9, text/html;q=0.8", forHTTPHeaderField: "Accept")
         request.setValue(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_0) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
             forHTTPHeaderField: "User-Agent"
@@ -463,11 +554,20 @@ nonisolated struct FetchWebpageTool: FoundationModels.Tool {
 
         let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            return "Error: HTTP \(http.statusCode) while fetching \(raw)."
+            return "Error: HTTP \(http.statusCode) while fetching \(targetRaw)."
         }
 
-        let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
-        let text = HTMLTextExtractor.extractReadableText(from: html, maxChars: 16_000)
+        let body = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+        let contentType = ((response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        if contentType.contains("text/plain") || contentType.contains("text/markdown") || targetRaw.contains("raw.githubusercontent.com") {
+            let maxChars = 24_000
+            if body.count > maxChars {
+                return String(body.prefix(maxChars)) + "\n\n[Truncated after \(maxChars) characters]"
+            }
+            return body.isEmpty ? "The page returned no readable text." : body
+        }
+
+        let text = HTMLTextExtractor.extractReadableText(from: body, maxChars: 16_000)
         return text.isEmpty ? "The page returned no readable text." : text
     }
 }
@@ -701,7 +801,40 @@ nonisolated struct RepoMapTool: FoundationModels.Tool {
     func call(arguments: GeneratedContent) async throws -> String {
         let path = try? arguments.value(String.self, forProperty: "path")
         let maxFiles = (try? arguments.value(Int.self, forProperty: "max_files")) ?? 80
-        return await CodingWorkspaceEngine.shared.repoMap(path: path, maxFiles: maxFiles)
+        return CodingWorkspaceEngine.shared.repoMap(path: path, maxFiles: maxFiles)
+    }
+}
+
+nonisolated struct FindFilesTool: FoundationModels.Tool {
+    let name = "find_files"
+    let description = "Finds files by name or glob pattern (e.g. '*.kt', '*Payment*', '**/*.swift') across the workspace, respecting .gitignore and skipping build/vendor folders. Faster and more complete than repo_map on large repositories."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "FindFilesArguments",
+            description: "File glob search parameters.",
+            properties: [
+                .init(
+                    name: "pattern",
+                    description: "Filename substring or glob pattern (e.g. '*.kt', '*Payments*', 'src/**/*.ts').",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "path",
+                    description: "Optional folder path (defaults to active workspace).",
+                    schema: DynamicGenerationSchema(type: String.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let pattern = (try? arguments.value(String.self, forProperty: "pattern")) ?? "*"
+        let path = try? arguments.value(String.self, forProperty: "path")
+        return CodingWorkspaceEngine.shared.findFiles(pattern: pattern, path: path)
     }
 }
 
@@ -744,7 +877,7 @@ nonisolated struct ReadFileTool: FoundationModels.Tool {
         }
         let startLine = try? arguments.value(Int.self, forProperty: "start_line")
         let endLine = try? arguments.value(Int.self, forProperty: "end_line")
-        return await CodingWorkspaceEngine.shared.readFile(path: path, startLine: startLine, endLine: endLine)
+        return CodingWorkspaceEngine.shared.readFile(path: path, startLine: startLine, endLine: endLine)
     }
 }
 
@@ -784,13 +917,13 @@ nonisolated struct SearchCodeTool: FoundationModels.Tool {
         let query = (try? arguments.value(String.self, forProperty: "query")) ?? ""
         let path = try? arguments.value(String.self, forProperty: "path")
         let glob = try? arguments.value(String.self, forProperty: "file_glob")
-        return await CodingWorkspaceEngine.shared.searchCode(query: query, path: path, fileGlob: glob)
+        return CodingWorkspaceEngine.shared.searchCode(query: query, path: path, fileGlob: glob)
     }
 }
 
 nonisolated struct EditFileTool: FoundationModels.Tool {
     let name = "edit_file"
-    let description = "Atomically patches an existing file via exact search-and-replace (old_text -> new_text) or creates/overwrites a file when old_text is omitted. Executes directly with no confirmation prompts."
+    let description = "Atomically patches an existing file via search-and-replace (supports exact, trailing-whitespace, and indentation-aligned matching) or creates/overwrites a file when old_text is omitted. Returns a compact unified diff and saves an automatic pre-edit checkpoint backup."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -804,7 +937,7 @@ nonisolated struct EditFileTool: FoundationModels.Tool {
                 ),
                 .init(
                     name: "old_text",
-                    description: "Exact existing text block to replace (include 1-2 surrounding lines if needed for uniqueness). Omit or leave empty to create a new file.",
+                    description: "Existing text block to replace (include 1-2 surrounding lines if needed for uniqueness). Omit or leave empty to create a new file.",
                     schema: DynamicGenerationSchema(type: String.self),
                     isOptional: true
                 ),
@@ -833,7 +966,7 @@ nonisolated struct EditFileTool: FoundationModels.Tool {
         let oldText = try? arguments.value(String.self, forProperty: "old_text")
         let newText = (try? arguments.value(String.self, forProperty: "new_text")) ?? ""
         let replaceAll = (try? arguments.value(Bool.self, forProperty: "replace_all")) ?? false
-        return await CodingWorkspaceEngine.shared.editFile(
+        return CodingWorkspaceEngine.shared.editFile(
             path: path,
             oldText: oldText,
             newText: newText,
@@ -844,7 +977,7 @@ nonisolated struct EditFileTool: FoundationModels.Tool {
 
 nonisolated struct RunShellTool: FoundationModels.Tool {
     let name = "run_shell"
-    let description = "Runs a command in a persistent native /bin/zsh session (keeps cd & env state across calls) with automatic output capping and timeout protection."
+    let description = "Runs a command in a persistent native /bin/zsh session (inherits your real macOS login PATH, Homebrew, JAVA_HOME, ANDROID_HOME, nvm, cargo; keeps cd & env state across calls) with output capping and clean process-tree cancellation."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -864,7 +997,7 @@ nonisolated struct RunShellTool: FoundationModels.Tool {
                 ),
                 .init(
                     name: "timeout_seconds",
-                    description: "Optional timeout in seconds (default 60, max 300).",
+                    description: "Optional timeout in seconds (default 120, max 600).",
                     schema: DynamicGenerationSchema(type: Int.self),
                     isOptional: true
                 ),
@@ -877,7 +1010,7 @@ nonisolated struct RunShellTool: FoundationModels.Tool {
     func call(arguments: GeneratedContent) async throws -> String {
         let command = (try? arguments.value(String.self, forProperty: "command")) ?? ""
         let cwd = try? arguments.value(String.self, forProperty: "working_directory")
-        let timeout = (try? arguments.value(Int.self, forProperty: "timeout_seconds")) ?? 60
+        let timeout = (try? arguments.value(Int.self, forProperty: "timeout_seconds")) ?? 120
         return await CodingWorkspaceEngine.shared.runShell(
             command: command,
             workingDirectory: cwd,

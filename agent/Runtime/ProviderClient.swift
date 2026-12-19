@@ -455,7 +455,8 @@ nonisolated enum ProviderClient {
             "messages": cachedMessagesPayload,
         ]
         if !tools.isEmpty && toolCallingMode != .disallowed {
-            var mappedTools: [[String: Any]] = tools.map { tool in
+            let sortedTools = tools.sorted { $0.name < $1.name }
+            var mappedTools: [[String: Any]] = sortedTools.map { tool in
                 [
                     "name": tool.name,
                     "description": tool.description,
@@ -471,7 +472,7 @@ nonisolated enum ProviderClient {
                 "type": toolCallingMode == .required ? "any" : "auto"
             ]
         }
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
 
         let callID = UUID()
         let host = url.host ?? baseURL
@@ -645,7 +646,8 @@ nonisolated enum ProviderClient {
 
         var body: [String: Any] = ["contents": contents]
         if !tools.isEmpty && toolCallingMode != .disallowed {
-            let declarations: [[String: Any]] = tools.map { tool in
+            let sortedTools = tools.sorted { $0.name < $1.name }
+            let declarations: [[String: Any]] = sortedTools.map { tool in
                 [
                     "name": tool.name,
                     "description": tool.description,
@@ -659,7 +661,7 @@ nonisolated enum ProviderClient {
                 ]
             ]
         }
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
 
         let callID = UUID()
         let host = url.host ?? baseURL
@@ -802,7 +804,8 @@ nonisolated enum ProviderClient {
             "messages": messagesPayload,
         ]
         if !tools.isEmpty && toolCallingMode != .disallowed {
-            body["tools"] = tools.map { tool in
+            let sortedTools = tools.sorted { $0.name < $1.name }
+            body["tools"] = sortedTools.map { tool in
                 [
                     "type": "function",
                     "function": [
@@ -814,7 +817,7 @@ nonisolated enum ProviderClient {
             }
             body["tool_choice"] = toolCallingMode == .required ? "required" : "auto"
         }
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
 
         let callID = UUID()
         let host = url.host ?? baseURL
@@ -1012,7 +1015,8 @@ nonisolated enum ProviderClient {
             "input": inputItems,
         ]
         if !tools.isEmpty && toolCallingMode != .disallowed {
-            body["tools"] = tools.map { tool in
+            let sortedTools = tools.sorted { $0.name < $1.name }
+            body["tools"] = sortedTools.map { tool in
                 [
                     "type": "function",
                     "name": tool.name,
@@ -1022,7 +1026,7 @@ nonisolated enum ProviderClient {
             }
             body["tool_choice"] = toolCallingMode == .required ? "required" : "auto"
         }
-        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
 
         let callID = UUID()
         let host = url.host ?? baseURL

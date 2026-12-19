@@ -63,6 +63,7 @@ final class AgentRuntime {
     private var activeTask: Task<Void, Never>?
     private var liveSessions: [UUID: LiveThreadSession] = [:]
     private var liveSessionOrder: [UUID] = []
+    private var lastInjectedWorkspaceByThread: [UUID: String] = [:]
     private var activeAssistantMessage: AgentMessage?
     private var activeToolEventsByCallID: [String: ToolExecutionEvent] = [:]
     private var activeToolStartDates: [String: Date] = [:]
@@ -181,6 +182,7 @@ final class AgentRuntime {
     func resetSession(for threadID: UUID) {
         liveSessions.removeValue(forKey: threadID)
         liveSessionOrder.removeAll { $0 == threadID }
+        lastInjectedWorkspaceByThread.removeValue(forKey: threadID)
     }
 
     /// Seamlessly updates the active `DynamicProfile` route inside an existing live
@@ -468,19 +470,14 @@ final class AgentRuntime {
             return (att.filename, cg)
         }
         let documentContextBlocks: [String] = storedAttachments.compactMap(\.promptContextBlock)
-        let composedPromptText: String = {
-            var sections: [String] = []
-            if priorMessages.isEmpty, let cwd = activeWorkspacePath, !cwd.isEmpty {
-                sections.append("<workspace cwd=\"\(cwd)\" />")
-            }
-            if !documentContextBlocks.isEmpty {
-                sections.append(documentContextBlocks.joined(separator: "\n\n"))
-            }
-            if !trimmed.isEmpty {
-                sections.append(trimmed)
-            }
-            return sections.joined(separator: "\n\n")
+        let shouldInjectWorkspaceContext: Bool = {
+            guard let cwd = activeWorkspacePath, !cwd.isEmpty else { return false }
+            return lastInjectedWorkspaceByThread[threadID] != cwd
         }()
+        if shouldInjectWorkspaceContext, let cwd = activeWorkspacePath {
+            lastInjectedWorkspaceByThread[threadID] = cwd
+        }
+        let workspacePathToInject = shouldInjectWorkspaceContext ? activeWorkspacePath : nil
 
         activeTask = Task { [weak self] in
             guard let self else { return }
@@ -596,6 +593,27 @@ final class AgentRuntime {
                     assistantMessage.content = "This conversation is still finishing the previous response."
                     return
                 }
+
+                // Build rich workspace context (AGENTS.md / CLAUDE.md + git snapshot) off-MainActor
+                // only on Turn 1 or when the user switches workspace folders mid-chat (keeps cache prefix intact).
+                let workspaceContextBlock: String? = if let cwd = workspacePathToInject {
+                    await Task.detached(priority: .userInitiated) {
+                        WorkspaceContextLoader.buildContext(for: cwd)
+                    }.value
+                } else {
+                    nil
+                }
+                var promptSections: [String] = []
+                if let workspaceContextBlock, !workspaceContextBlock.isEmpty {
+                    promptSections.append(workspaceContextBlock)
+                }
+                if !documentContextBlocks.isEmpty {
+                    promptSections.append(documentContextBlocks.joined(separator: "\n\n"))
+                }
+                if !trimmed.isEmpty {
+                    promptSections.append(trimmed)
+                }
+                let composedPromptText = promptSections.joined(separator: "\n\n")
 
                 let stream: LanguageModelSession.ResponseStream<String>
                 if imagePayloads.isEmpty {
