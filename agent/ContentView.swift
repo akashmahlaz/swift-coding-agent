@@ -159,7 +159,10 @@ struct ContentView: View {
                     ConversationCanvasView(
                         thread: thread,
                         runtime: runtime,
-                        bottomInset: max(112, dockHeight + 12) + (isTerminalOpen ? terminalHeight : 0)
+                        bottomInset: max(112, dockHeight + 12) + (isTerminalOpen ? terminalHeight : 0),
+                        onForkThread: { forked in
+                            selectedThread = forked
+                        }
                     )
                     .opacity((isEmpty || isTerminalFull) ? 0 : 1)
                     .allowsHitTesting(!isEmpty && !isTerminalFull)
@@ -207,29 +210,32 @@ struct ContentView: View {
                             Spacer(minLength: 0)
                         }
 
-                        if isTerminalOpen {
-                            GlassTerminalDrawerView(
-                                store: terminalStore,
-                                workspaceURL: thread.resolvedWorkspaceURL,
-                                drawerHeight: $terminalHeight,
-                                availableHeight: max(220, detailCanvasHeight - 52),
-                                onSendToAgent: { output in
+                        // Permanently mounted & prewarmed for VS Code-instant 1-frame ⌘J snap (<8ms)
+                        GlassTerminalDrawerView(
+                            store: terminalStore,
+                            workspaceURL: thread.resolvedWorkspaceURL,
+                            isVisible: isTerminalOpen,
+                            drawerHeight: $terminalHeight,
+                            availableHeight: max(220, detailCanvasHeight - 52),
+                            onSendToAgent: { output in
+                                withTransaction(Transaction(animation: nil)) {
                                     terminalStore.isMaximized = false
-                                    draftText = "Diagnose and fix this terminal output:\n```\n\(output)\n```"
-                                },
-                                onClose: {
-                                    withAnimation(.snappy(duration: 0.22)) {
-                                        isTerminalOpen = false
-                                    }
                                 }
-                            )
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
-                        }
+                                draftText = "Diagnose and fix this terminal output:\n```\n\(output)\n```"
+                            },
+                            onClose: {
+                                withTransaction(Transaction(animation: nil)) {
+                                    isTerminalOpen = false
+                                }
+                            }
+                        )
+                        .frame(height: isTerminalOpen ? nil : 0, alignment: .top)
+                        .clipped()
+                        .opacity(isTerminalOpen ? 1 : 0)
+                        .allowsHitTesting(isTerminalOpen)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .animation(.spring(response: 0.36, dampingFraction: 0.90), value: isEmpty)
-                    .animation(.snappy(duration: 0.22), value: isTerminalOpen)
-                    .animation(.snappy(duration: 0.20), value: terminalStore.isMaximized)
                 }
             }
             .onGeometryChange(for: CGFloat.self) { proxy in
@@ -296,6 +302,11 @@ struct ContentView: View {
             if let thread = activeThread {
                 runtime.prewarmSession(for: thread, modelContext: modelContext)
             }
+            // Prewarm the integrated /bin/zsh PTY in the background so the first ⌘J is instant
+            let initialCwd = activeThread?.resolvedWorkspaceURL?.path
+            Task { @MainActor in
+                terminalStore.ensureStarted(in: initialCwd)
+            }
             QuickAskPanelController.shared.configure(
                 modelContainer: modelContext.container,
                 runtime: runtime,
@@ -349,7 +360,7 @@ struct ContentView: View {
             }
         }
         .onChange(of: runtime.pendingToggleTerminalCount) { _, _ in
-            withAnimation(.snappy(duration: 0.24)) {
+            withTransaction(Transaction(animation: nil)) {
                 isTerminalOpen.toggle()
             }
         }

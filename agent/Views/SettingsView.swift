@@ -14,6 +14,7 @@ enum SettingsPaneID: String, CaseIterable, Identifiable {
     case general = "general"
     case appearance = "appearance"
     case providers = "providers"
+    case mcp = "mcp"
     case coreAI = "core_ai"
     case privacy = "privacy"
 
@@ -24,6 +25,7 @@ enum SettingsPaneID: String, CaseIterable, Identifiable {
         case .general: return "General"
         case .appearance: return "Appearance"
         case .providers: return "Providers"
+        case .mcp: return "MCP Servers"
         case .coreAI: return "Core AI"
         case .privacy: return "Privacy & Data"
         }
@@ -34,6 +36,7 @@ enum SettingsPaneID: String, CaseIterable, Identifiable {
         case .general: return "slider.horizontal.3"
         case .appearance: return "paintbrush"
         case .providers: return "cpu"
+        case .mcp: return "puzzlepiece.extension"
         case .coreAI: return "memorychip"
         case .privacy: return "lock.shield"
         }
@@ -44,6 +47,7 @@ enum SettingsPaneID: String, CaseIterable, Identifiable {
         case .general: return ["general", "default", "model", "thinking", "reasoning", "direct", "spotlight", "search", "index"]
         case .appearance: return ["appearance", "theme", "dark", "light", "font", "text", "size", "code"]
         case .providers: return ["providers", "api", "key", "claude", "anthropic", "gemini", "google", "openai", "gpt", "ollama", "lm studio", "mlx", "openrouter", "groq", "deepseek", "custom", "endpoint", "models"]
+        case .mcp: return ["mcp", "model context protocol", "servers", "tools", "stdio", "http", "github", "postgres", "linear", "figma", "plugin", "extension"]
         case .coreAI: return ["core ai", "coreai", "aimodel", "aimodelc", "neural engine", "apple silicon", "local", "specialize", "cache"]
         case .privacy: return ["privacy", "data", "keychain", "security", "system prompt", "history", "clear"]
         }
@@ -83,6 +87,8 @@ struct SettingsView: View {
                     AppearanceSettingsPane()
                 case .providers:
                     ProvidersSettingsPane()
+                case .mcp:
+                    MCPSettingsPane()
                 case .coreAI:
                     CoreAISettingsPane()
                 case .privacy:
@@ -146,7 +152,7 @@ struct SettingsView: View {
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 2) {
                     let group1 = matchingPanes.filter { $0 == .general || $0 == .appearance }
-                    let group2 = matchingPanes.filter { $0 == .providers || $0 == .coreAI }
+                    let group2 = matchingPanes.filter { $0 == .providers || $0 == .mcp || $0 == .coreAI }
                     let group3 = matchingPanes.filter { $0 == .privacy }
 
                     ForEach(group1) { pane in
@@ -2015,6 +2021,449 @@ private struct CoreAISettingsPane: View {
         try? modelContext.save()
         statusIsError = false
         statusMessage = "Removed \(record.name)"
+    }
+}
+
+// MARK: - MCP Servers Settings Pane (Zero-Dependency Native stdio & Streamable HTTP)
+
+private struct MCPSettingsPane: View {
+    @State private var configs: [MCPServerConfig] = []
+    @State private var connectedIDs: Set<String> = []
+    @State private var errorsByID: [String: String] = [:]
+    @State private var toolsByID: [String: [MCPToolDescriptor]] = [:]
+    @State private var busyServerIDs: Set<String> = []
+    @State private var expandedServerIDs: Set<String> = []
+    @State private var showingAddSheet: Bool = false
+    @State private var statusBanner: String? = nil
+    @State private var statusIsError: Bool = false
+
+    private func reloadState() {
+        let reg = NativeMCPRegistry.shared
+        let list = reg.savedConfigs()
+        configs = list
+        connectedIDs = reg.connectedServerIDs()
+        errorsByID = reg.serverErrors()
+        var map: [String: [MCPToolDescriptor]] = [:]
+        for cfg in list {
+            map[cfg.id] = reg.tools(forServerID: cfg.id)
+        }
+        toolsByID = map
+    }
+
+    private var totalDiscoveredTools: Int {
+        toolsByID.values.reduce(0) { $0 + $1.count }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 26) {
+                VStack(alignment: .leading, spacing: 0) {
+                    SettingsSectionHeader(
+                        title: "Model Context Protocol",
+                        trailing: AnyView(
+                            HStack(spacing: 8) {
+                                if totalDiscoveredTools > 0 {
+                                    SettingsInlineBadge(text: "\(totalDiscoveredTools) live tools")
+                                }
+                                SettingsActionPillButton(title: "Add MCP Server") {
+                                    showingAddSheet = true
+                                }
+                            }
+                        )
+                    )
+
+                    Text("Connect local `stdio` or remote `Streamable HTTP` MCP servers. Discovered tools bridge automatically into the agent with zero system-prompt bloat and zero repo files.")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(.secondary)
+                        .padding(.bottom, 12)
+
+                    if let statusBanner {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(statusIsError ? Color.red : Color.green)
+                                .frame(width: 6, height: 6)
+                            Text(statusBanner)
+                                .font(.system(size: 12))
+                                .foregroundStyle(statusIsError ? AnyShapeStyle(Color.red) : AnyShapeStyle(.secondary))
+                        }
+                        .padding(.bottom, 10)
+                    }
+
+                    if configs.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "puzzlepiece.extension")
+                                .font(.system(size: 22))
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundStyle(.tertiary)
+                            Text("No MCP servers configured")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(.primary)
+                            Text("Add a local stdio server (e.g. `npx -y @modelcontextprotocol/server-github`) or a Streamable HTTP endpoint.")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 400)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 28)
+                    } else {
+                        ForEach(Array(configs.enumerated()), id: \.element.id) { index, cfg in
+                            mcpServerRow(cfg)
+                            if index < configs.count - 1 {
+                                Divider().opacity(0.45)
+                            }
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 0) {
+                    SettingsSectionHeader(title: "Configuration file")
+
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Application Support storage")
+                                .font(.system(size: 13.5, weight: .medium))
+                            Text(NativeMCPRegistry.configFileURL.path)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+
+                        Spacer(minLength: 16)
+
+                        SettingsActionPillButton(title: "Reveal in Finder") {
+                            let url = NativeMCPRegistry.configFileURL
+                            let dir = url.deletingLastPathComponent()
+                            if !FileManager.default.fileExists(atPath: dir.path) {
+                                try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                            }
+                            if FileManager.default.fileExists(atPath: url.path) {
+                                NSWorkspace.shared.activateFileViewerSelecting([url])
+                            } else {
+                                NSWorkspace.shared.open(dir)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 12)
+                }
+            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 22)
+        }
+        .scrollEdgeEffectStyle(.soft, for: .vertical)
+        .onAppear { reloadState() }
+        .sheet(isPresented: $showingAddSheet) {
+            AddMCPServerSheet { newConfig in
+                connectServer(newConfig)
+            }
+        }
+    }
+
+    private func mcpServerRow(_ cfg: MCPServerConfig) -> some View {
+        let isConnected = connectedIDs.contains(cfg.id)
+        let isBusy = busyServerIDs.contains(cfg.id)
+        let errorText = errorsByID[cfg.id]
+        let tools = toolsByID[cfg.id] ?? []
+        let isExpanded = expandedServerIDs.contains(cfg.id)
+
+        let transportBadge: String
+        let transportSummary: String
+        switch cfg.transport {
+        case .stdio(let cmd, let args, _):
+            transportBadge = "stdio"
+            transportSummary = ([cmd] + args).joined(separator: " ")
+        case .streamableHTTP(let url, _):
+            transportBadge = "HTTP"
+            transportSummary = url
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                Circle()
+                    .fill(isConnected ? Color.green : (errorText != nil ? Color.red : Color.secondary.opacity(0.4)))
+                    .frame(width: 7, height: 7)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 7) {
+                        Text(cfg.displayName)
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(.primary)
+                        SettingsInlineBadge(text: transportBadge)
+                        if isConnected {
+                            SettingsInlineBadge(text: tools.count == 1 ? "1 tool" : "\(tools.count) tools")
+                        }
+                    }
+
+                    Text(transportSummary)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if let errorText, !errorText.isEmpty {
+                        Text(errorText)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.red)
+                            .lineLimit(2)
+                    }
+                }
+
+                Spacer(minLength: 10)
+
+                if !tools.isEmpty {
+                    Button {
+                        withAnimation(.snappy(duration: 0.18)) {
+                            if isExpanded { expandedServerIDs.remove(cfg.id) }
+                            else { expandedServerIDs.insert(cfg.id) }
+                        }
+                    } label: {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                            .frame(width: 22, height: 22)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Show discovered tools")
+                }
+
+                if isBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .frame(width: 76)
+                } else {
+                    SettingsActionPillButton(title: isConnected ? "Reconnect" : "Connect") {
+                        connectServer(cfg)
+                    }
+                }
+
+                Toggle("", isOn: Binding(
+                    get: { cfg.enabled },
+                    set: { newValue in
+                        toggleServer(cfg, enabled: newValue)
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+
+                Button(role: .destructive) {
+                    removeServer(cfg)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Remove MCP server")
+            }
+
+            if isExpanded && !tools.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(tools, id: \.exposedName) { tool in
+                        HStack(alignment: .top, spacing: 8) {
+                            Text(tool.exposedName)
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.primary.opacity(0.88))
+                            Text(tool.description)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .padding(.leading, 19)
+                .padding(.vertical, 4)
+            }
+        }
+        .padding(.vertical, 12)
+    }
+
+    private func connectServer(_ cfg: MCPServerConfig) {
+        busyServerIDs.insert(cfg.id)
+        statusBanner = nil
+        var enabledCfg = cfg
+        enabledCfg.enabled = true
+        Task {
+            let result = await NativeMCPRegistry.shared.connect(config: enabledCfg, persist: true)
+            busyServerIDs.remove(cfg.id)
+            reloadState()
+            switch result {
+            case .success(let tools):
+                statusIsError = false
+                statusBanner = "Connected \(cfg.displayName) (\(tools.count) tools ready)"
+            case .failure(let error):
+                statusIsError = true
+                statusBanner = "\(cfg.displayName): \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func toggleServer(_ cfg: MCPServerConfig, enabled: Bool) {
+        busyServerIDs.insert(cfg.id)
+        Task {
+            await NativeMCPRegistry.shared.setEnabled(serverID: cfg.id, enabled: enabled)
+            busyServerIDs.remove(cfg.id)
+            reloadState()
+        }
+    }
+
+    private func removeServer(_ cfg: MCPServerConfig) {
+        busyServerIDs.insert(cfg.id)
+        Task {
+            await NativeMCPRegistry.shared.disconnect(serverID: cfg.id, removeConfig: true)
+            busyServerIDs.remove(cfg.id)
+            expandedServerIDs.remove(cfg.id)
+            reloadState()
+            statusIsError = false
+            statusBanner = "Removed \(cfg.displayName)"
+        }
+    }
+}
+
+private struct AddMCPServerSheet: View {
+    enum Mode: String, CaseIterable, Identifiable {
+        case stdio = "stdio"
+        case http = "http"
+        var id: String { rawValue }
+        var title: String { self == .stdio ? "Local stdio" : "Streamable HTTP" }
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    let onAdd: (MCPServerConfig) -> Void
+
+    @State private var mode: Mode = .stdio
+    @State private var displayName: String = ""
+    @State private var command: String = "npx"
+    @State private var argsText: String = ""
+    @State private var envText: String = ""
+    @State private var urlText: String = "http://localhost:3000/mcp"
+    @State private var headersText: String = ""
+
+    private var canSubmit: Bool {
+        let nameOK = !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        switch mode {
+        case .stdio:
+            return nameOK && !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .http:
+            return nameOK && URL(string: urlText.trimmingCharacters(in: .whitespacesAndNewlines)) != nil
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack {
+                Text("Add MCP Server")
+                    .font(.system(size: 15, weight: .semibold))
+                Spacer()
+                Button { dismiss() } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11.5, weight: .semibold))
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .controlSize(.small)
+            }
+
+            Divider().opacity(0.5)
+
+            HStack {
+                Text("Transport")
+                    .font(.system(size: 13, weight: .medium))
+                Spacer()
+                SettingsSegmentedControl(options: Mode.allCases, selection: $mode, titleFor: \.title)
+            }
+
+            mcpFieldRow("Name", placeholder: "e.g. GitHub, Postgres, Linear", text: $displayName, monospaced: false)
+
+            if mode == .stdio {
+                mcpFieldRow("Command", placeholder: "npx / uvx / python3 / /path/to/bin", text: $command, monospaced: true)
+                mcpFieldRow("Arguments", placeholder: "-y @modelcontextprotocol/server-github", text: $argsText, monospaced: true)
+                mcpFieldRow("Env (KEY=VAL)", placeholder: "Optional, comma-separated", text: $envText, monospaced: true)
+            } else {
+                mcpFieldRow("Endpoint URL", placeholder: "https://mcp.example.com/mcp", text: $urlText, monospaced: true)
+                mcpFieldRow("Headers", placeholder: "Authorization=Bearer …, comma-separated", text: $headersText, monospaced: true)
+            }
+
+            Spacer()
+
+            HStack {
+                Spacer()
+                GlassEffectContainer(spacing: 8) {
+                    HStack(spacing: 8) {
+                        SettingsActionPillButton(title: "Cancel") { dismiss() }
+
+                        Button {
+                            submit()
+                        } label: {
+                            Text("Add & Connect")
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .buttonStyle(.glassProminent)
+                        .buttonBorderShape(.capsule)
+                        .disabled(!canSubmit)
+                    }
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 480, height: 360)
+    }
+
+    private func mcpFieldRow(_ label: String, placeholder: String, text: Binding<String>, monospaced: Bool) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: 13, weight: .medium))
+            Spacer()
+            TextField(placeholder, text: text)
+                .textFieldStyle(.plain)
+                .font(monospaced ? .system(size: 12.5, design: .monospaced) : .system(size: 13))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .frame(width: 280)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.primary.opacity(0.055))
+                )
+        }
+    }
+
+    private func parseKeyValuePairs(_ raw: String) -> [String: String]? {
+        let pairs = raw.split(separator: ",").compactMap { entry -> (String, String)? in
+            let parts = entry.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { return nil }
+            let k = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            let v = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            return k.isEmpty ? nil : (k, v)
+        }
+        return pairs.isEmpty ? nil : Dictionary(pairs, uniquingKeysWith: { _, new in new })
+    }
+
+    private func submit() {
+        let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let slug = name.lowercased()
+            .replacingOccurrences(of: " ", with: "-")
+            .filter { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }
+        let serverID = slug.isEmpty ? "mcp-\(UUID().uuidString.prefix(6))" : slug
+
+        let transport: MCPServerConfig.Transport
+        switch mode {
+        case .stdio:
+            let cmd = command.trimmingCharacters(in: .whitespacesAndNewlines)
+            let args = argsText.split(whereSeparator: \.isWhitespace).map(String.init)
+            transport = .stdio(command: cmd, args: args, env: parseKeyValuePairs(envText))
+        case .http:
+            let url = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
+            transport = .streamableHTTP(url: url, headers: parseKeyValuePairs(headersText))
+        }
+
+        let cfg = MCPServerConfig(id: serverID, displayName: name, transport: transport, enabled: true)
+        onAdd(cfg)
+        dismiss()
     }
 }
 

@@ -242,10 +242,152 @@ nonisolated enum WorkspaceContextLoader {
 
 nonisolated enum EditCheckpointStore {
     private static let maxCheckpointsPerWorkspace = 100
+    private static let maxCompletedTurns = 40
+
+    private struct TurnCheckpointState: Sendable {
+        var activeTurnID: UUID? = nil
+        var activeTurnFiles: [String: Data?] = [:]
+        var activeTurnOrder: [String] = []
+        var completedTurns: [UUID: [(path: String, originalData: Data?)]] = [:]
+        var completedTurnOrder: [UUID] = []
+    }
+
     private static let latestBackupLock = OSAllocatedUnfairLock<[String: URL]>(initialState: [:])
     private static let batchBackupLock = OSAllocatedUnfairLock<[[(url: URL, originalData: Data?)]]>(initialState: [])
+    private static let turnStateLock = OSAllocatedUnfairLock<TurnCheckpointState>(initialState: TurnCheckpointState())
+
+    // MARK: - Per-Turn Checkpoint Lifecycle (1-Click Turn Rewind & Inline Diff)
+
+    static func beginTurn(id: UUID) {
+        turnStateLock.withLock { state in
+            state.activeTurnID = id
+            state.activeTurnFiles = [:]
+            state.activeTurnOrder = []
+        }
+    }
+
+    /// Records the pre-turn state of a file the FIRST time it is touched in the active turn.
+    /// Subsequent edits to the same file within the same turn preserve the original pre-turn snapshot.
+    static func recordTurnFileTouch(url: URL, originalData: Data?) {
+        let canonical = url.standardizedFileURL.path
+        turnStateLock.withLock { state in
+            guard state.activeTurnID != nil else { return }
+            if state.activeTurnFiles.index(forKey: canonical) == nil {
+                state.activeTurnFiles[canonical] = originalData
+                state.activeTurnOrder.append(canonical)
+            }
+        }
+    }
+
+    /// Finalizes the active turn checkpoint and returns the ordered list of canonical file paths edited in this turn.
+    @discardableResult
+    static func endTurn(id: UUID) -> [String] {
+        turnStateLock.withLock { state in
+            guard state.activeTurnID == id else { return [] }
+            let orderedPaths = state.activeTurnOrder
+            let entries: [(path: String, originalData: Data?)] = orderedPaths.map { path in
+                (path: path, originalData: state.activeTurnFiles[path] ?? nil)
+            }
+            if !entries.isEmpty {
+                state.completedTurns[id] = entries
+                state.completedTurnOrder.removeAll { $0 == id }
+                state.completedTurnOrder.append(id)
+                if state.completedTurnOrder.count > maxCompletedTurns {
+                    let overflow = state.completedTurnOrder.count - maxCompletedTurns
+                    for staleID in state.completedTurnOrder.prefix(overflow) {
+                        state.completedTurns.removeValue(forKey: staleID)
+                    }
+                    state.completedTurnOrder.removeFirst(overflow)
+                }
+            }
+            state.activeTurnID = nil
+            state.activeTurnFiles = [:]
+            state.activeTurnOrder = []
+            return orderedPaths
+        }
+    }
+
+    static func hasTurnCheckpoint(turnID: UUID) -> Bool {
+        turnStateLock.withLock { state in
+            guard let entries = state.completedTurns[turnID] else { return false }
+            return !entries.isEmpty
+        }
+    }
+
+    /// Computes a Histogram diff between the file's pre-turn snapshot and its current contents on disk.
+    static func diffTurnFile(turnID: UUID?, path: String) -> CheckpointDiffSnapshot? {
+        let url = WorkspaceContextBridge.shared.resolveURL(for: path)
+        if let turnID {
+            let matchedEntry: (found: Bool, originalData: Data?) = turnStateLock.withLock { state in
+                guard let entries = state.completedTurns[turnID],
+                      let entry = entries.first(where: { $0.path == url.path || $0.path == path }) else {
+                    return (false, nil)
+                }
+                return (true, entry.originalData)
+            }
+            if matchedEntry.found {
+                let origText = matchedEntry.originalData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                let currentText = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+                let diff = HistogramDiffEngine.unifiedDiff(original: origText, updated: currentText, contextLines: 3, maxLines: 400)
+                var added = 0
+                var removed = 0
+                for line in diff.components(separatedBy: .newlines) {
+                    if line.hasPrefix("+") && !line.hasPrefix("+++") { added += 1 }
+                    else if line.hasPrefix("-") && !line.hasPrefix("---") { removed += 1 }
+                }
+                return CheckpointDiffSnapshot(
+                    fileName: url.lastPathComponent,
+                    canonicalPath: url.path,
+                    diff: diff,
+                    addedLines: added,
+                    removedLines: removed
+                )
+            }
+        }
+        return diffAgainstCheckpoint(for: path)
+    }
+
+    /// Atomically reverts every file modified or created during the specified turn back to its pre-turn state.
+    static func revertTurn(turnID: UUID) -> String {
+        let entries: [(path: String, originalData: Data?)]? = turnStateLock.withLock { state in
+            state.completedTurnOrder.removeAll { $0 == turnID }
+            return state.completedTurns.removeValue(forKey: turnID)
+        }
+        guard let entries, !entries.isEmpty else {
+            return "No checkpoint available for this turn."
+        }
+        let fm = FileManager.default
+        var restored = 0
+        var removed = 0
+        for entry in entries.reversed() {
+            let url = URL(fileURLWithPath: entry.path)
+            if let orig = entry.originalData {
+                let parent = url.deletingLastPathComponent()
+                if !fm.fileExists(atPath: parent.path) {
+                    try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
+                }
+                if (try? orig.write(to: url, options: .atomic)) != nil {
+                    HashlineSnapshotStore.shared.invalidate(path: url.path)
+                    restored += 1
+                }
+            } else {
+                if fm.fileExists(atPath: url.path), (try? fm.removeItem(at: url)) != nil {
+                    HashlineSnapshotStore.shared.invalidate(path: url.path)
+                    removed += 1
+                }
+            }
+        }
+        let total = restored + removed
+        if removed > 0 && restored > 0 {
+            return "Rewound \(total) file(s) (\(restored) restored, \(removed) removed)."
+        } else if removed > 0 {
+            return "Rewound \(removed) created file(s)."
+        }
+        return "Rewound \(restored) file(s) to pre-turn state."
+    }
 
     static func savePreEditBackup(of fileURL: URL, originalData: Data) {
+        recordTurnFileTouch(url: fileURL, originalData: originalData)
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
@@ -1024,6 +1166,8 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                 let existed = fm.fileExists(atPath: url.path)
                 if existed, let existingData = try? Data(contentsOf: url) {
                     EditCheckpointStore.savePreEditBackup(of: url, originalData: existingData)
+                } else {
+                    EditCheckpointStore.recordTurnFileTouch(url: url, originalData: nil)
                 }
                 guard let data = newText.data(using: .utf8) else {
                     return "Error: failed to UTF-8 encode content."
@@ -1392,7 +1536,13 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
                     }
                     let prev = try? Data(contentsOf: url)
-                    if saveCheckpoints, let prev { EditCheckpointStore.savePreEditBackup(of: url, originalData: prev) }
+                    if saveCheckpoints {
+                        if let prev {
+                            EditCheckpointStore.savePreEditBackup(of: url, originalData: prev)
+                        } else {
+                            EditCheckpointStore.recordTurnFileTouch(url: url, originalData: nil)
+                        }
+                    }
                     try Data(content.utf8).write(to: url, options: .atomic)
                     HashlineSnapshotStore.shared.invalidate(path: url.path)
                     appliedBackups.append((url, prev))
@@ -1418,6 +1568,9 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                     HashlineSnapshotStore.shared.invalidate(path: targetURL.path)
                     appliedBackups.append((targetURL, targetURL == url ? origData : (try? Data(contentsOf: targetURL))))
                     if let moveTo, moveTo.path != url.path {
+                        if saveCheckpoints {
+                            EditCheckpointStore.recordTurnFileTouch(url: moveTo, originalData: nil)
+                        }
                         try fm.removeItem(at: url)
                         HashlineSnapshotStore.shared.invalidate(path: url.path)
                         appliedBackups.append((url, origData))

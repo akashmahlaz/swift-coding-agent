@@ -832,9 +832,120 @@ struct TelemetryPopoverView: View {
     }
 }
 
+// MARK: - 1-Click Turn Rewind & Inline Changed-Files Diff Bar
+
+struct TurnChangedFilesBar: View {
+    let turnID: UUID?
+    let editedFiles: [String]
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var inspectedSnapshot: EditCheckpointStore.CheckpointDiffSnapshot? = nil
+    @State private var rewindStatus: String? = nil
+
+    private var canRewindTurn: Bool {
+        guard rewindStatus == nil, let turnID else { return false }
+        return EditCheckpointStore.hasTurnCheckpoint(turnID: turnID)
+    }
+
+    var body: some View {
+        if !editedFiles.isEmpty {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "doc.badge.gearshape")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+
+                    Text("\(editedFiles.count) \(editedFiles.count == 1 ? "file" : "files") changed")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+
+                    Spacer(minLength: 6)
+
+                    if let rewindStatus {
+                        Label(rewindStatus, systemImage: "arrow.uturn.backward.circle.fill")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.green)
+                    } else if canRewindTurn, let turnID {
+                        Button {
+                            let msg = EditCheckpointStore.revertTurn(turnID: turnID)
+                            withAnimation(.snappy(duration: 0.18)) {
+                                rewindStatus = msg
+                            }
+                        } label: {
+                            Label("Rewind Turn", systemImage: "arrow.uturn.backward")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(
+                                    Capsule()
+                                        .fill(Color.orange.opacity(colorScheme == .dark ? 0.16 : 0.11))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Atomically revert all files edited or created in this turn")
+                    }
+                }
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(editedFiles, id: \.self) { path in
+                            let fileName = (path as NSString).lastPathComponent
+                            Button {
+                                if let snap = EditCheckpointStore.diffTurnFile(turnID: turnID, path: path) {
+                                    inspectedSnapshot = snap
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "doc.text.magnifyingglass")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(.tertiary)
+                                    Text(fileName)
+                                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(.primary.opacity(0.86))
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.07), lineWidth: 0.5)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .help("Inspect Histogram diff for \(path)")
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.045 : 0.03))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.06), lineWidth: 0.5)
+            )
+            .sheet(item: $inspectedSnapshot) { snapshot in
+                DiffInspectorSheet(snapshot: snapshot) { statusMsg in
+                    withAnimation(.snappy(duration: 0.18)) {
+                        rewindStatus = statusMsg
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Native Clickable Histogram Diff & Checkpoint Inspector Sheet
 
-private struct DiffInspectorSheet: View {
+struct DiffInspectorSheet: View {
     let snapshot: EditCheckpointStore.CheckpointDiffSnapshot
     let onReverted: (String) -> Void
 

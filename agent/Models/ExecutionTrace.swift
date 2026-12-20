@@ -223,6 +223,8 @@ nonisolated struct ExecutionTrace: Codable, Hashable, Sendable {
     var steps: [TraceStep]
     var orderedParts: [OrderedStreamPart]
     var totalDurationMs: Int?
+    var turnID: UUID?
+    var editedFiles: [String]
 
     init(
         modelLabel: String,
@@ -233,7 +235,9 @@ nonisolated struct ExecutionTrace: Codable, Hashable, Sendable {
         usage: TokenUsageMetrics? = nil,
         steps: [TraceStep] = [],
         orderedParts: [OrderedStreamPart] = [],
-        totalDurationMs: Int? = nil
+        totalDurationMs: Int? = nil,
+        turnID: UUID? = nil,
+        editedFiles: [String] = []
     ) {
         self.modelLabel = modelLabel
         self.phaseLabel = phaseLabel
@@ -244,11 +248,14 @@ nonisolated struct ExecutionTrace: Codable, Hashable, Sendable {
         self.steps = steps
         self.orderedParts = orderedParts
         self.totalDurationMs = totalDurationMs
+        self.turnID = turnID
+        self.editedFiles = editedFiles
     }
 
     private enum CodingKeys: String, CodingKey {
         case modelLabel, phaseLabel, reasoningText, reasoningDurationMs
         case networkCalls, usage, steps, orderedParts, totalDurationMs
+        case turnID, editedFiles
     }
 
     init(from decoder: Decoder) throws {
@@ -262,6 +269,8 @@ nonisolated struct ExecutionTrace: Codable, Hashable, Sendable {
         steps = try c.decodeIfPresent([TraceStep].self, forKey: .steps) ?? []
         orderedParts = try c.decodeIfPresent([OrderedStreamPart].self, forKey: .orderedParts) ?? []
         totalDurationMs = try c.decodeIfPresent(Int.self, forKey: .totalDurationMs)
+        turnID = try c.decodeIfPresent(UUID.self, forKey: .turnID)
+        editedFiles = try c.decodeIfPresent([String].self, forKey: .editedFiles) ?? []
     }
 
     var hasContent: Bool {

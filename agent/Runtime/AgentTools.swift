@@ -1171,6 +1171,32 @@ nonisolated struct ApplyPatchTool: FoundationModels.Tool {
     }
 }
 
+// MARK: - Live Subagent Step Visibility Bus
+
+nonisolated enum SubagentProgressEvent: Sendable {
+    case toolStarted(subagentTask: String, toolName: String, runningLabel: String)
+    case toolCompleted(subagentTask: String, toolName: String, completedLabel: String)
+}
+
+/// Lock-protected event bus forwarding live read-only subagent tool calls back to the parent
+/// `AgentRuntime` so the active `spawn_subagent` trace step updates in real time.
+nonisolated final class SubagentProgressBus: Sendable {
+    static let shared = SubagentProgressBus()
+
+    private let lock = OSAllocatedUnfairLock<(@Sendable (SubagentProgressEvent) -> Void)?>(initialState: nil)
+
+    private init() {}
+
+    func setObserver(_ observer: (@Sendable (SubagentProgressEvent) -> Void)?) {
+        lock.withLock { $0 = observer }
+    }
+
+    func emit(_ event: SubagentProgressEvent) {
+        let observer = lock.withLock { $0 }
+        observer?(event)
+    }
+}
+
 nonisolated struct SpawnSubagentTool: FoundationModels.Tool {
     let name = "spawn_subagent"
     let description = "Spawns a parallel read-only subagent with its own context window for independent codebase/doc research."
@@ -1206,7 +1232,11 @@ nonisolated struct SpawnSubagentTool: FoundationModels.Tool {
         let route = ActiveRouteBridge.shared.currentRoute
         let readOnlyTools = AgentToolRegistry.readOnlySubagentTools
 
-        let subProfile = IsolatedReadOnlySubagentProfile(route: route, tools: readOnlyTools)
+        let subProfile = IsolatedReadOnlySubagentProfile(
+            route: route,
+            tools: readOnlyTools,
+            taskLabel: task
+        )
         let session = LanguageModelSession(profile: subProfile, history: [])
 
         var prompt = """
@@ -1235,19 +1265,37 @@ nonisolated struct SpawnSubagentTool: FoundationModels.Tool {
 private nonisolated struct IsolatedReadOnlySubagentProfile: LanguageModelSession.DynamicProfile {
     let route: ActiveModelRoute
     let tools: [any FoundationModels.Tool]
+    let taskLabel: String
 
     var body: some LanguageModelSession.DynamicProfile {
+        let task = taskLabel
         switch route {
         case .onDevice:
             Profile { tools }
                 .model(SystemLanguageModel.default)
                 .toolCallingMode(.allowed)
                 .transcriptErrorHandlingPolicy(.preserveTranscript)
+                .onToolCall { toolCall in
+                    let label = AgentToolRegistry.runningStatus(for: toolCall.toolName, argumentsJSON: toolCall.arguments.jsonString)
+                    SubagentProgressBus.shared.emit(.toolStarted(subagentTask: task, toolName: toolCall.toolName, runningLabel: label))
+                }
+                .onToolOutput { toolCall, _ in
+                    let label = AgentToolRegistry.displayTitle(for: toolCall.toolName, argumentsJSON: toolCall.arguments.jsonString)
+                    SubagentProgressBus.shared.emit(.toolCompleted(subagentTask: task, toolName: toolCall.toolName, completedLabel: label))
+                }
         case .privateCloud:
             Profile { tools }
                 .model(PrivateCloudComputeLanguageModel())
                 .toolCallingMode(.allowed)
                 .transcriptErrorHandlingPolicy(.preserveTranscript)
+                .onToolCall { toolCall in
+                    let label = AgentToolRegistry.runningStatus(for: toolCall.toolName, argumentsJSON: toolCall.arguments.jsonString)
+                    SubagentProgressBus.shared.emit(.toolStarted(subagentTask: task, toolName: toolCall.toolName, runningLabel: label))
+                }
+                .onToolOutput { toolCall, _ in
+                    let label = AgentToolRegistry.displayTitle(for: toolCall.toolName, argumentsJSON: toolCall.arguments.jsonString)
+                    SubagentProgressBus.shared.emit(.toolCompleted(subagentTask: task, toolName: toolCall.toolName, completedLabel: label))
+                }
         case .coreAI(let coreModel):
             Profile {}
                 .model(coreModel)
@@ -1257,6 +1305,14 @@ private nonisolated struct IsolatedReadOnlySubagentProfile: LanguageModelSession
                 .model(extModel)
                 .toolCallingMode(.allowed)
                 .transcriptErrorHandlingPolicy(.preserveTranscript)
+                .onToolCall { toolCall in
+                    let label = AgentToolRegistry.runningStatus(for: toolCall.toolName, argumentsJSON: toolCall.arguments.jsonString)
+                    SubagentProgressBus.shared.emit(.toolStarted(subagentTask: task, toolName: toolCall.toolName, runningLabel: label))
+                }
+                .onToolOutput { toolCall, _ in
+                    let label = AgentToolRegistry.displayTitle(for: toolCall.toolName, argumentsJSON: toolCall.arguments.jsonString)
+                    SubagentProgressBus.shared.emit(.toolCompleted(subagentTask: task, toolName: toolCall.toolName, completedLabel: label))
+                }
         }
     }
 }

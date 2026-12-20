@@ -595,6 +595,34 @@ nonisolated final class NativeMCPRegistry: Sendable {
         lock.withLock { $0.lastErrorsByServerID }
     }
 
+    func connectedServerIDs() -> Set<String> {
+        lock.withLock { Set($0.connections.keys) }
+    }
+
+    func tools(forServerID serverID: String) -> [MCPToolDescriptor] {
+        lock.withLock { state in
+            state.descriptorsByExposedName.values
+                .filter { $0.serverID == serverID }
+                .sorted { $0.exposedName < $1.exposedName }
+        }
+    }
+
+    /// Toggles an MCP server's enabled state, persists `mcp-servers.json`, and connects/disconnects live.
+    func setEnabled(serverID: String, enabled: Bool) async {
+        let updatedConfig: MCPServerConfig? = lock.withLock { state in
+            guard let idx = state.configs.firstIndex(where: { $0.id == serverID }) else { return nil }
+            state.configs[idx].enabled = enabled
+            return state.configs[idx]
+        }
+        persistConfigsLocked()
+        guard let cfg = updatedConfig else { return }
+        if enabled {
+            _ = await connect(config: cfg, persist: true)
+        } else {
+            await disconnect(serverID: serverID, removeConfig: false)
+        }
+    }
+
     /// Loads `mcp-servers.json` from Application Support (if present) and connects all enabled servers in parallel.
     func loadAndConnectEnabledServers() async {
         let url = Self.configFileURL

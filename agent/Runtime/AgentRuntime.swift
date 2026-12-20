@@ -177,6 +177,7 @@ final class AgentRuntime {
         isGenerating = false
         activeStatusText = ""
         ExecutionTraceBus.shared.setObserver(nil)
+        SubagentProgressBus.shared.setObserver(nil)
         if let pending = pendingApproval {
             pending.resolve(false)
             pendingApproval = nil
@@ -338,6 +339,77 @@ final class AgentRuntime {
         )
     }
 
+    /// Branches (forks) an existing conversation up to and including `message` into a brand-new
+    /// independent `AgentThread` with the same model, profile, and workspace attachment.
+    func forkThread(
+        from message: AgentMessage,
+        in sourceThread: AgentThread,
+        modelContext: ModelContext
+    ) -> AgentThread {
+        let baseTitle = sourceThread.title.hasSuffix(" (Fork)")
+            ? String(sourceThread.title.dropLast(" (Fork)".count))
+            : sourceThread.title
+        let forked = AgentThread(
+            title: "\(baseTitle) (Fork)",
+            profile: sourceThread.profile,
+            selectedModelID: sourceThread.selectedModelID,
+            workspacePath: sourceThread.workspacePath,
+            workspaceBookmarkData: sourceThread.workspaceBookmarkData
+        )
+        modelContext.insert(forked)
+
+        let ordered = sourceThread.sortedMessages
+        if let targetIdx = ordered.firstIndex(where: { $0.id == message.id }) {
+            for orig in ordered[...targetIdx] {
+                let copy = AgentMessage(
+                    role: orig.role,
+                    content: orig.content,
+                    attachments: orig.attachments,
+                    createdAt: orig.createdAt,
+                    isStreaming: false,
+                    latencyMs: orig.latencyMs,
+                    profileName: orig.profileName,
+                    executionTrace: orig.executionTrace,
+                    thread: forked
+                )
+                forked.messages.append(copy)
+            }
+        }
+        forked.updatedAt = Date()
+        try? modelContext.save()
+        return forked
+    }
+
+    private func handleSubagentProgressEvent(_ event: SubagentProgressEvent) {
+        guard var trace = activeTrace else { return }
+        let subagentTask: String
+        let statusLabel: String
+        switch event {
+        case .toolStarted(let task, _, let runningLabel):
+            subagentTask = task
+            statusLabel = "Subagent · \(runningLabel)"
+        case .toolCompleted(let task, _, let completedLabel):
+            subagentTask = task
+            statusLabel = "Subagent · \(completedLabel)"
+        }
+        // Match the running spawn_subagent step for this task (falling back to the latest running subagent step)
+        let targetIndex = trace.steps.lastIndex(where: {
+            $0.toolName == "spawn_subagent" && $0.status == .running && ($0.detail?.contains(subagentTask) == true)
+        }) ?? trace.steps.lastIndex(where: {
+            $0.toolName == "spawn_subagent" && $0.status == .running
+        })
+        if let idx = targetIndex {
+            trace.steps[idx].runningTitle = statusLabel
+            trace.upsertTool(trace.steps[idx])
+        }
+        trace.phaseLabel = statusLabel
+        if isGenerating {
+            activeStatusText = statusLabel
+        }
+        activeTrace = trace
+        publishLiveTrace(trace)
+    }
+
     private func updateAutoTitle(for thread: AgentThread, prompt: String, firstAttachmentName: String?) {
         if !prompt.isEmpty {
             let cleanTitle = prompt
@@ -448,13 +520,17 @@ final class AgentRuntime {
         }
         activeStatusText = initialPhase
 
+        let turnID = UUID()
+        EditCheckpointStore.beginTurn(id: turnID)
+
         let initialTrace = ExecutionTrace(
             modelLabel: selectedModelID,
             phaseLabel: initialPhase,
             usage: TokenUsageMetrics(
                 activeToolCount: activeToolCount,
                 attachmentCount: storedAttachments.count
-            )
+            ),
+            turnID: turnID
         )
         activeTrace = initialTrace
         streamingMessageID = assistantMessage.id
@@ -464,6 +540,11 @@ final class AgentRuntime {
         ExecutionTraceBus.shared.setObserver { [weak self] busEvent in
             Task { @MainActor [weak self] in
                 self?.handleTraceBusEvent(busEvent)
+            }
+        }
+        SubagentProgressBus.shared.setObserver { [weak self] subEvent in
+            Task { @MainActor [weak self] in
+                self?.handleSubagentProgressEvent(subEvent)
             }
         }
 
@@ -499,9 +580,15 @@ final class AgentRuntime {
                         finalTrace.steps[idx].status = .completed
                         finalTrace.upsertTool(finalTrace.steps[idx])
                     }
+                    let turnEditedFiles = EditCheckpointStore.endTurn(id: turnID)
+                    finalTrace.turnID = turnID
+                    finalTrace.editedFiles = turnEditedFiles
                     assistantMessage.executionTrace = finalTrace
+                } else {
+                    _ = EditCheckpointStore.endTurn(id: turnID)
                 }
                 ExecutionTraceBus.shared.setObserver(nil)
+                SubagentProgressBus.shared.setObserver(nil)
                 self.isGenerating = false
                 self.activeStatusText = ""
                 self.activeAssistantMessage = nil

@@ -12,6 +12,7 @@ struct ConversationCanvasView: View {
     let thread: AgentThread
     let runtime: AgentRuntime
     var bottomInset: CGFloat = 124
+    var onForkThread: ((AgentThread) -> Void)? = nil
 
     @Environment(\.modelContext) private var modelContext
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
@@ -46,6 +47,14 @@ struct ConversationCanvasView: View {
                                     in: thread,
                                     modelContext: modelContext
                                 )
+                            },
+                            onFork: {
+                                let forked = runtime.forkThread(
+                                    from: message,
+                                    in: thread,
+                                    modelContext: modelContext
+                                )
+                                onForkThread?(forked)
                             }
                         )
                         .id(message.id)
@@ -194,6 +203,7 @@ private struct MessageRowView: View {
     let onPreviewAttachment: (StoredAttachment) -> Void
     let onEditAndResend: (String) -> Void
     let onRegenerate: () -> Void
+    let onFork: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @AppStorage("responseTextScale") private var textScaleRaw: String = ResponseTextScale.standard.rawValue
@@ -339,6 +349,10 @@ private struct MessageRowView: View {
                     }
                 }
 
+                if !message.isStreaming, let edited = trace?.editedFiles, !edited.isEmpty {
+                    TurnChangedFilesBar(turnID: trace?.turnID, editedFiles: edited)
+                }
+
                 if !message.isStreaming && !message.content.isEmpty {
                     HStack(spacing: 4) {
                         Button {
@@ -376,6 +390,21 @@ private struct MessageRowView: View {
                             .disabled(isGenerating)
                             .opacity(isGenerating ? 0.45 : 1)
                             .help("Regenerate response")
+
+                            Button {
+                                onFork()
+                            } label: {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 4)
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(isGenerating)
+                            .opacity(isGenerating ? 0.45 : 1)
+                            .help("Fork conversation from here")
                         }
 
                         if let trace, trace.hasContent {
@@ -475,6 +504,21 @@ private struct MessageRowView: View {
             .disabled(isGenerating)
             .opacity(isGenerating ? 0.45 : 1)
             .help("Edit & resend")
+
+            Button {
+                onFork()
+            } label: {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(isGenerating)
+            .opacity(isGenerating ? 0.45 : 1)
+            .help("Fork conversation from here")
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
