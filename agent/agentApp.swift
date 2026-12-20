@@ -127,6 +127,7 @@ struct agentApp: App {
                     AgentAppShortcuts.updateAppShortcutParameters()
                     Task {
                         await authService.syncProviderIfConnected(in: sharedModelContainer)
+                        await NativeMCPRegistry.shared.loadAndConnectEnabledServers()
                     }
                 }
         }

@@ -114,6 +114,7 @@ nonisolated final class WorkspaceFSEventsWatcher: @unchecked Sendable {
             let p = String(cString: rawPaths[i])
             if p.contains("/.git/HEAD") || p.contains("/.git/refs/") {
                 GitCoChangeEngine.shared.invalidate()
+                HybridPPRContextOracle.invalidateGit()
             }
             changedPaths.append(p)
         }
@@ -121,9 +122,11 @@ nonisolated final class WorkspaceFSEventsWatcher: @unchecked Sendable {
         if mustInvalidateAll {
             HashlineSnapshotStore.shared.invalidateAll()
             GitCoChangeEngine.shared.invalidate()
+            HybridPPRContextOracle.invalidateAll()
         } else {
             for p in changedPaths {
                 HashlineSnapshotStore.shared.invalidate(path: p)
+                HybridPPRContextOracle.invalidate(path: p)
             }
         }
     }

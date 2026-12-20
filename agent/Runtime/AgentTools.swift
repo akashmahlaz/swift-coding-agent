@@ -68,14 +68,21 @@ final class AgentToolApprovalBridge {
 }
 
 // MARK: - Tool Registry & JSON Schema Export
-// PERMANENT ARCHITECTURE RULE (NEVER VIOLATE):
-// NEVER add tools or loaders that inject CLAUDE.md, AGENTS.md, .agent/, or hidden index/rule
-// files into user repositories. Keep all code intelligence 100% live and zero-pollution.
+// PERMANENT ARCHITECTURE RULES (NEVER VIOLATE):
+// 1. ZERO-POLLUTION: NEVER add tools or loaders that inject CLAUDE.md, AGENTS.md, .agent/, or
+//    hidden index/rule files into user repositories. Keep all code intelligence 100% live.
+// 2. NO WORKSPACE-AWARE TOOL PRUNING: Workspace-Aware Dynamic Tool Pruning (`generalTools` /
+//    `hasWorkspace` gating) was intentionally REMOVED because it went directly against our
+//    mindset — hiding coding tools when no folder is attached cripples agent autonomy (making
+//    the model say "I can't see code changes") AND busts KV-cache prefix stability whenever a
+//    folder is attached/detached. Always expose the full, constant, alphabetically sorted toolset
+//    (including any dynamically connected MCP tools) while maintaining 0 system prompt tokens.
 
 nonisolated enum AgentToolRegistry {
-    /// Sorted deterministically by tool name for maximum KV-cache prefix hit rate across turns.
+    /// Full, constant, deterministically sorted toolset (built-ins + active MCP tools) for
+    /// 100% KV-cache prefix stability across turns and unrestricted autonomy with 0 system prompt.
     static var defaultTools: [any FoundationModels.Tool] {
-        [
+        let builtIn: [any FoundationModels.Tool] = [
             ApplyPatchTool(),
             CalculateTool(),
             DataflowSliceTool(),
@@ -99,19 +106,9 @@ nonisolated enum AgentToolRegistry {
             SpawnSubagentTool(),
             VerifyInShadowTool(),
         ]
-    }
-
-    /// Compact 6-tool set for general non-coding chats (when no workspace folder is attached),
-    /// saving ~1,600+ schema tokens per turn while preserving deterministic alphabetical KV-cache order.
-    static var generalTools: [any FoundationModels.Tool] {
-        [
-            CalculateTool(),
-            FetchWebpageTool(),
-            GetCurrentDateTimeTool(),
-            OpenURLTool(),
-            SearchConversationsTool(),
-            SearchWebTool(),
-        ]
+        let mcpTools = NativeMCPRegistry.shared.activeDynamicTools()
+        guard !mcpTools.isEmpty else { return builtIn }
+        return (builtIn + mcpTools).sorted { $0.name < $1.name }
     }
 
     /// Read-only isolated toolset for parallel subagents (strictly depth 1 — cannot spawn nested subagents).
@@ -421,7 +418,14 @@ nonisolated enum AgentToolRegistry {
 
     /// Converts a macOS 27 `Transcript.ToolDefinition` into a clean JSON Schema Draft 7 dictionary
     /// compatible with OpenAI, Vercel AI Gateway, OpenRouter, Anthropic, and Gemini function calling.
+    /// Preserves raw lossless JSON Schemas for dynamically bridged MCP tools.
     static func parametersJSONObject(for definition: Transcript.ToolDefinition) -> [String: Any] {
+        if let rawMCPSchema = NativeMCPRegistry.shared.rawSchema(forToolName: definition.name) {
+            var schema = sanitizeJSONSchema(rawMCPSchema)
+            if schema["type"] == nil { schema["type"] = "object" }
+            if schema["properties"] == nil { schema["properties"] = [String: Any]() }
+            return schema
+        }
         if let data = try? JSONEncoder().encode(definition.parameters),
            let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             var schema = sanitizeJSONSchema(raw)
