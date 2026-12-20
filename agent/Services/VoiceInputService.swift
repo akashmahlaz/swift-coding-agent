@@ -257,14 +257,22 @@ private nonisolated final class AudioCapturePipeline: @unchecked Sendable {
         let converter = self.converter
         let continuation = self.continuation
 
-        inputNode.installTap(
+        try inputNode.installAudioTap(
             onBus: 0,
             bufferSize: 4096,
             format: hardwareFormat
-        ) { buffer, time in
-            if let inputs = try? converter.convert(buffer, at: time) {
-                for input in inputs {
-                    continuation.yield(input)
+        ) { readOnlyBuffer, time in
+            readOnlyBuffer.withUnsafeAudioBufferList { bufferListPtr in
+                guard let pcmBuffer = AVAudioPCMBuffer(
+                    pcmFormat: readOnlyBuffer.format,
+                    bufferListNoCopy: bufferListPtr,
+                    deallocator: nil
+                ) else { return }
+                pcmBuffer.frameLength = AVAudioFrameCount(readOnlyBuffer.frameLength)
+                if let inputs = try? converter.convert(pcmBuffer, at: time) {
+                    for input in inputs {
+                        continuation.yield(input)
+                    }
                 }
             }
         }

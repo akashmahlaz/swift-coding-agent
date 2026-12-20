@@ -353,9 +353,9 @@ final class AgentRuntime {
             title: "\(baseTitle) (Fork)",
             profile: sourceThread.profile,
             selectedModelID: sourceThread.selectedModelID,
-            workspacePath: sourceThread.workspacePath,
-            workspaceBookmarkData: sourceThread.workspaceBookmarkData
+            workspacePath: sourceThread.workspacePath
         )
+        forked.workspaceBookmarkData = sourceThread.workspaceBookmarkData
         modelContext.insert(forked)
 
         let ordered = sourceThread.sortedMessages
@@ -365,13 +365,13 @@ final class AgentRuntime {
                     role: orig.role,
                     content: orig.content,
                     attachments: orig.attachments,
-                    createdAt: orig.createdAt,
                     isStreaming: false,
-                    latencyMs: orig.latencyMs,
                     profileName: orig.profileName,
-                    executionTrace: orig.executionTrace,
                     thread: forked
                 )
+                copy.createdAt = orig.createdAt
+                copy.latencyMs = orig.latencyMs
+                copy.executionTrace = orig.executionTrace
                 forked.messages.append(copy)
             }
         }

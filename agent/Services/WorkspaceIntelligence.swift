@@ -619,7 +619,8 @@ nonisolated final class GitCoChangeEngine: Sendable {
 /// rare code symbols (+38.5% NDCG@10 on code retrieval) while preserving `snake_case` integrity.
 nonisolated enum QLogBM25Ranker {
     static func rankSearchHits(_ rawLines: [String], query: String, limit: Int) -> [String] {
-        guard rawLines.count > limit else { return rawLines }
+        guard limit > 0 else { return [] }
+        guard rawLines.count > 1 else { return rawLines }
 
         // Group `file:line: snippet` hits by file
         var fileGroups: [String: [String]] = [:]
@@ -673,7 +674,7 @@ nonisolated enum QLogBM25Ranker {
         }.sorted { $0.score > $1.score }
 
         var ranked: [String] = []
-        ranked.reserveCapacity(limit)
+        ranked.reserveCapacity(min(limit, rawLines.count))
         for item in scoredFiles {
             for hit in fileGroups[item.file] ?? [] {
                 ranked.append(hit)
