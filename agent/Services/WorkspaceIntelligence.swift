@@ -1158,7 +1158,7 @@ actor SerializedLSPActor {
         let sessionKey = "\(kind)::\(rootURI)"
 
         do {
-            var session = try getOrStartSession(
+            var session = try await getOrStartSession(
                 key: sessionKey,
                 kind: kind,
                 executable: executable,
@@ -1199,7 +1199,7 @@ actor SerializedLSPActor {
             let output: String
             switch op {
             case "definition":
-                let resp = try sendRequest(
+                let resp = try await sendRequest(
                     session: &session,
                     method: "textDocument/definition",
                     params: [
@@ -1210,7 +1210,7 @@ actor SerializedLSPActor {
                 output = formatLocationsResponse(resp, label: "Definition")
 
             case "references":
-                let resp = try sendRequest(
+                let resp = try await sendRequest(
                     session: &session,
                     method: "textDocument/references",
                     params: [
@@ -1222,7 +1222,7 @@ actor SerializedLSPActor {
                 output = formatLocationsResponse(resp, label: "References")
 
             case "symbols", "document_symbols":
-                let resp = try sendRequest(
+                let resp = try await sendRequest(
                     session: &session,
                     method: "textDocument/documentSymbol",
                     params: ["textDocument": ["uri": fileURI]]
@@ -1234,7 +1234,7 @@ actor SerializedLSPActor {
                 var preparedItem: [String: Any]? = nil
                 for offset in [0, 1, -1, 2, -2] {
                     let tryLine = max(0, zeroLine + offset)
-                    if let prep = try? sendRequest(
+                    if let prep = try? await sendRequest(
                         session: &session,
                         method: "textDocument/prepareCallHierarchy",
                         params: [
@@ -1250,11 +1250,11 @@ actor SerializedLSPActor {
                     return "No call hierarchy symbol found near \(url.lastPathComponent):\(line):\(character)."
                 }
                 let method = (op == "incoming_calls") ? "callHierarchy/incomingCalls" : "callHierarchy/outgoingCalls"
-                let resp = try sendRequest(session: &session, method: method, params: ["item": item])
+                let resp = try await sendRequest(session: &session, method: method, params: ["item": item])
                 output = formatCallHierarchyResponse(resp, isIncoming: op == "incoming_calls")
 
             case "hover":
-                let resp = try sendRequest(
+                let resp = try await sendRequest(
                     session: &session,
                     method: "textDocument/hover",
                     params: [
@@ -1316,7 +1316,7 @@ actor SerializedLSPActor {
         executable: String,
         args: [String],
         rootURI: String
-    ) throws -> ServerSession {
+    ) async throws -> ServerSession {
         if let existing = sessions[key], existing.process.isRunning {
             return existing
         }
@@ -1340,7 +1340,7 @@ actor SerializedLSPActor {
             stdoutFD: outPipe.fileHandleForReading.fileDescriptor
         )
 
-        _ = try sendRequest(
+        _ = try await sendRequest(
             session: &session,
             method: "initialize",
             params: [
@@ -1367,7 +1367,7 @@ actor SerializedLSPActor {
         method: String,
         params: [String: Any],
         timeoutSeconds: Double = 6.0
-    ) throws -> [String: Any] {
+    ) async throws -> [String: Any] {
         let reqID = session.nextID
         session.nextID += 1
         let msg: [String: Any] = ["jsonrpc": "2.0", "id": reqID, "method": method, "params": params]
@@ -1375,43 +1375,60 @@ actor SerializedLSPActor {
         let header = Data("Content-Length: \(body.count)\r\n\r\n".utf8)
         try session.stdinHandle.write(contentsOf: header + body)
 
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        var chunk = [UInt8](repeating: 0, count: 8192)
-        let sep = Data("\r\n\r\n".utf8)
+        let fd = session.stdoutFD
+        let initialBuffer = session.readBuffer
+        let (result, updatedBuffer): (Result<Data, Error>, Data) = await withCheckedContinuation { continuation in
+            CodingWorkspaceEngine.ioQueue.async {
+                var buf = initialBuffer
+                let deadline = Date().addingTimeInterval(timeoutSeconds)
+                var chunk = [UInt8](repeating: 0, count: 8192)
+                let sep = Data("\r\n\r\n".utf8)
 
-        while Date() < deadline {
-            if let sepRange = session.readBuffer.range(of: sep) {
-                let headerText = String(data: session.readBuffer[..<sepRange.lowerBound], encoding: .utf8) ?? ""
-                var contentLen = 0
-                for line in headerText.components(separatedBy: "\r\n") {
-                    if line.lowercased().hasPrefix("content-length:") {
-                        contentLen = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
+                while Date() < deadline {
+                    if let sepRange = buf.range(of: sep) {
+                        let headerText = String(data: buf[..<sepRange.lowerBound], encoding: .utf8) ?? ""
+                        var contentLen = 0
+                        for line in headerText.components(separatedBy: "\r\n") {
+                            if line.lowercased().hasPrefix("content-length:") {
+                                contentLen = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
+                            }
+                        }
+                        let bodyStart = sepRange.upperBound
+                        if contentLen > 0 && buf.count >= bodyStart + contentLen {
+                            let payload = Data(buf[bodyStart..<(bodyStart + contentLen)])
+                            buf.removeSubrange(..<(bodyStart + contentLen))
+                            if let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
+                               let respID = obj["id"] as? Int, respID == reqID {
+                                continuation.resume(returning: (.success(payload), buf))
+                                return
+                            }
+                            continue
+                        }
+                    }
+
+                    let remMs = Int32(max(10, min(200, deadline.timeIntervalSinceNow * 1000)))
+                    var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    let ready = poll(&pfd, 1, remMs)
+                    if ready > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
+                        let n = read(fd, &chunk, chunk.count)
+                        if n > 0 { buf.append(contentsOf: chunk[0..<n]) }
+                        else { break }
+                    } else if ready > 0 && (pfd.revents & Int16(POLLHUP | POLLERR)) != 0 {
+                        break
                     }
                 }
-                let bodyStart = sepRange.upperBound
-                if contentLen > 0 && session.readBuffer.count >= bodyStart + contentLen {
-                    let payload = session.readBuffer[bodyStart..<(bodyStart + contentLen)]
-                    session.readBuffer.removeSubrange(..<(bodyStart + contentLen))
-                    if let obj = try? JSONSerialization.jsonObject(with: payload) as? [String: Any],
-                       let respID = obj["id"] as? Int, respID == reqID {
-                        return obj
-                    }
-                    continue
-                }
-            }
-
-            let remMs = Int32(max(10, min(200, deadline.timeIntervalSinceNow * 1000)))
-            var pfd = pollfd(fd: session.stdoutFD, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&pfd, 1, remMs)
-            if ready > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
-                let n = read(session.stdoutFD, &chunk, chunk.count)
-                if n > 0 { session.readBuffer.append(contentsOf: chunk[0..<n]) }
-                else { break }
-            } else if ready > 0 && (pfd.revents & Int16(POLLHUP | POLLERR)) != 0 {
-                break
+                let timeoutErr = NSError(
+                    domain: "SerializedLSPActor",
+                    code: 408,
+                    userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for \(method)"]
+                )
+                continuation.resume(returning: (.failure(timeoutErr), buf))
             }
         }
-        throw NSError(domain: "SerializedLSPActor", code: 408, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for \(method)"])
+
+        session.readBuffer = updatedBuffer
+        let payload = try result.get()
+        return (try? JSONSerialization.jsonObject(with: payload) as? [String: Any]) ?? [:]
     }
 
     private func reapIdleSessions() {

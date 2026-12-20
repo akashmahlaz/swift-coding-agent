@@ -401,7 +401,7 @@ actor NativeMCPConnection {
             var data = try JSONSerialization.data(withJSONObject: payload)
             data.append(0x0A)
             try stdinHandle.write(contentsOf: data)
-            return try readStdioJSONRPCResponse(expectedID: reqID, timeoutSeconds: timeoutSeconds)
+            return try await readStdioJSONRPCResponse(expectedID: reqID, timeoutSeconds: timeoutSeconds)
 
         case .streamableHTTP(let urlString, let headers):
             return try await postStreamableHTTP(
@@ -413,51 +413,63 @@ actor NativeMCPConnection {
         }
     }
 
-    private func readStdioJSONRPCResponse(expectedID: Int, timeoutSeconds: Double) throws -> [String: Any] {
-        let deadline = Date().addingTimeInterval(timeoutSeconds)
-        var chunk = [UInt8](repeating: 0, count: 8192)
+    private func readStdioJSONRPCResponse(expectedID: Int, timeoutSeconds: Double) async throws -> [String: Any] {
+        let fd = stdoutFD
+        let serverID = config.id
+        let initialBuffer = stdoutBuffer
 
-        while Date() < deadline {
-            if Task.isCancelled {
-                throw CancellationError()
-            }
-            // Drain all complete newline-delimited frames currently in buffer
-            while let nlIndex = stdoutBuffer.firstIndex(of: 0x0A) {
-                let lineData = stdoutBuffer[..<nlIndex]
-                stdoutBuffer.removeSubrange(...nlIndex)
-                let trimmed = lineData.drop(while: { $0 == 0x20 || $0 == 0x09 || $0 == 0x0D })
-                guard !trimmed.isEmpty,
-                      let obj = try? JSONSerialization.jsonObject(with: Data(trimmed)) as? [String: Any] else {
-                    continue
-                }
-                if let respID = obj["id"] as? Int, respID == expectedID {
-                    return obj
-                }
-                if let respIDStr = obj["id"] as? String, Int(respIDStr) == expectedID {
-                    return obj
-                }
-            }
+        let (result, updatedBuffer): (Result<Data, Error>, Data) = await withCheckedContinuation { continuation in
+            CodingWorkspaceEngine.ioQueue.async {
+                var buf = initialBuffer
+                let deadline = Date().addingTimeInterval(timeoutSeconds)
+                var chunk = [UInt8](repeating: 0, count: 8192)
 
-            let remMs = Int32(max(10, min(150, deadline.timeIntervalSinceNow * 1000)))
-            var pfd = pollfd(fd: stdoutFD, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&pfd, 1, remMs)
-            if ready > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
-                let n = read(stdoutFD, &chunk, chunk.count)
-                if n > 0 {
-                    stdoutBuffer.append(contentsOf: chunk[0..<n])
-                } else {
-                    break
+                while Date() < deadline {
+                    while let nlIndex = buf.firstIndex(of: 0x0A) {
+                        let lineData = buf[..<nlIndex]
+                        buf.removeSubrange(...nlIndex)
+                        let trimmed = lineData.drop(while: { $0 == 0x20 || $0 == 0x09 || $0 == 0x0D })
+                        guard !trimmed.isEmpty else { continue }
+                        let frameData = Data(trimmed)
+                        if let obj = try? JSONSerialization.jsonObject(with: frameData) as? [String: Any] {
+                            if let respID = obj["id"] as? Int, respID == expectedID {
+                                continuation.resume(returning: (.success(frameData), buf))
+                                return
+                            }
+                            if let respIDStr = obj["id"] as? String, Int(respIDStr) == expectedID {
+                                continuation.resume(returning: (.success(frameData), buf))
+                                return
+                            }
+                        }
+                    }
+
+                    let remMs = Int32(max(10, min(150, deadline.timeIntervalSinceNow * 1000)))
+                    var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                    let ready = poll(&pfd, 1, remMs)
+                    if ready > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
+                        let n = read(fd, &chunk, chunk.count)
+                        if n > 0 {
+                            buf.append(contentsOf: chunk[0..<n])
+                        } else {
+                            break
+                        }
+                    } else if ready > 0 && (pfd.revents & Int16(POLLHUP | POLLERR)) != 0 {
+                        break
+                    }
                 }
-            } else if ready > 0 && (pfd.revents & Int16(POLLHUP | POLLERR)) != 0 {
-                break
+
+                let timeoutErr = NSError(
+                    domain: "NativeMCP",
+                    code: 408,
+                    userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for MCP stdio response (id=\(expectedID)) from \(serverID)."]
+                )
+                continuation.resume(returning: (.failure(timeoutErr), buf))
             }
         }
 
-        throw NSError(
-            domain: "NativeMCP",
-            code: 408,
-            userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for MCP stdio response (id=\(expectedID)) from \(config.id)."]
-        )
+        stdoutBuffer = updatedBuffer
+        let frameData = try result.get()
+        return (try? JSONSerialization.jsonObject(with: frameData) as? [String: Any]) ?? [:]
     }
 
     private func postStreamableHTTP(

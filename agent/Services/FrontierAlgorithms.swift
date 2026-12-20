@@ -32,7 +32,8 @@ nonisolated enum HybridPPRContextOracle {
     private static let ignoredDirs: Set<String> = [
         ".git", ".svn", ".hg", "node_modules", ".build", "DerivedData", "Pods",
         "build", "dist", ".next", ".nuxt", "target", ".venv", "venv",
-        "__pycache__", ".swiftpm", "xcuserdata", ".gradle", ".idea", "vendor"
+        "__pycache__", ".swiftpm", "xcuserdata", ".gradle", ".idea", "vendor",
+        ".dart_tool", ".expo", ".turbo", ".cache", "coverage", ".mypy_cache", ".pytest_cache"
     ]
 
     private static let sourceExts: Set<String> = [
@@ -42,11 +43,6 @@ nonisolated enum HybridPPRContextOracle {
 
     private static let defRegex: NSRegularExpression? = try? NSRegularExpression(
         pattern: #"(?:^|\n)\s*(?:(?:public|private|fileprivate|internal|open|final|nonisolated|static|class|override|mutating|async|export|default|pub|suspend|data|sealed|abstract)\s+)*(?:struct|class|actor|enum|protocol|func|def|interface|type|function|fn|trait|fun|object)\s+([A-Za-z_][A-Za-z0-9_]{2,})"#,
-        options: []
-    )
-
-    private static let identRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"\b[A-Za-z_][A-Za-z0-9_]{2,}\b"#,
         options: []
     )
 
@@ -416,16 +412,43 @@ nonisolated enum HybridPPRContextOracle {
             return (cached, "incremental:\(dirtyBatch.count)Δ")
         }
 
-        // Cold build: scan once, parse once, cache in memory
+        // Cold build: scan once, parse in parallel across CPU cores, cache in memory
         let files = collectSourceFiles(under: rootURL)
+        let parsedRecords: [CachedFileRecord]
+        if files.count <= 8 {
+            parsedRecords = files.compactMap { parseFileRecord(rel: $0.rel, url: $0.url) }
+        } else {
+            let workerCount = min(max(2, ProcessInfo.processInfo.activeProcessorCount), files.count)
+            let chunkSize = (files.count + workerCount - 1) / workerCount
+            let collected = OSAllocatedUnfairLock<[CachedFileRecord]>(initialState: [])
+            collected.withLock { $0.reserveCapacity(files.count) }
+            DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
+                let start = worker * chunkSize
+                let end = min(start + chunkSize, files.count)
+                guard start < end else { return }
+                var local: [CachedFileRecord] = []
+                local.reserveCapacity(end - start)
+                for idx in start..<end {
+                    let f = files[idx]
+                    if let rec = parseFileRecord(rel: f.rel, url: f.url) {
+                        local.append(rec)
+                    }
+                }
+                if !local.isEmpty {
+                    let batch = local
+                    collected.withLock { $0.append(contentsOf: batch) }
+                }
+            }
+            parsedRecords = collected.withLock { $0 }
+        }
+
         var filesByRel: [String: CachedFileRecord] = [:]
-        filesByRel.reserveCapacity(files.count)
+        filesByRel.reserveCapacity(parsedRecords.count)
         var df: [String: Int] = [:]
         var totalTokens = 0
 
-        for f in files {
-            guard let rec = parseFileRecord(rel: f.rel, url: f.url) else { continue }
-            filesByRel[f.rel] = rec
+        for rec in parsedRecords {
+            filesByRel[rec.rel] = rec
             totalTokens += rec.docLen
             for t in rec.tokenCounts.keys {
                 df[t, default: 0] += 1
@@ -484,20 +507,68 @@ nonisolated enum HybridPPRContextOracle {
             }
         }
 
+        // Single-pass UTF-8 scanner: extracts mentioned identifiers (replacing slow ICU identRegex)
+        // AND BM25 token frequencies simultaneously in O(N) with zero regex backtracking.
         var mentionedIdents = Set<String>()
-        if let identRegex {
-            for m in identRegex.matches(in: text, range: fullRange) {
-                let ident = ns.substring(with: m.range)
-                if !stopIdentifiers.contains(ident) {
-                    mentionedIdents.insert(ident)
+        var tf: [String: Int] = [:]
+        tf.reserveCapacity(256)
+        var docLen = 0
+
+        @inline(__always)
+        func recordToken(_ raw: String, trackIdent: Bool) {
+            let count = raw.count
+            guard count >= 2 else { return }
+            if trackIdent && count >= 3 {
+                if let first = raw.utf8.first,
+                   (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95,
+                   !stopIdentifiers.contains(raw) {
+                    mentionedIdents.insert(raw)
+                }
+            }
+            let lower = raw.lowercased()
+            tf[lower, default: 0] += 1
+            docLen += 1
+            if !raw.utf8.contains(95) {
+                let parts = splitCamelCase(raw)
+                if parts.count > 1 {
+                    for part in parts where part.count >= 2 {
+                        tf[part.lowercased(), default: 0] += 1
+                        docLen += 1
+                    }
                 }
             }
         }
 
-        let toks = tokenizeCode(rel + " " + text)
-        var tf: [String: Int] = [:]
-        tf.reserveCapacity(min(toks.count, 512))
-        for t in toks { tf[t, default: 0] += 1 }
+        // Tokenize relative path components for BM25 without polluting mentionedIdents
+        for tok in tokenizeCode(rel) {
+            tf[tok, default: 0] += 1
+            docLen += 1
+        }
+
+        let utf8 = text.utf8
+        var idx = utf8.startIndex
+        let end = utf8.endIndex
+        while idx < end {
+            let b = utf8[idx]
+            let isIdentByte = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+            if isIdentByte {
+                let start = idx
+                idx = utf8.index(after: idx)
+                while idx < end {
+                    let c = utf8[idx]
+                    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 {
+                        idx = utf8.index(after: idx)
+                    } else {
+                        break
+                    }
+                }
+                if let token = String(utf8[start..<idx]) {
+                    recordToken(token, trackIdent: true)
+                }
+            } else {
+                idx = utf8.index(after: idx)
+            }
+        }
 
         return CachedFileRecord(
             rel: rel,
@@ -506,7 +577,7 @@ nonisolated enum HybridPPRContextOracle {
             definedSymbols: definedSymbols,
             mentionedIdents: mentionedIdents,
             tokenCounts: tf,
-            docLen: max(1, toks.count)
+            docLen: max(1, docLen)
         )
     }
 

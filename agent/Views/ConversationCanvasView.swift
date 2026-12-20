@@ -29,6 +29,7 @@ struct ConversationCanvasView: View {
                             message: message,
                             liveTrace: runtime.effectiveTrace(for: message),
                             liveContent: runtime.effectiveContent(for: message),
+                            isActivelyStreaming: message.isStreaming && message.id == runtime.streamingMessageID,
                             isGenerating: runtime.isGenerating,
                             onPreviewAttachment: { att in
                                 previewAttachment = att
@@ -199,6 +200,7 @@ private struct MessageRowView: View {
     let message: AgentMessage
     let liveTrace: ExecutionTrace?
     let liveContent: String
+    let isActivelyStreaming: Bool
     let isGenerating: Bool
     let onPreviewAttachment: (StoredAttachment) -> Void
     let onEditAndResend: (String) -> Void
@@ -316,7 +318,7 @@ private struct MessageRowView: View {
 
             VStack(alignment: .leading, spacing: 10) {
                 // Single bare pulsing dot + shimmer line ONLY before the first segment arrives
-                if message.isStreaming && renderGroups.isEmpty {
+                if isActivelyStreaming && renderGroups.isEmpty {
                     InlineWorkingLine(label: trace?.phaseLabel ?? "Working…")
                 }
 
@@ -326,16 +328,16 @@ private struct MessageRowView: View {
                         if case .text(_, let t) = $0 { return !t.isEmpty }
                         return false
                     }
-                    let isLastGroup = message.isStreaming && index == renderGroups.count - 1
+                    let isLastGroup = isActivelyStreaming && index == renderGroups.count - 1
                     switch group {
                     case .thinkingRun(_, let segments):
-                        let hasRunningTool = message.isStreaming && segments.contains { seg in
+                        let hasRunningTool = isActivelyStreaming && segments.contains { seg in
                             if case .tools(_, let steps) = seg {
                                 return steps.contains(where: { $0.status == .running })
                             }
                             return false
                         }
-                        let isRunActive = message.isStreaming && !hasFollowingText && (isLastGroup || hasRunningTool)
+                        let isRunActive = isActivelyStreaming && !hasFollowingText && (isLastGroup || hasRunningTool)
                         ThinkingRunView(
                             segments: segments,
                             isActive: isRunActive,
@@ -349,11 +351,11 @@ private struct MessageRowView: View {
                     }
                 }
 
-                if !message.isStreaming, let edited = trace?.editedFiles, !edited.isEmpty {
+                if !isActivelyStreaming, let edited = trace?.editedFiles, !edited.isEmpty {
                     TurnChangedFilesBar(turnID: trace?.turnID, editedFiles: edited)
                 }
 
-                if !message.isStreaming && !message.content.isEmpty {
+                if !isActivelyStreaming && !message.content.isEmpty {
                     HStack(spacing: 4) {
                         Button {
                             copyMessageText()

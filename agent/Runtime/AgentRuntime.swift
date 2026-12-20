@@ -69,6 +69,9 @@ final class AgentRuntime {
     private var activeToolEventsByCallID: [String: ToolExecutionEvent] = [:]
     private var activeToolStartDates: [String: Date] = [:]
     private var activeTrace: ExecutionTrace?
+    private var activeTurnID: UUID?
+    private var activeThreadID: UUID?
+    private var activeTurnStartTime: Date?
     private var reasoningStartedAt: Date?
     private var reasoningStartDates: [String: Date] = [:]
     private var finalizedReasoningIDs: Set<String> = []
@@ -174,14 +177,74 @@ final class AgentRuntime {
     func stopGenerating() {
         activeTask?.cancel()
         activeTask = nil
-        isGenerating = false
-        activeStatusText = ""
         ExecutionTraceBus.shared.setObserver(nil)
         SubagentProgressBus.shared.setObserver(nil)
         if let pending = pendingApproval {
             pending.resolve(false)
             pendingApproval = nil
         }
+
+        // Finalize the in-flight assistant message immediately so no zombie Working/blue-dot
+        // rows survive AND a factual interrupted-tool summary is preserved for next-turn continuity.
+        if let msg = activeAssistantMessage {
+            let totalMs = activeTurnStartTime.map { max(1, Int((Date().timeIntervalSince($0) * 1000).rounded())) } ?? 1
+            if var trace = activeTrace {
+                trace.totalDurationMs = totalMs
+                trace.phaseLabel = ""
+                if trace.reasoningDurationMs == nil, let rStart = reasoningStartedAt {
+                    trace.reasoningDurationMs = max(1, Int((Date().timeIntervalSince(rStart) * 1000).rounded()))
+                }
+                for idx in trace.steps.indices where trace.steps[idx].status == .running {
+                    trace.steps[idx].status = .denied
+                    trace.upsertTool(trace.steps[idx])
+                }
+                if let turnID = activeTurnID {
+                    trace.turnID = turnID
+                    trace.editedFiles = EditCheckpointStore.endTurn(id: turnID)
+                }
+                msg.executionTrace = trace
+                if msg.content.isEmpty {
+                    if !streamingDisplayText.isEmpty {
+                        msg.content = streamingDisplayText
+                    } else {
+                        msg.content = Self.interruptedTurnSummary(from: trace)
+                    }
+                }
+            } else {
+                if let turnID = activeTurnID {
+                    _ = EditCheckpointStore.endTurn(id: turnID)
+                }
+                if msg.content.isEmpty {
+                    msg.content = !streamingDisplayText.isEmpty ? streamingDisplayText : "Generation stopped."
+                }
+            }
+            msg.isStreaming = false
+            msg.latencyMs = totalMs
+            try? msg.modelContext?.save()
+        } else if let turnID = activeTurnID {
+            _ = EditCheckpointStore.endTurn(id: turnID)
+        }
+
+        if let threadID = activeThreadID {
+            resetSession(for: threadID)
+        }
+
+        isGenerating = false
+        activeStatusText = ""
+        activeAssistantMessage = nil
+        activeToolEventsByCallID = [:]
+        activeToolStartDates = [:]
+        activeTrace = nil
+        activeTurnID = nil
+        activeThreadID = nil
+        activeTurnStartTime = nil
+        streamingMessageID = nil
+        streamingTrace = nil
+        streamingDisplayText = ""
+        reasoningStartedAt = nil
+        reasoningStartDates = [:]
+        finalizedReasoningIDs = []
+        firstOutputTokenAt = nil
     }
 
     /// Tears down a thread's live session (used only when deleting a thread).
@@ -467,7 +530,6 @@ final class AgentRuntime {
         }
         activeTrace = trace
         publishLiveTrace(trace)
-        persistActiveTrace()
     }
 
     private func streamReply(
@@ -501,10 +563,16 @@ final class AgentRuntime {
         // PERMANENT ARCHITECTURE RULE: Never prune tools based on workspace attachment.
         let activeToolCount = toolsEnabled ? AgentToolRegistry.defaultTools.count : 0
 
+        let turnID = UUID()
+        EditCheckpointStore.beginTurn(id: turnID)
+
         isGenerating = true
         activeAssistantMessage = assistantMessage
         activeToolEventsByCallID = [:]
         activeToolStartDates = [:]
+        activeTurnID = turnID
+        activeThreadID = thread.id
+        activeTurnStartTime = startTime
         reasoningStartedAt = nil
         reasoningStartDates = [:]
         finalizedReasoningIDs = []
@@ -519,9 +587,6 @@ final class AgentRuntime {
             initialPhase = "Analyzing image…"
         }
         activeStatusText = initialPhase
-
-        let turnID = UUID()
-        EditCheckpointStore.beginTurn(id: turnID)
 
         let initialTrace = ExecutionTrace(
             modelLabel: selectedModelID,
@@ -570,43 +635,52 @@ final class AgentRuntime {
             guard let self else { return }
             defer {
                 let totalMs = max(1, Int((Date().timeIntervalSince(startTime) * 1000).rounded()))
-                if var finalTrace = self.activeTrace {
-                    finalTrace.totalDurationMs = totalMs
-                    finalTrace.phaseLabel = ""
-                    if finalTrace.reasoningDurationMs == nil, let rStart = self.reasoningStartedAt {
-                        finalTrace.reasoningDurationMs = max(1, Int((Date().timeIntervalSince(rStart) * 1000).rounded()))
+                // Guard runtime-level teardown by streamingMessageID so a late-finishing cancelled
+                // task can NEVER clobber a newer turn that already started.
+                if self.streamingMessageID == assistantMessage.id {
+                    if var finalTrace = self.activeTrace {
+                        finalTrace.totalDurationMs = totalMs
+                        finalTrace.phaseLabel = ""
+                        if finalTrace.reasoningDurationMs == nil, let rStart = self.reasoningStartedAt {
+                            finalTrace.reasoningDurationMs = max(1, Int((Date().timeIntervalSince(rStart) * 1000).rounded()))
+                        }
+                        for idx in finalTrace.steps.indices where finalTrace.steps[idx].status == .running {
+                            finalTrace.steps[idx].status = Task.isCancelled ? .denied : .completed
+                            finalTrace.upsertTool(finalTrace.steps[idx])
+                        }
+                        let turnEditedFiles = EditCheckpointStore.endTurn(id: turnID)
+                        finalTrace.turnID = turnID
+                        finalTrace.editedFiles = turnEditedFiles
+                        assistantMessage.executionTrace = finalTrace
+                    } else {
+                        _ = EditCheckpointStore.endTurn(id: turnID)
                     }
-                    for idx in finalTrace.steps.indices where finalTrace.steps[idx].status == .running {
-                        finalTrace.steps[idx].status = .completed
-                        finalTrace.upsertTool(finalTrace.steps[idx])
+                    if !self.streamingDisplayText.isEmpty && assistantMessage.content.isEmpty {
+                        assistantMessage.content = self.streamingDisplayText
                     }
-                    let turnEditedFiles = EditCheckpointStore.endTurn(id: turnID)
-                    finalTrace.turnID = turnID
-                    finalTrace.editedFiles = turnEditedFiles
-                    assistantMessage.executionTrace = finalTrace
-                } else {
-                    _ = EditCheckpointStore.endTurn(id: turnID)
+                    ExecutionTraceBus.shared.setObserver(nil)
+                    SubagentProgressBus.shared.setObserver(nil)
+                    self.isGenerating = false
+                    self.activeStatusText = ""
+                    self.activeAssistantMessage = nil
+                    self.activeToolEventsByCallID = [:]
+                    self.activeToolStartDates = [:]
+                    self.activeTrace = nil
+                    self.activeTurnID = nil
+                    self.activeThreadID = nil
+                    self.activeTurnStartTime = nil
+                    self.streamingMessageID = nil
+                    self.streamingTrace = nil
+                    self.streamingDisplayText = ""
+                    self.reasoningStartedAt = nil
+                    self.reasoningStartDates = [:]
+                    self.finalizedReasoningIDs = []
+                    self.firstOutputTokenAt = nil
                 }
-                ExecutionTraceBus.shared.setObserver(nil)
-                SubagentProgressBus.shared.setObserver(nil)
-                self.isGenerating = false
-                self.activeStatusText = ""
-                self.activeAssistantMessage = nil
-                self.activeToolEventsByCallID = [:]
-                self.activeToolStartDates = [:]
-                self.activeTrace = nil
-                if !self.streamingDisplayText.isEmpty && assistantMessage.content.isEmpty {
-                    assistantMessage.content = self.streamingDisplayText
+                if assistantMessage.isStreaming {
+                    assistantMessage.isStreaming = false
+                    assistantMessage.latencyMs = totalMs
                 }
-                self.streamingMessageID = nil
-                self.streamingTrace = nil
-                self.streamingDisplayText = ""
-                self.reasoningStartedAt = nil
-                self.reasoningStartDates = [:]
-                self.finalizedReasoningIDs = []
-                self.firstOutputTokenAt = nil
-                assistantMessage.isStreaming = false
-                assistantMessage.latencyMs = totalMs
                 thread.updatedAt = Date()
                 try? modelContext.save()
                 SpotlightIndexService.shared.index(thread: thread)
@@ -671,7 +745,7 @@ final class AgentRuntime {
                         ]
                     }
                     self.activeTrace = trace
-                    self.persistActiveTrace()
+                    self.publishLiveTrace(trace)
                 }
 
                 // Expose active route for isolated read-only subagents spawned during this turn
@@ -693,9 +767,9 @@ final class AgentRuntime {
                 // Build live workspace context (cwd + git snapshot only, zero repo pollution) off-MainActor
                 // only on Turn 1 or when the user switches workspace folders mid-chat (keeps cache prefix intact).
                 let workspaceContextBlock: String? = if let cwd = workspacePathToInject {
-                    await Task.detached(priority: .userInitiated) {
+                    await CodingWorkspaceEngine.runOffCooperativePool {
                         WorkspaceContextLoader.buildContext(for: cwd)
-                    }.value
+                    }
                 } else {
                     nil
                 }
@@ -803,8 +877,8 @@ final class AgentRuntime {
                 }
             } catch is CancellationError {
                 self.resetSession(for: threadID)
-                if assistantMessage.content.isEmpty {
-                    assistantMessage.content = "Generation stopped."
+                if assistantMessage.content.isEmpty && self.streamingDisplayText.isEmpty {
+                    assistantMessage.content = Self.interruptedTurnSummary(from: self.activeTrace ?? assistantMessage.executionTrace)
                 }
             } catch {
                 // Reset the live LanguageModelSession so a failed offline or HTTP turn never
@@ -1015,7 +1089,6 @@ final class AgentRuntime {
                         trace.upsertTool(step)
                         self.activeTrace = trace
                         self.publishLiveTrace(trace)
-                        self.persistActiveTrace()
                     }
 
                 case .toolCallCompleted(let callID, _, let outputPreview):
@@ -1035,7 +1108,6 @@ final class AgentRuntime {
                         trace.phaseLabel = "Streaming…"
                         self.activeTrace = trace
                         self.publishLiveTrace(trace)
-                        self.persistActiveTrace()
                     }
                     if self.isGenerating {
                         self.activeStatusText = "Streaming…"
@@ -1189,6 +1261,28 @@ final class AgentRuntime {
                 return nil
             }
         }
+    }
+
+    /// Builds a concise, factual summary when a tool-running turn is stopped mid-flight so the
+    /// next turn preserves awareness of what was running/completed instead of dropping the turn.
+    private static func interruptedTurnSummary(from trace: ExecutionTrace?) -> String {
+        guard let trace, !trace.steps.isEmpty else {
+            return "Generation stopped."
+        }
+        let interrupted = trace.steps.filter { $0.status == .running || $0.status == .denied }
+        let completedCount = trace.steps.filter { $0.status == .completed }.count
+        if !interrupted.isEmpty {
+            let labels = interrupted.prefix(3).map { $0.title }.joined(separator: ", ")
+            let suffix = interrupted.count > 3 ? " (+\(interrupted.count - 3) more)" : ""
+            if completedCount > 0 {
+                return "Stopped while running: \(labels)\(suffix) (\(completedCount) earlier step\(completedCount == 1 ? "" : "s") completed)."
+            }
+            return "Stopped while running: \(labels)\(suffix)."
+        }
+        if completedCount > 0 {
+            return "Stopped after completing \(completedCount) step\(completedCount == 1 ? "" : "s")."
+        }
+        return "Generation stopped."
     }
 
     private static func isSyntheticErrorPlaceholder(_ content: String) -> Bool {

@@ -592,11 +592,39 @@ private nonisolated enum PostEditDiagnostics {
             return nil
         }
 
+        // Drain stderr via non-blocking poll() with 2.5s deadline (zero Thread.sleep, zero >64KB pipe deadlock)
+        let readFD = errPipe.fileHandleForReading.fileDescriptor
         let deadline = Date().addingTimeInterval(2.5)
-        while proc.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.02)
+        var errData = Data()
+        var chunk = [UInt8](repeating: 0, count: 4096)
+        var timedOut = false
+
+        while true {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                timedOut = true
+                break
+            }
+            var pfd = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
+            let pollMs = Int32(min(100, max(10, remaining * 1000)))
+            let ready = poll(&pfd, 1, pollMs)
+            if ready > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
+                let n = read(readFD, &chunk, chunk.count)
+                if n > 0 {
+                    if errData.count < 65_536 {
+                        errData.append(contentsOf: chunk[0..<n])
+                    }
+                } else {
+                    break
+                }
+            } else if ready > 0 && (pfd.revents & Int16(POLLHUP | POLLERR)) != 0 {
+                break
+            } else if !proc.isRunning {
+                break
+            }
         }
-        if proc.isRunning {
+
+        if timedOut && proc.isRunning {
             proc.terminate()
             return nil
         }
@@ -604,7 +632,6 @@ private nonisolated enum PostEditDiagnostics {
         if proc.terminationStatus == 0 {
             return "Post-edit syntax check (\(label)): OK"
         }
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
         let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !errText.isEmpty else { return nil }
         let capped = errText.components(separatedBy: .newlines).prefix(10).joined(separator: "\n")
@@ -614,21 +641,41 @@ private nonisolated enum PostEditDiagnostics {
 
 // MARK: - Native Lock-Free Parallel Coding Engine (Zero Bloat, Zero Permission Popups)
 
-/// Native macOS coding engine architected for true concurrent read parallelism:
+/// Native macOS coding engine architected for true concurrent read & shell parallelism:
+/// - Dedicated off-cooperative-pool GCD I/O queue (`runOffCooperativePool`) guarantees blocking
+///   filesystem scans, ripgrep, git, and PPR graph builds NEVER starve Swift's cooperative pool.
 /// - Read-only tools (`repoMap`, `findFiles`, `readFile`, `searchCode`) are lock-free `nonisolated`
-///   methods that execute concurrently across cores (never blocked by a running shell build!).
+///   methods that execute concurrently across cores.
 /// - `editFile` uses a lightweight per-path lock so edits to different files run in parallel while
 ///   same-file edits stay atomic, with a 3-pass whitespace/indentation-safe matching cascade,
 ///   automatic pre-edit checkpoint backups, and compact unified diff output.
-/// - `runShell` runs in its own isolated `ShellRunnerActor` with real login-shell toolchain `PATH`
-///   and full process-group (`killpg`) cancellation when the user clicks Stop.
+/// - `runShell` spawns an isolated per-invocation `/bin/zsh -f -c` subprocess with its own pipe,
+///   own `setpgid` process group, and real login `PATH` — eliminating actor reentrancy sentinel
+///   stealing and enabling true parallel shell execution with instant process-group cancellation.
 nonisolated final class CodingWorkspaceEngine: Sendable {
     static let shared = CodingWorkspaceEngine()
+
+    /// Dedicated concurrent GCD queue for all blocking filesystem, subprocess, and indexing work
+    /// so Swift Concurrency's limited cooperative thread pool stays 100% responsive for UI & streams.
+    static let ioQueue = DispatchQueue(
+        label: "akash.agent.tools.io",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    static func runOffCooperativePool<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            ioQueue.async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
 
     private static let ignoredDirectoryNames: Set<String> = [
         ".git", ".svn", ".hg", "node_modules", ".build", "DerivedData", "Pods",
         "build", "dist", ".next", ".nuxt", "target", ".venv", "venv",
-        "__pycache__", ".swiftpm", "xcuserdata", ".gradle", ".idea", "vendor"
+        "__pycache__", ".swiftpm", "xcuserdata", ".gradle", ".idea", "vendor",
+        ".dart_tool", ".expo", ".turbo", ".cache", "coverage", ".mypy_cache", ".pytest_cache"
     ]
 
     private static let sourceExtensions: Set<String> = [
@@ -642,7 +689,6 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
     )
 
     private let editLocksMap = OSAllocatedUnfairLock<[String: NSLock]>(initialState: [:])
-    private let shellRunner = ShellRunnerActor()
 
     private init() {}
 
@@ -844,19 +890,26 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
         let fm = FileManager.default
         let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
         let regex = globToRegex(pattern)
+        let matchAgainstRel = pattern.contains("/")
 
         guard let enumerator = fm.enumerator(
             at: rootURL,
-            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .contentModificationDateKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
             options: [.skipsPackageDescendants]
         ) else {
             return "Error: unable to enumerate \(rootURL.path)"
         }
 
-        var hits: [(rel: String, mtime: Date)] = []
+        var hits: [(rel: String, url: URL)] = []
+        var scanned = 0
+        let maxScanned = 40_000
+        let maxCollected = max(limit * 4, 400)
+
         for case let url as URL in enumerator {
+            scanned += 1
+            if scanned > maxScanned { break }
             let name = url.lastPathComponent
-            guard let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .contentModificationDateKey]) else { continue }
+            guard let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey]) else { continue }
             if vals.isDirectory == true {
                 if Self.ignoredDirectoryNames.contains(name) || (name.hasPrefix(".") && name != ".github") {
                     enumerator.skipDescendants()
@@ -867,14 +920,15 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
             let rel = url.path.hasPrefix(rootPrefix) ? String(url.path.dropFirst(rootPrefix.count)) : name
             let matched: Bool
             if let regex {
-                let target = pattern.contains("/") ? rel : name
+                let target = matchAgainstRel ? rel : name
                 let ns = target as NSString
                 matched = regex.firstMatch(in: target, range: NSRange(location: 0, length: ns.length)) != nil
             } else {
                 matched = rel.localizedCaseInsensitiveContains(pattern)
             }
             if matched {
-                hits.append((rel, vals.contentModificationDate ?? .distantPast))
+                hits.append((rel, url))
+                if hits.count >= maxCollected { break }
             }
         }
 
@@ -882,11 +936,16 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
             return "No files matched \"\(pattern)\" in \(rootURL.path)."
         }
 
-        hits.sort { $0.mtime > $1.mtime }
-        let shown = hits.prefix(limit).map(\.rel)
+        // Fetch modification date ONLY for matched files (avoids tens of thousands of stat() calls)
+        let sortedHits = hits.map { item -> (rel: String, mtime: Date) in
+            let mtime = (try? item.url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return (item.rel, mtime)
+        }.sorted { $0.mtime > $1.mtime }
+
+        let shown = sortedHits.prefix(limit).map(\.rel)
         var out = shown.joined(separator: "\n")
-        if hits.count > limit {
-            out += "\n[Showing \(limit) of \(hits.count) matching files. Narrow pattern or path.]"
+        if sortedHits.count > limit || scanned > maxScanned {
+            out += "\n[Showing \(shown.count) of \(sortedHits.count)+ matching files. Narrow pattern or path.]"
         }
         return out
     }
@@ -1647,14 +1706,18 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
         return nil
     }
 
-    // MARK: - 7. Shared Login Shell Environment & Isolated Persistent /bin/zsh Runner
+    // MARK: - 7. Shared Login Shell Environment & Truly Parallel Isolated /bin/zsh Runner
 
     func resolvedLoginEnvironment() -> [String: String] {
         LoginShellEnvironment.resolvedEnvironment()
     }
 
     func runShell(command: String, workingDirectory: String? = nil, timeoutSeconds: Int = 120) async -> String {
-        await shellRunner.run(command: command, workingDirectory: workingDirectory, timeoutSeconds: timeoutSeconds)
+        await IsolatedShellRunner.run(
+            command: command,
+            workingDirectory: workingDirectory,
+            timeoutSeconds: timeoutSeconds
+        )
     }
 }
 
@@ -1674,56 +1737,43 @@ private extension String {
     }
 }
 
-// MARK: - Isolated Shell Runner Actor (Real Login PATH + Process-Group Cancellation)
+// MARK: - Isolated Parallel /bin/zsh Runner (Zero Shared Pipes, Zero Sentinel Stealing, Full Process-Group Kill)
 
-private actor ShellRunnerActor {
-    private var shellSession: PersistentZshSession?
+private nonisolated struct ShellCommandResult: Sendable {
+    let output: String
+    let exitCode: Int
+    let timedOut: Bool
+    let cancelled: Bool
+    let timeoutSeconds: Int
+}
 
-    func run(command: String, workingDirectory: String?, timeoutSeconds: Int) async -> String {
+/// Executes each `run_shell` call in its own isolated `/bin/zsh -f -c` subprocess with its own
+/// stdout+stderr pipe and `setpgid` process group. Eliminates Swift actor-reentrancy pipe races
+/// and sentinel stealing when the model invokes multiple shell commands in parallel.
+private nonisolated enum IsolatedShellRunner {
+    static func run(command: String, workingDirectory: String?, timeoutSeconds: Int) async -> String {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "Error: command cannot be empty." }
 
         let cwdURL = WorkspaceContextBridge.shared.resolveURL(for: workingDirectory)
         let clampedTimeout = max(5, min(timeoutSeconds, 600))
 
-        if shellSession == nil || shellSession?.isRunning == false {
-            shellSession = try? PersistentZshSession(initialDirectory: cwdURL.path)
-        }
-        guard let session = shellSession else {
-            return "Error: failed to start persistent /bin/zsh session."
-        }
-
-        let explicitCwd: String? = {
-            if let wd = workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !wd.isEmpty {
-                return cwdURL.path
-            }
-            if let active = WorkspaceContextBridge.shared.activeWorkspacePath,
-               session.lastSyncedWorkspacePath != active {
-                session.lastSyncedWorkspacePath = active
-                return active
-            }
-            return nil
-        }()
+        let runner = IsolatedZshInvocation(
+            command: trimmed,
+            cwdURL: cwdURL,
+            timeoutSeconds: clampedTimeout
+        )
 
         let result = await withTaskCancellationHandler {
-            await session.execute(
-                command: trimmed,
-                cdPath: explicitCwd,
-                timeoutSeconds: clampedTimeout
-            )
+            await runner.execute()
         } onCancel: {
-            session.terminateProcessTree()
-        }
-
-        if result.timedOut || result.cancelled || !session.isRunning {
-            session.terminateProcessTree()
-            shellSession = nil
+            runner.terminateProcessTree()
         }
 
         return formatShellOutput(result, command: trimmed, cwdURL: cwdURL)
     }
 
-    private func formatShellOutput(_ result: ShellCommandResult, command: String, cwdURL: URL) -> String {
+    private static func formatShellOutput(_ result: ShellCommandResult, command: String, cwdURL: URL) -> String {
         let maxInlineChars = 12_500
         let raw = result.output.trimmingCharacters(in: .newlines)
 
@@ -1734,7 +1784,7 @@ private actor ShellRunnerActor {
 
         if result.timedOut {
             let preview = raw.isEmpty ? "(no output)" : String(raw.suffix(3_000))
-            return "Command timed out after \(result.timeoutSeconds)s (process group terminated & shell restarted).\n\(preview)"
+            return "Command timed out after \(result.timeoutSeconds)s (process group terminated).\n\(preview)"
         }
 
         var body: String
@@ -1763,138 +1813,185 @@ private actor ShellRunnerActor {
     }
 }
 
-// MARK: - Persistent /bin/zsh Process Session (Login Env + Process-Group Isolation)
+private nonisolated final class IsolatedZshInvocation: @unchecked Sendable {
+    private static let maxCaptureBytes = 4 * 1024 * 1024 // 4 MB cap prevents runaway command OOMs
 
-private nonisolated struct ShellCommandResult: Sendable {
-    let output: String
-    let exitCode: Int
-    let timedOut: Bool
-    let cancelled: Bool
-    let timeoutSeconds: Int
-}
+    private let command: String
+    private let cwdURL: URL
+    private let timeoutSeconds: Int
 
-private nonisolated final class PersistentZshSession: @unchecked Sendable {
-    private let process: Process
-    private let stdinPipe: Pipe
-    private let stdoutPipe: Pipe
-    private let cancelFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
-    var lastSyncedWorkspacePath: String?
+    private struct State {
+        var process: Process? = nil
+        var pid: pid_t = 0
+        var cancelled: Bool = false
+    }
 
-    var isRunning: Bool { process.isRunning }
+    private let stateLock = OSAllocatedUnfairLock<State>(initialState: State())
 
-    init(initialDirectory: String) throws {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        proc.arguments = ["-f"]
-        proc.currentDirectoryURL = URL(fileURLWithPath: initialDirectory)
-        proc.environment = LoginShellEnvironment.resolvedEnvironment()
-
-        let inPipe = Pipe()
-        let outPipe = Pipe()
-        proc.standardInput = inPipe
-        proc.standardOutput = outPipe
-        proc.standardError = outPipe
-
-        try proc.run()
-        // Place shell in its own process group so SIGTERM/SIGKILL reaps all child Gradle/Node/swiftc processes
-        let pid = proc.processIdentifier
-        if pid > 0 {
-            _ = setpgid(pid, pid)
-        }
-        self.process = proc
-        self.stdinPipe = inPipe
-        self.stdoutPipe = outPipe
-        self.lastSyncedWorkspacePath = initialDirectory
+    init(command: String, cwdURL: URL, timeoutSeconds: Int) {
+        self.command = command
+        self.cwdURL = cwdURL
+        self.timeoutSeconds = timeoutSeconds
     }
 
     func terminateProcessTree() {
-        cancelFlag.withLock { $0 = true }
-        let pid = process.processIdentifier
-        guard pid > 0 else { return }
-        // Escalating process-group kill (matches OpenAI Codex CLI 2s grace period)
-        _ = kill(-pid, SIGTERM)
-        if process.isRunning {
-            process.terminate()
+        let (proc, pid): (Process?, pid_t) = stateLock.withLock { st in
+            st.cancelled = true
+            return (st.process, st.pid)
         }
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) { [process] in
-            if process.isRunning {
+        guard pid > 0 else { return }
+        _ = kill(-pid, SIGTERM)
+        if let proc, proc.isRunning {
+            proc.terminate()
+        }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.0) {
+            if let proc, proc.isRunning {
                 _ = kill(-pid, SIGKILL)
             }
         }
     }
 
-    func execute(command: String, cdPath: String?, timeoutSeconds: Int) async -> ShellCommandResult {
-        cancelFlag.withLock { $0 = false }
-        return await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async { [self] in
-                let sentinel = "__AGENT_SHELL_DONE_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))__"
-                let cdPrefix: String = {
-                    guard let cdPath else { return "" }
-                    let escaped = cdPath.replacingOccurrences(of: "'", with: "'\\''")
-                    return "cd '\(escaped)' && "
-                }()
-
-                let script = "\(cdPrefix){\n\(command)\n} < /dev/null\n__agent_ec=$?\nprintf '\\n\(sentinel):%d\\n' \"$__agent_ec\"\n"
-                guard let payload = script.data(using: .utf8) else {
-                    continuation.resume(returning: ShellCommandResult(output: "Error: invalid command encoding", exitCode: 1, timedOut: false, cancelled: false, timeoutSeconds: timeoutSeconds))
+    func execute() async -> ShellCommandResult {
+        await withCheckedContinuation { continuation in
+            CodingWorkspaceEngine.ioQueue.async { [self] in
+                if stateLock.withLock({ $0.cancelled }) {
+                    continuation.resume(returning: ShellCommandResult(
+                        output: "", exitCode: 130, timedOut: false, cancelled: true, timeoutSeconds: timeoutSeconds
+                    ))
                     return
                 }
+
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+                proc.arguments = ["-f", "-c", command]
+                proc.currentDirectoryURL = FileManager.default.fileExists(atPath: cwdURL.path)
+                    ? cwdURL
+                    : URL(fileURLWithPath: NSHomeDirectory())
+                proc.environment = LoginShellEnvironment.resolvedEnvironment()
+                proc.standardInput = FileHandle.nullDevice
+
+                let outPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = outPipe
 
                 do {
-                    try stdinPipe.fileHandleForWriting.write(contentsOf: payload)
+                    try proc.run()
                 } catch {
-                    continuation.resume(returning: ShellCommandResult(output: "Error writing to shell: \(error.localizedDescription)", exitCode: 1, timedOut: false, cancelled: false, timeoutSeconds: timeoutSeconds))
+                    continuation.resume(returning: ShellCommandResult(
+                        output: "Error launching /bin/zsh: \(error.localizedDescription)",
+                        exitCode: 1,
+                        timedOut: false,
+                        cancelled: false,
+                        timeoutSeconds: timeoutSeconds
+                    ))
                     return
                 }
 
-                let readFD = stdoutPipe.fileHandleForReading.fileDescriptor
+                // Close parent's write end immediately so EOF fires cleanly the instant child & grandchildren exit
+                try? outPipe.fileHandleForWriting.close()
+
+                let pid = proc.processIdentifier
+                if pid > 0 {
+                    _ = setpgid(pid, pid)
+                }
+
+                let alreadyCancelled: Bool = stateLock.withLock { st in
+                    st.process = proc
+                    st.pid = pid
+                    return st.cancelled
+                }
+                if alreadyCancelled {
+                    terminateProcessTree()
+                    continuation.resume(returning: ShellCommandResult(
+                        output: "", exitCode: 130, timedOut: false, cancelled: true, timeoutSeconds: timeoutSeconds
+                    ))
+                    return
+                }
+
+                let readFD = outPipe.fileHandleForReading.fileDescriptor
                 let deadline = Date().addingTimeInterval(TimeInterval(timeoutSeconds))
                 var buffer = Data()
-                var chunk = [UInt8](repeating: 0, count: 8192)
-                let sentinelPrefix = "\(sentinel):"
+                var overflowTruncated = false
+                var chunk = [UInt8](repeating: 0, count: 16_384)
+                var timedOut = false
+                var cancelled = false
 
                 while true {
-                    if cancelFlag.withLock({ $0 }) {
-                        let partial = String(data: buffer, encoding: .utf8) ?? ""
-                        continuation.resume(returning: ShellCommandResult(output: partial, exitCode: 130, timedOut: false, cancelled: true, timeoutSeconds: timeoutSeconds))
-                        return
+                    if stateLock.withLock({ $0.cancelled }) {
+                        cancelled = true
+                        break
                     }
 
                     let remaining = deadline.timeIntervalSinceNow
                     if remaining <= 0 {
-                        let partial = String(data: buffer, encoding: .utf8) ?? ""
-                        continuation.resume(returning: ShellCommandResult(output: partial, exitCode: 124, timedOut: true, cancelled: false, timeoutSeconds: timeoutSeconds))
-                        return
+                        timedOut = true
+                        break
                     }
 
                     var pfd = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
-                    let pollMs = Int32(min(200, max(10, remaining * 1000)))
+                    let pollMs = Int32(min(150, max(10, remaining * 1000)))
                     let ready = poll(&pfd, 1, pollMs)
 
                     if ready > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
                         let bytesRead = read(readFD, &chunk, chunk.count)
                         if bytesRead > 0 {
-                            buffer.append(contentsOf: chunk[0..<bytesRead])
-                            if let text = String(data: buffer, encoding: .utf8),
-                               let markerRange = text.range(of: sentinelPrefix),
-                               let newlineAfter = text[markerRange.upperBound...].firstIndex(of: "\n") {
-                                let codeStr = String(text[markerRange.upperBound..<newlineAfter]).trimmingCharacters(in: .whitespacesAndNewlines)
-                                let exitCode = Int(codeStr) ?? 0
-                                let output = String(text[..<markerRange.lowerBound])
-                                continuation.resume(returning: ShellCommandResult(output: output, exitCode: exitCode, timedOut: false, cancelled: false, timeoutSeconds: timeoutSeconds))
-                                return
+                            if buffer.count < Self.maxCaptureBytes {
+                                let room = Self.maxCaptureBytes - buffer.count
+                                buffer.append(contentsOf: chunk[0..<min(bytesRead, room)])
+                                if bytesRead > room { overflowTruncated = true }
+                            } else {
+                                overflowTruncated = true
                             }
                         } else {
-                            let partial = String(data: buffer, encoding: .utf8) ?? ""
-                            continuation.resume(returning: ShellCommandResult(output: partial, exitCode: Int(process.terminationStatus), timedOut: false, cancelled: cancelFlag.withLock { $0 }, timeoutSeconds: timeoutSeconds))
-                            return
+                            break // Clean EOF
                         }
                     } else if ready > 0 && (pfd.revents & Int16(POLLHUP | POLLERR)) != 0 {
-                        let partial = String(data: buffer, encoding: .utf8) ?? ""
-                        continuation.resume(returning: ShellCommandResult(output: partial, exitCode: Int(process.terminationStatus), timedOut: false, cancelled: cancelFlag.withLock { $0 }, timeoutSeconds: timeoutSeconds))
-                        return
+                        // Drain any last buffered bytes before closing
+                        while true {
+                            let n = read(readFD, &chunk, chunk.count)
+                            if n <= 0 { break }
+                            if buffer.count < Self.maxCaptureBytes {
+                                let room = Self.maxCaptureBytes - buffer.count
+                                buffer.append(contentsOf: chunk[0..<min(n, room)])
+                            }
+                        }
+                        break
+                    } else if ready == 0 && !proc.isRunning {
+                        // Process exited; do one final non-blocking drain check
+                        var drainPfd = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
+                        if poll(&drainPfd, 1, 0) > 0 && (drainPfd.revents & Int16(POLLIN)) != 0 {
+                            let n = read(readFD, &chunk, chunk.count)
+                            if n > 0 && buffer.count < Self.maxCaptureBytes {
+                                buffer.append(contentsOf: chunk[0..<min(n, Self.maxCaptureBytes - buffer.count)])
+                            }
+                            continue
+                        }
+                        break
                     }
                 }
+
+                if timedOut || cancelled {
+                    terminateProcessTree()
+                } else {
+                    proc.waitUntilExit()
+                }
+
+                try? outPipe.fileHandleForReading.close()
+
+                var text = String(data: buffer, encoding: .utf8)
+                    ?? String(decoding: buffer, as: UTF8.self)
+                if overflowTruncated {
+                    text += "\n… [output exceeded 4 MB capture cap]"
+                }
+
+                let exitCode: Int = cancelled ? 130 : (timedOut ? 124 : Int(proc.terminationStatus))
+                continuation.resume(returning: ShellCommandResult(
+                    output: text,
+                    exitCode: exitCode,
+                    timedOut: timedOut,
+                    cancelled: cancelled,
+                    timeoutSeconds: timeoutSeconds
+                ))
             }
         }
     }

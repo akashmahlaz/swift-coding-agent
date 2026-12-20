@@ -968,7 +968,9 @@ nonisolated struct RepoMapTool: FoundationModels.Tool {
     func call(arguments: GeneratedContent) async throws -> String {
         let path = try? arguments.value(String.self, forProperty: "path")
         let maxFiles = (try? arguments.value(Int.self, forProperty: "max_files")) ?? 80
-        return CodingWorkspaceEngine.shared.repoMap(path: path, maxFiles: maxFiles)
+        return await CodingWorkspaceEngine.runOffCooperativePool {
+            CodingWorkspaceEngine.shared.repoMap(path: path, maxFiles: maxFiles)
+        }
     }
 }
 
@@ -1001,7 +1003,9 @@ nonisolated struct FindFilesTool: FoundationModels.Tool {
     func call(arguments: GeneratedContent) async throws -> String {
         let pattern = (try? arguments.value(String.self, forProperty: "pattern")) ?? "*"
         let path = try? arguments.value(String.self, forProperty: "path")
-        return CodingWorkspaceEngine.shared.findFiles(pattern: pattern, path: path)
+        return await CodingWorkspaceEngine.runOffCooperativePool {
+            CodingWorkspaceEngine.shared.findFiles(pattern: pattern, path: path)
+        }
     }
 }
 
@@ -1044,7 +1048,9 @@ nonisolated struct ReadFileTool: FoundationModels.Tool {
         }
         let startLine = try? arguments.value(Int.self, forProperty: "start_line")
         let endLine = try? arguments.value(Int.self, forProperty: "end_line")
-        return CodingWorkspaceEngine.shared.readFile(path: path, startLine: startLine, endLine: endLine)
+        return await CodingWorkspaceEngine.runOffCooperativePool {
+            CodingWorkspaceEngine.shared.readFile(path: path, startLine: startLine, endLine: endLine)
+        }
     }
 }
 
@@ -1084,7 +1090,9 @@ nonisolated struct SearchCodeTool: FoundationModels.Tool {
         let query = (try? arguments.value(String.self, forProperty: "query")) ?? ""
         let path = try? arguments.value(String.self, forProperty: "path")
         let glob = try? arguments.value(String.self, forProperty: "file_glob")
-        return CodingWorkspaceEngine.shared.searchCode(query: query, path: path, fileGlob: glob)
+        return await CodingWorkspaceEngine.runOffCooperativePool {
+            CodingWorkspaceEngine.shared.searchCode(query: query, path: path, fileGlob: glob)
+        }
     }
 }
 
@@ -1133,12 +1141,14 @@ nonisolated struct EditFileTool: FoundationModels.Tool {
         let oldText = try? arguments.value(String.self, forProperty: "old_text")
         let newText = (try? arguments.value(String.self, forProperty: "new_text")) ?? ""
         let replaceAll = (try? arguments.value(Bool.self, forProperty: "replace_all")) ?? false
-        return CodingWorkspaceEngine.shared.editFile(
-            path: path,
-            oldText: oldText,
-            newText: newText,
-            replaceAll: replaceAll
-        )
+        return await CodingWorkspaceEngine.runOffCooperativePool {
+            CodingWorkspaceEngine.shared.editFile(
+                path: path,
+                oldText: oldText,
+                newText: newText,
+                replaceAll: replaceAll
+            )
+        }
     }
 }
 
@@ -1167,7 +1177,9 @@ nonisolated struct ApplyPatchTool: FoundationModels.Tool {
         guard !patch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return "Error: patch text cannot be empty."
         }
-        return CodingWorkspaceEngine.shared.applyPatch(patch)
+        return await CodingWorkspaceEngine.runOffCooperativePool {
+            CodingWorkspaceEngine.shared.applyPatch(patch)
+        }
     }
 }
 
@@ -1319,7 +1331,7 @@ private nonisolated struct IsolatedReadOnlySubagentProfile: LanguageModelSession
 
 nonisolated struct RunShellTool: FoundationModels.Tool {
     let name = "run_shell"
-    let description = "Runs commands in a persistent /bin/zsh (real login PATH, auto-anchored compiler diagnostics on failure)."
+    let description = "Runs commands in isolated /bin/zsh subshells (safe for parallel calls, real login PATH, auto-anchored compiler diagnostics on failure)."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -1388,7 +1400,9 @@ nonisolated struct ReadSkeletonTool: FoundationModels.Tool {
         guard !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return "Error: path is required."
         }
-        return NativeCodeIntelligence.readSkeleton(path: path)
+        return await CodingWorkspaceEngine.runOffCooperativePool {
+            NativeCodeIntelligence.readSkeleton(path: path)
+        }
     }
 }
 
@@ -1424,7 +1438,9 @@ nonisolated struct RelatedFilesTool: FoundationModels.Tool {
             return "Error: path is required."
         }
         let maxResults = (try? arguments.value(Int.self, forProperty: "max_results")) ?? 12
-        return GitCoChangeEngine.shared.relatedFiles(for: path, maxResults: maxResults)
+        return await CodingWorkspaceEngine.runOffCooperativePool {
+            GitCoChangeEngine.shared.relatedFiles(for: path, maxResults: maxResults)
+        }
     }
 }
 
@@ -1472,7 +1488,9 @@ nonisolated struct DataflowSliceTool: FoundationModels.Tool {
         guard !path.isEmpty, line > 0, !variable.isEmpty else {
             return "Error: path, positive line, and variable are required."
         }
-        return NativeCodeIntelligence.dataflowSlice(path: path, line: line, variable: variable, direction: direction)
+        return await CodingWorkspaceEngine.runOffCooperativePool {
+            NativeCodeIntelligence.dataflowSlice(path: path, line: line, variable: variable, direction: direction)
+        }
     }
 }
 
@@ -1579,13 +1597,15 @@ nonisolated struct RankContextTool: FoundationModels.Tool {
         let topK = (try? arguments.value(Int.self, forProperty: "top_k")) ?? 8
         let includeSkeletons = (try? arguments.value(Bool.self, forProperty: "include_skeletons")) ?? false
         let path = try? arguments.value(String.self, forProperty: "path")
-        return HybridPPRContextOracle.rankContext(
-            query: query,
-            seedFiles: seeds,
-            topK: topK,
-            includeSkeletons: includeSkeletons,
-            path: path
-        )
+        return await CodingWorkspaceEngine.runOffCooperativePool {
+            HybridPPRContextOracle.rankContext(
+                query: query,
+                seedFiles: seeds,
+                topK: topK,
+                includeSkeletons: includeSkeletons,
+                path: path
+            )
+        }
     }
 }
 

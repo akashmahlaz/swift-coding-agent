@@ -56,7 +56,7 @@ struct ShimmerLabel: View {
 
     var body: some View {
         if isActive && !reduceMotion && appearsActive {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
+            TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { context in
                 let period = 1.9
                 let phase = context.date.timeIntervalSinceReferenceDate
                     .truncatingRemainder(dividingBy: period) / period
@@ -406,12 +406,10 @@ struct ThinkingRunView: View {
                             .frame(width: 14, alignment: .center)
 
                         if isRunning {
-                            ShimmerLabel(
-                                text: step.runningTitle,
-                                isActive: true,
-                                font: .system(size: 12.5, weight: .regular)
-                            )
-                            .lineLimit(1)
+                            Text(step.runningTitle)
+                                .font(.system(size: 12.5, weight: .regular))
+                                .foregroundStyle(.primary.opacity(0.85))
+                                .lineLimit(1)
                         } else {
                             Text(step.title)
                                 .font(.system(size: 12.5, weight: .regular))
