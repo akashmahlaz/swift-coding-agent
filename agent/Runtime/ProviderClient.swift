@@ -4,6 +4,7 @@
 //
 
 import Foundation
+import os
 
 nonisolated struct ChatImagePayload: Sendable {
     let mimeType: String
@@ -194,6 +195,8 @@ private nonisolated struct InlineThinkTagParser {
 }
 
 nonisolated enum ProviderClient {
+    private static let logger = Logger(subsystem: "akash.agent", category: "ProviderClient")
+
     /// Dedicated pooled URLSession for long-running SSE reasoning streams (avoids URLSession.shared's
     /// 60s request timeout on slow thinking models while preserving HTTP/2 connection reuse).
     private static let streamingSession: URLSession = {
@@ -378,18 +381,30 @@ nonisolated enum ProviderClient {
         req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
 
-        let messagesPayload: [[String: Any]] = history.map { turn in
+        var messagesPayload: [[String: Any]] = []
+        for turn in history {
             if turn.role == "tool" {
-                return [
-                    "role": "user",
-                    "content": [
-                        [
-                            "type": "tool_result",
-                            "tool_use_id": turn.toolCallID ?? UUID().uuidString,
-                            "content": turn.content,
-                        ]
-                    ],
+                let resultBlock: [String: Any] = [
+                    "type": "tool_result",
+                    "tool_use_id": turn.toolCallID ?? UUID().uuidString,
+                    "content": turn.content.isEmpty ? "(empty output)" : turn.content,
                 ]
+                // Merge consecutive parallel tool_result turns into a single `user` message
+                // (Anthropic strictly rejects consecutive `user` messages with HTTP 400).
+                if var last = messagesPayload.last,
+                   (last["role"] as? String) == "user",
+                   var blocks = last["content"] as? [[String: Any]],
+                   (blocks.last?["type"] as? String) == "tool_result" {
+                    blocks.append(resultBlock)
+                    last["content"] = blocks
+                    messagesPayload[messagesPayload.count - 1] = last
+                } else {
+                    messagesPayload.append([
+                        "role": "user",
+                        "content": [resultBlock],
+                    ])
+                }
+                continue
             }
             if !turn.toolCalls.isEmpty {
                 var blocks: [[String: Any]] = []
@@ -407,10 +422,12 @@ nonisolated enum ProviderClient {
                         "input": inputObj,
                     ])
                 }
-                return ["role": "assistant", "content": blocks]
+                messagesPayload.append(["role": "assistant", "content": blocks])
+                continue
             }
             if turn.images.isEmpty {
-                return ["role": turn.role, "content": turn.content]
+                messagesPayload.append(["role": turn.role, "content": turn.content])
+                continue
             }
             var blocks: [[String: Any]] = turn.images.map { img in
                 [
@@ -425,7 +442,7 @@ nonisolated enum ProviderClient {
             if !turn.content.isEmpty {
                 blocks.append(["type": "text", "text": turn.content])
             }
-            return ["role": turn.role, "content": blocks]
+            messagesPayload.append(["role": turn.role, "content": blocks])
         }
 
         // Anthropic Prompt Caching: mark the last content block of the latest message turn
@@ -599,19 +616,30 @@ nonisolated enum ProviderClient {
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
 
-        let contents: [[String: Any]] = history.map { turn in
+        var contents: [[String: Any]] = []
+        for turn in history {
             if turn.role == "tool" {
-                return [
-                    "role": "user",
-                    "parts": [
-                        [
-                            "functionResponse": [
-                                "name": turn.toolName ?? "tool",
-                                "response": ["result": turn.content],
-                            ]
-                        ]
-                    ],
+                let responsePart: [String: Any] = [
+                    "functionResponse": [
+                        "name": turn.toolName ?? "tool",
+                        "response": ["result": turn.content.isEmpty ? "(empty output)" : turn.content],
+                    ]
                 ]
+                // Merge consecutive parallel functionResponse turns into a single `user` turn.
+                if var last = contents.last,
+                   (last["role"] as? String) == "user",
+                   var parts = last["parts"] as? [[String: Any]],
+                   parts.last?["functionResponse"] != nil {
+                    parts.append(responsePart)
+                    last["parts"] = parts
+                    contents[contents.count - 1] = last
+                } else {
+                    contents.append([
+                        "role": "user",
+                        "parts": [responsePart],
+                    ])
+                }
+                continue
             }
             if !turn.toolCalls.isEmpty {
                 let parts: [[String: Any]] = turn.toolCalls.map { call in
@@ -625,7 +653,8 @@ nonisolated enum ProviderClient {
                         ]
                     ]
                 }
-                return ["role": "model", "parts": parts]
+                contents.append(["role": "model", "parts": parts])
+                continue
             }
             var parts: [[String: Any]] = turn.images.map { img in
                 [
@@ -638,10 +667,11 @@ nonisolated enum ProviderClient {
             if !turn.content.isEmpty {
                 parts.append(["text": turn.content])
             }
-            return [
+            guard !parts.isEmpty else { continue }
+            contents.append([
                 "role": turn.role == "assistant" ? "model" : "user",
                 "parts": parts,
-            ]
+            ])
         }
 
         var body: [String: Any] = ["contents": contents]
@@ -960,15 +990,17 @@ nonisolated enum ProviderClient {
                 inputItems.append([
                     "type": "function_call_output",
                     "call_id": turn.toolCallID ?? UUID().uuidString,
-                    "output": turn.content,
+                    "output": turn.content.isEmpty ? "(empty output)" : turn.content,
                 ])
                 continue
             }
             if !turn.toolCalls.isEmpty {
-                if !turn.content.isEmpty {
+                let trimmedText = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedText.isEmpty {
                     inputItems.append([
+                        "type": "message",
                         "role": "assistant",
-                        "content": turn.content,
+                        "content": [["type": "output_text", "text": turn.content]],
                     ])
                 }
                 for call in turn.toolCalls {
@@ -981,18 +1013,27 @@ nonisolated enum ProviderClient {
                 }
                 continue
             }
-            if turn.images.isEmpty {
+            if turn.role == "assistant" {
                 let trimmedTurn = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmedTurn.isEmpty else { continue }
                 inputItems.append([
-                    "role": turn.role,
-                    "content": turn.content,
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [["type": "output_text", "text": turn.content]],
+                ])
+            } else if turn.images.isEmpty {
+                let trimmedTurn = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedTurn.isEmpty else { continue }
+                inputItems.append([
+                    "type": "message",
+                    "role": "user",
+                    "content": [["type": "input_text", "text": turn.content]],
                 ])
             } else {
                 var parts: [[String: Any]] = []
                 if !turn.content.isEmpty {
                     parts.append([
-                        "type": turn.role == "assistant" ? "output_text" : "input_text",
+                        "type": "input_text",
                         "text": turn.content,
                     ])
                 }
@@ -1002,11 +1043,16 @@ nonisolated enum ProviderClient {
                         "image_url": "data:\(img.mimeType);base64,\(img.base64)",
                     ])
                 }
+                guard !parts.isEmpty else { continue }
                 inputItems.append([
-                    "role": turn.role,
+                    "type": "message",
+                    "role": "user",
                     "content": parts,
                 ])
             }
+        }
+        guard !inputItems.isEmpty else {
+            throw ProviderClientError.httpError(400, "Cannot send an empty prompt history.")
         }
 
         // Official OpenAI SIWC contract: store MUST be false and stream MUST be true.
@@ -1155,7 +1201,9 @@ nonisolated enum ProviderClient {
         guard let http = response as? HTTPURLResponse else { return }
         guard (200...299).contains(http.statusCode) else {
             let bodyText = String(data: data, encoding: .utf8) ?? "Request failed"
-            throw ProviderClientError.httpError(http.statusCode, String(bodyText.prefix(240)))
+            let urlDesc = http.url?.absoluteString ?? "unknown"
+            logger.error("HTTP \(http.statusCode) from \(urlDesc, privacy: .public): \(String(bodyText.prefix(1024)), privacy: .public)")
+            throw ProviderClientError.httpError(http.statusCode, String(bodyText.prefix(1024)))
         }
     }
 
@@ -1165,9 +1213,12 @@ nonisolated enum ProviderClient {
             var collected = ""
             for try await line in bytes.lines {
                 collected += line
-                if collected.count > 240 { break }
+                if collected.count > 2048 { break }
             }
-            throw ProviderClientError.httpError(http.statusCode, collected.isEmpty ? "Request failed" : collected)
+            let urlDesc = http.url?.absoluteString ?? "unknown"
+            let detail = collected.isEmpty ? "Request failed" : String(collected.prefix(2048))
+            logger.error("Stream HTTP \(http.statusCode) from \(urlDesc, privacy: .public): \(detail, privacy: .public)")
+            throw ProviderClientError.httpError(http.statusCode, detail)
         }
     }
 

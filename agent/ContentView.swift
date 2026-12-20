@@ -195,8 +195,10 @@ struct ContentView: View {
                             .onGeometryChange(for: CGFloat.self) { proxy in
                                 proxy.size.height
                             } action: { newHeight in
-                                if newHeight > 0 {
-                                    dockHeight = newHeight
+                                if newHeight > 0, abs(dockHeight - newHeight) > 0.5 {
+                                    Task { @MainActor in
+                                        dockHeight = newHeight
+                                    }
                                 }
                             }
                         }
@@ -233,8 +235,10 @@ struct ContentView: View {
             .onGeometryChange(for: CGFloat.self) { proxy in
                 proxy.size.height
             } action: { newHeight in
-                if newHeight > 100 {
-                    detailCanvasHeight = newHeight
+                if newHeight > 100, abs(detailCanvasHeight - newHeight) > 0.5 {
+                    Task { @MainActor in
+                        detailCanvasHeight = newHeight
+                    }
                 }
             }
             .overlay(alignment: .topLeading) {

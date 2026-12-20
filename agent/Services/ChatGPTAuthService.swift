@@ -315,19 +315,49 @@ final class ChatGPTAuthService {
         }
     }
 
-    // MARK: - Sync ChatGPT Plan into SwiftData Providers + Auto Token Refresh
+    private var inFlightRefreshTask: Task<String?, Never>?
 
-    func syncProviderIfConnected(in modelContainer: ModelContainer) async {
-        guard let currentProfile = profile, currentProfile.hasPlanUsage else { return }
+    /// On-demand, coalesced OAuth access-token refresh for `ChatGPT Plan`.
+    /// Call before every `ChatGPT Plan` inference request (and with `forceRefresh: true` on HTTP 401)
+    /// so long-running sessions never fail with expired 1-hour tokens.
+    func ensureFreshAccessToken(
+        forProviderAccount providerAccount: String? = nil,
+        forceRefresh: Bool = false
+    ) async -> String? {
+        if let existingTask = inFlightRefreshTask {
+            let token = await existingTask.value
+            if let token, !token.isEmpty, let providerAccount, !providerAccount.isEmpty {
+                KeychainService.save(apiKey: token, for: providerAccount)
+            }
+            return token
+        }
 
-        // Refresh access token if expired or within 5 minutes of expiry
-        if currentProfile.expiresAt.timeIntervalSinceNow < 300,
-           let refreshToken = KeychainService.read(for: Self.refreshTokenAccount),
-           !refreshToken.isEmpty {
-            if let refreshed = try? await Self.refreshAccessToken(
-                refreshToken: refreshToken,
-                clientID: currentProfile.issuedClientID
-            ) {
+        let currentProfile = profile
+        let needsRefresh: Bool = {
+            guard let currentProfile, currentProfile.hasPlanUsage else { return false }
+            if forceRefresh { return true }
+            return currentProfile.expiresAt.timeIntervalSinceNow < 300
+        }()
+
+        guard needsRefresh,
+              let currentProfile,
+              let refreshToken = KeychainService.read(for: Self.refreshTokenAccount),
+              !refreshToken.isEmpty else {
+            let existing = KeychainService.read(for: Self.accessTokenAccount)
+                ?? providerAccount.flatMap { KeychainService.read(for: $0) }
+            if let existing, !existing.isEmpty, let providerAccount, !providerAccount.isEmpty {
+                KeychainService.save(apiKey: existing, for: providerAccount)
+            }
+            return existing
+        }
+
+        let task = Task<String?, Never> { [weak self] in
+            guard let self else { return nil }
+            do {
+                let refreshed = try await Self.refreshAccessToken(
+                    refreshToken: refreshToken,
+                    clientID: currentProfile.issuedClientID
+                )
                 KeychainService.save(apiKey: refreshed.access_token, for: Self.accessTokenAccount)
                 if let nextRefresh = refreshed.refresh_token, !nextRefresh.isEmpty {
                     KeychainService.save(apiKey: nextRefresh, for: Self.refreshTokenAccount)
@@ -342,11 +372,29 @@ final class ChatGPTAuthService {
                     grantedScopes: currentProfile.grantedScopes,
                     expiresAt: Date().addingTimeInterval(TimeInterval(refreshed.expires_in ?? 3600))
                 )
-                persistProfile(updated)
+                self.persistProfile(updated)
+                Self.logger.info("Refreshed ChatGPT Plan OAuth access token (expires in \(refreshed.expires_in ?? 3600)s)")
+                return refreshed.access_token
+            } catch {
+                Self.logger.error("ChatGPT Plan OAuth refresh failed: \(error.localizedDescription, privacy: .public)")
+                return KeychainService.read(for: Self.accessTokenAccount)
             }
         }
+        inFlightRefreshTask = task
+        let result = await task.value
+        inFlightRefreshTask = nil
+        if let result, !result.isEmpty, let providerAccount, !providerAccount.isEmpty {
+            KeychainService.save(apiKey: result, for: providerAccount)
+        }
+        return result
+    }
 
-        guard let accessToken = KeychainService.read(for: Self.accessTokenAccount), !accessToken.isEmpty else {
+    // MARK: - Sync ChatGPT Plan into SwiftData Providers + Auto Token Refresh
+
+    func syncProviderIfConnected(in modelContainer: ModelContainer) async {
+        guard let currentProfile = profile, currentProfile.hasPlanUsage else { return }
+
+        guard let accessToken = await ensureFreshAccessToken(forceRefresh: false), !accessToken.isEmpty else {
             return
         }
 

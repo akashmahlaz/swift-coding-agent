@@ -1026,8 +1026,8 @@ final class AgentRuntime {
     }
 
     private func buildHistoryEntries(from messages: [AgentMessage]) -> [Transcript.Entry] {
-        // Drop synthetic error/offline assistant placeholders (and their paired failed user turns)
-        // so reconnecting and retrying in the same thread sends a clean, valid history.
+        // 1. Drop synthetic error/offline assistant placeholders (and their paired failed user turns)
+        //    so reconnecting and retrying in the same thread sends a clean, valid history.
         var cleaned: [AgentMessage] = []
         for msg in messages {
             if msg.role == .assistant && Self.isSyntheticErrorPlaceholder(msg.content) {
@@ -1036,34 +1036,70 @@ final class AgentRuntime {
                 }
                 continue
             }
+            if msg.role == .system { continue }
             cleaned.append(msg)
         }
 
-        return cleaned.compactMap { msg in
-            var segments: [Transcript.Segment] = []
+        // 2. Drop leading non-user messages so history always starts on a valid user turn.
+        while let first = cleaned.first, first.role != .user {
+            cleaned.removeFirst()
+        }
+
+        // 3. Convert to Transcript.Entry while merging consecutive same-role turns so cold-started
+        //    existing threads never violate provider alternating-role invariants.
+        struct PendingEntry {
+            let role: MessageRole
+            var textParts: [String]
+            var images: [(label: String, cgImage: CGImage)]
+        }
+
+        var merged: [PendingEntry] = []
+        for msg in cleaned {
             let docBlocks = msg.attachments.compactMap(\.promptContextBlock)
             let fullText: String = {
                 if docBlocks.isEmpty { return msg.content }
                 let joined = docBlocks.joined(separator: "\n\n")
                 return msg.content.isEmpty ? joined : joined + "\n\n" + msg.content
             }()
-            if !fullText.isEmpty {
-                segments.append(.text(.init(content: fullText)))
+            let trimmed = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let imgs: [(label: String, cgImage: CGImage)] = msg.role == .user
+                ? msg.attachments.compactMap { att in
+                    guard att.isImage, let cg = att.cgImage else { return nil }
+                    return (att.filename, cg)
+                }
+                : []
+            guard !trimmed.isEmpty || !imgs.isEmpty else { continue }
+
+            if var last = merged.last, last.role == msg.role {
+                if !trimmed.isEmpty { last.textParts.append(fullText) }
+                last.images.append(contentsOf: imgs)
+                merged[merged.count - 1] = last
+            } else {
+                merged.append(PendingEntry(
+                    role: msg.role,
+                    textParts: trimmed.isEmpty ? [] : [fullText],
+                    images: imgs
+                ))
             }
-            for att in msg.attachments where att.isImage {
-                if let cgImage = att.cgImage {
-                    segments.append(
-                        .attachment(
-                            .init(
-                                content: .image(.init(cgImage)),
-                                label: att.filename
-                            )
+        }
+
+        return merged.compactMap { item in
+            var segments: [Transcript.Segment] = []
+            if !item.textParts.isEmpty {
+                segments.append(.text(.init(content: item.textParts.joined(separator: "\n\n"))))
+            }
+            for img in item.images {
+                segments.append(
+                    .attachment(
+                        .init(
+                            content: .image(.init(img.cgImage)),
+                            label: img.label
                         )
                     )
-                }
+                )
             }
             guard !segments.isEmpty else { return nil }
-            switch msg.role {
+            switch item.role {
             case .user:
                 return .prompt(.init(segments: segments))
             case .assistant:

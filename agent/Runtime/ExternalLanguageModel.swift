@@ -66,8 +66,17 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         streamingInto channel: LanguageModelExecutorGenerationChannel
     ) async throws {
         let config = model.executorConfiguration
-        let apiKey = config.keychainAccount.flatMap { KeychainService.read(for: $0) }
-        let history = Self.extractChatTurns(from: request.transcript)
+        let isChatGPTPlan = (config.kind == .openAI && config.providerName == ChatGPTAuthService.chatGPTProviderName)
+
+        var apiKey: String?
+        if isChatGPTPlan {
+            apiKey = await ChatGPTAuthService.shared.ensureFreshAccessToken(
+                forProviderAccount: config.keychainAccount,
+                forceRefresh: false
+            )
+        } else {
+            apiKey = config.keychainAccount.flatMap { KeychainService.read(for: $0) }
+        }
 
         // Unbounded execution: never abort mid-task on step count or tool retries.
         // The model runs continuously until it emits a final answer or the user cancels.
@@ -91,7 +100,8 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                 )
             }
 
-        let (history, stats) = Self.extractChatTurnsWithStats(from: request.transcript)
+        let (rawHistory, stats) = Self.extractChatTurnsWithStats(from: request.transcript)
+        let history = Self.sanitizeChatTurns(rawHistory)
         SessionContextTelemetry.shared.record(
             estimatedContextTokens: stats.estimatedTokens,
             maskedToolOutputs: stats.maskedOutputs,
@@ -99,64 +109,96 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
             activeToolSchemaCount: tools.count
         )
 
-        let stream = ProviderClient.stream(
-            kind: config.kind,
-            providerName: config.providerName,
-            baseURL: config.baseURL,
-            modelID: config.modelID,
-            apiKey: apiKey,
-            history: history,
-            tools: tools,
-            toolCallingMode: toolCallingMode
-        )
+        var activeHistory = history
+        var didRetry401 = false
+        var didRetry400Clean = false
 
-        for try await event in stream {
-            try Task.checkCancellation()
-            switch event {
-            case .networkCallStarted(let id, let host, let path):
-                ExecutionTraceBus.shared.emit(.networkCallStarted(id: id, host: host, path: path))
+        while true {
+            var emittedAnyOutput = false
+            let stream = ProviderClient.stream(
+                kind: config.kind,
+                providerName: config.providerName,
+                baseURL: config.baseURL,
+                modelID: config.modelID,
+                apiKey: apiKey,
+                history: activeHistory,
+                tools: tools,
+                toolCallingMode: toolCallingMode
+            )
 
-            case .networkConnected(let metrics):
-                ExecutionTraceBus.shared.emit(.networkConnected(metrics))
+            do {
+                for try await event in stream {
+                    try Task.checkCancellation()
+                    switch event {
+                    case .networkCallStarted(let id, let host, let path):
+                        ExecutionTraceBus.shared.emit(.networkCallStarted(id: id, host: host, path: path))
 
-            case .networkMetricsCompleted(let metrics):
-                ExecutionTraceBus.shared.emit(.networkMetricsCompleted(metrics))
+                    case .networkConnected(let metrics):
+                        ExecutionTraceBus.shared.emit(.networkConnected(metrics))
 
-            case .reasoning(let delta):
-                guard !delta.isEmpty else { continue }
-                let estimatedTokens = max(1, delta.count / 4)
-                await channel.send(
-                    .reasoning(action: .appendText(delta, tokenCount: estimatedTokens))
-                )
+                    case .networkMetricsCompleted(let metrics):
+                        ExecutionTraceBus.shared.emit(.networkMetricsCompleted(metrics))
 
-            case .text(let delta):
-                guard !delta.isEmpty else { continue }
-                let estimatedTokens = max(1, delta.count / 4)
-                await channel.send(
-                    .response(action: .appendText(delta, tokenCount: estimatedTokens))
-                )
-
-            case .toolCall(let id, let name, let argsDelta):
-                let estimatedTokens = max(1, argsDelta.count / 4)
-                await channel.send(
-                    .toolCalls(
-                        action: .toolCall(
-                            id: id,
-                            name: name,
-                            action: .appendArguments(argsDelta, tokenCount: estimatedTokens)
+                    case .reasoning(let delta):
+                        guard !delta.isEmpty else { continue }
+                        emittedAnyOutput = true
+                        let estimatedTokens = max(1, delta.count / 4)
+                        await channel.send(
+                            .reasoning(action: .appendText(delta, tokenCount: estimatedTokens))
                         )
-                    )
-                )
 
-            case .usage(let input, let cachedInput, let output, let reasoning):
-                await channel.send(
-                    .response(
-                        action: .updateUsage(
-                            input: .init(totalTokenCount: input, cachedTokenCount: cachedInput),
-                            output: .init(totalTokenCount: output, reasoningTokenCount: reasoning)
+                    case .text(let delta):
+                        guard !delta.isEmpty else { continue }
+                        emittedAnyOutput = true
+                        let estimatedTokens = max(1, delta.count / 4)
+                        await channel.send(
+                            .response(action: .appendText(delta, tokenCount: estimatedTokens))
                         )
-                    )
-                )
+
+                    case .toolCall(let id, let name, let argsDelta):
+                        emittedAnyOutput = true
+                        let estimatedTokens = max(1, argsDelta.count / 4)
+                        await channel.send(
+                            .toolCalls(
+                                action: .toolCall(
+                                    id: id,
+                                    name: name,
+                                    action: .appendArguments(argsDelta, tokenCount: estimatedTokens)
+                                )
+                            )
+                        )
+
+                    case .usage(let input, let cachedInput, let output, let reasoning):
+                        await channel.send(
+                            .response(
+                                action: .updateUsage(
+                                    input: .init(totalTokenCount: input, cachedTokenCount: cachedInput),
+                                    output: .init(totalTokenCount: output, reasoningTokenCount: reasoning)
+                                )
+                            )
+                        )
+                    }
+                }
+                return
+            } catch let ProviderClientError.httpError(code, detail) where code == 401 && isChatGPTPlan && !didRetry401 && !emittedAnyOutput {
+                didRetry401 = true
+                if let refreshed = await ChatGPTAuthService.shared.ensureFreshAccessToken(
+                    forProviderAccount: config.keychainAccount,
+                    forceRefresh: true
+                ), !refreshed.isEmpty {
+                    apiKey = refreshed
+                    continue
+                }
+                throw ProviderClientError.httpError(code, detail)
+            } catch let ProviderClientError.httpError(code, detail) where code == 400 && !didRetry400Clean && !emittedAnyOutput {
+                let hadRichArtifacts = activeHistory.contains { !$0.toolCalls.isEmpty || $0.role == "tool" || !$0.images.isEmpty }
+                let flattened = Self.flattenToCleanTextHistory(activeHistory)
+                if hadRichArtifacts && !flattened.isEmpty {
+                    didRetry400Clean = true
+                    activeHistory = flattened
+                    continue
+                }
+                throw ProviderClientError.httpError(code, detail)
             }
         }
     }
@@ -329,6 +371,159 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
             }
         }
         return max(1, chars / 4)
+    }
+
+    /// Canonical cross-provider chat-history state machine.
+    /// Guarantees every request sent to OpenAI Responses (`ChatGPT Plan`), OpenAI Chat Completions
+    /// (`OpenRouter`, `Kilo Gateway`), Anthropic, and Gemini satisfies strict protocol invariants:
+    /// 1. 1-to-1 paired `tool_calls` <-> `tool` outputs (drops dangling calls or orphaned outputs).
+    /// 2. Provider-safe `call_id`s (`call_<n>_<alnum>`, <= 48 chars) and valid JSON object arguments.
+    /// 3. Zero empty/whitespace-only turns and zero images attached to `assistant` turns.
+    /// 4. Valid leading `user` role and merged consecutive same-role plain turns.
+    static func sanitizeChatTurns(_ rawTurns: [ChatTurn]) -> [ChatTurn] {
+        var paired: [ChatTurn] = []
+        var callSeq = 0
+        var i = 0
+
+        while i < rawTurns.count {
+            let turn = rawTurns[i]
+
+            if turn.role == "tool" {
+                // Orphaned tool output without a preceding assistant tool_calls turn -> drop.
+                i += 1
+                continue
+            }
+
+            if turn.role == "assistant" && !turn.toolCalls.isEmpty {
+                // Collect immediately following contiguous `tool` turns.
+                var j = i + 1
+                var outputsByRawID: [String: ChatTurn] = [:]
+                while j < rawTurns.count && rawTurns[j].role == "tool" {
+                    let outTurn = rawTurns[j]
+                    if let rawID = outTurn.toolCallID, !rawID.isEmpty {
+                        outputsByRawID[rawID] = outTurn
+                    }
+                    j += 1
+                }
+
+                var validCalls: [ChatToolCall] = []
+                var validOutputs: [ChatTurn] = []
+                var seenRawIDs = Set<String>()
+
+                for call in turn.toolCalls {
+                    guard !call.name.isEmpty,
+                          seenRawIDs.insert(call.id).inserted,
+                          let matchedOut = outputsByRawID[call.id] else {
+                        continue
+                    }
+                    callSeq += 1
+                    let safeID = makeProviderSafeCallID(rawID: call.id, sequence: callSeq)
+                    let safeArgs = normalizeJSONObjectString(call.argumentsJSON)
+                    validCalls.append(ChatToolCall(id: safeID, name: call.name, argumentsJSON: safeArgs))
+                    let outContent = matchedOut.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? "(empty output)"
+                        : matchedOut.content
+                    validOutputs.append(
+                        ChatTurn(
+                            role: "tool",
+                            content: outContent,
+                            toolCallID: safeID,
+                            toolName: call.name
+                        )
+                    )
+                }
+
+                if !validCalls.isEmpty {
+                    paired.append(ChatTurn(role: "assistant", content: turn.content, toolCalls: validCalls))
+                    paired.append(contentsOf: validOutputs)
+                } else {
+                    let trimmed = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty {
+                        paired.append(ChatTurn(role: "assistant", content: turn.content))
+                    }
+                }
+                i = j
+                continue
+            }
+
+            if turn.role == "assistant" {
+                // Never attach images to assistant turns (rejected with HTTP 400 on Responses API).
+                let trimmed = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    paired.append(ChatTurn(role: "assistant", content: turn.content))
+                }
+                i += 1
+                continue
+            }
+
+            // User turn
+            let trimmed = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty || !turn.images.isEmpty {
+                paired.append(ChatTurn(role: "user", content: turn.content, images: turn.images))
+            }
+            i += 1
+        }
+
+        // Drop leading non-user turns (e.g. stale assistant fragment after compaction or reload).
+        while let first = paired.first, first.role != "user" {
+            paired.removeFirst()
+        }
+
+        // Merge consecutive plain same-role turns so strict providers (Anthropic/Gemini/OpenRouter)
+        // never reject alternating-role violations with HTTP 400.
+        var normalized: [ChatTurn] = []
+        for turn in paired {
+            if let last = normalized.last,
+               last.role == turn.role,
+               last.role != "tool",
+               last.toolCalls.isEmpty,
+               turn.toolCalls.isEmpty {
+                let mergedText: String = {
+                    if last.content.isEmpty { return turn.content }
+                    if turn.content.isEmpty { return last.content }
+                    return last.content + "\n\n" + turn.content
+                }()
+                normalized[normalized.count - 1] = ChatTurn(
+                    role: last.role,
+                    content: mergedText,
+                    images: last.images + turn.images
+                )
+            } else {
+                normalized.append(turn)
+            }
+        }
+        return normalized
+    }
+
+    /// Fallback recovery for HTTP 400 caused by cross-provider tool/image history incompatibility:
+    /// preserves all user/assistant dialogue cleanly as text-only alternating turns.
+    static func flattenToCleanTextHistory(_ turns: [ChatTurn]) -> [ChatTurn] {
+        let textOnly: [ChatTurn] = turns.compactMap { turn in
+            guard turn.role == "user" || turn.role == "assistant" else { return nil }
+            let trimmed = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            return ChatTurn(role: turn.role, content: turn.content)
+        }
+        return sanitizeChatTurns(textOnly)
+    }
+
+    private static func makeProviderSafeCallID(rawID: String, sequence: Int) -> String {
+        let filtered = rawID.unicodeScalars.filter { scalar in
+            CharacterSet.alphanumerics.contains(scalar) || scalar == "_" || scalar == "-"
+        }
+        let suffix = String(String.UnicodeScalarView(filtered).prefix(28))
+        return suffix.isEmpty ? "call_\(sequence)" : "call_\(sequence)_\(suffix)"
+    }
+
+    private static func normalizeJSONObjectString(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data),
+              obj is [String: Any] else {
+            return "{}"
+        }
+        return trimmed
     }
 
     private static func extractContent(from segments: [Transcript.Segment]) -> (String, [ChatImagePayload]) {
