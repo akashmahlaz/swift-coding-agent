@@ -1092,7 +1092,11 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
             return "Error: old_text matched \(trimmedMatches.count) locations (\(locs)) in \(url.path) when ignoring indentation. Include more surrounding lines."
         }
 
-        return "Error: old_text not found in \(url.path). Re-read the target lines with read_file to match exact text."
+        var errMsg = "Error: old_text not found in \(url.path). Re-read the target lines with read_file to match exact text."
+        if let guardHint = ThrashingCycleDetector.shared.recordFailure(tool: "edit_file", target: url.path, errorText: errMsg) {
+            errMsg += "\n\n\(guardHint)"
+        }
+        return errMsg
     }
 
     private func persistEditedFile(
@@ -1112,6 +1116,15 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
             var response = "Edit applied successfully to \(url.path)\(matchNote) (atomic).\n\(diff)"
             if let diag = PostEditDiagnostics.check(url: url) {
                 response += "\n\(diag)"
+                if diag.contains("syntax error") {
+                    if let guardHint = ThrashingCycleDetector.shared.recordFailure(tool: "edit_file", target: url.path, errorText: diag) {
+                        response += "\n\n\(guardHint)"
+                    }
+                } else {
+                    ThrashingCycleDetector.shared.recordSuccess(tool: "edit_file", target: url.path)
+                }
+            } else {
+                ThrashingCycleDetector.shared.recordSuccess(tool: "edit_file", target: url.path)
             }
             return response
         } catch {
@@ -1302,7 +1315,11 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                         continue
                     }
                     guard let matchPos = seekSequence4Pass(in: fileLines, needle: hunk.oldLines, startAt: searchCursor) else {
-                        return "Error: hunk #\(hunkIdx + 1) failed to match in \(url.path). Re-read the file with read_file."
+                        var err = "Error: hunk #\(hunkIdx + 1) failed to match in \(url.path). Re-read the file with read_file."
+                        if let guardHint = ThrashingCycleDetector.shared.recordFailure(tool: "apply_patch", target: url.path, errorText: err) {
+                            err += "\n\n\(guardHint)"
+                        }
+                        return err
                     }
                     fileLines.replaceSubrange(matchPos..<(matchPos + hunk.oldLines.count), with: hunk.newLines)
                     searchCursor = matchPos + hunk.newLines.count
@@ -1383,7 +1400,17 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
 
         var out = "Patch applied successfully (\(ops.count) file(s)):\n" + summaries.joined(separator: "\n\n")
         if !diagnostics.isEmpty {
-            out += "\n\n" + diagnostics.joined(separator: "\n")
+            let diagBlock = diagnostics.joined(separator: "\n")
+            out += "\n\n" + diagBlock
+            if diagBlock.contains("syntax error") {
+                if let guardHint = ThrashingCycleDetector.shared.recordFailure(tool: "apply_patch", target: "multi-file-patch", errorText: diagBlock) {
+                    out += "\n\n\(guardHint)"
+                }
+            } else {
+                ThrashingCycleDetector.shared.recordSuccess(tool: "apply_patch", target: "multi-file-patch")
+            }
+        } else {
+            ThrashingCycleDetector.shared.recordSuccess(tool: "apply_patch", target: "multi-file-patch")
         }
         return out
     }
@@ -1494,10 +1521,10 @@ private actor ShellRunnerActor {
             shellSession = nil
         }
 
-        return formatShellOutput(result)
+        return formatShellOutput(result, command: trimmed, cwdURL: cwdURL)
     }
 
-    private func formatShellOutput(_ result: ShellCommandResult) -> String {
+    private func formatShellOutput(_ result: ShellCommandResult, command: String, cwdURL: URL) -> String {
         let maxInlineChars = 12_500
         let raw = result.output.trimmingCharacters(in: .newlines)
 
@@ -1522,7 +1549,18 @@ private actor ShellRunnerActor {
             body = "\(head)\n\n… [Truncated \(raw.count - 12_000) chars; full log saved at \(logPath)] …\n\n\(tail)"
         }
 
-        return "[exit \(result.exitCode)]\n\(body)"
+        var response = "[exit \(result.exitCode)]\n\(body)"
+        if result.exitCode != 0 {
+            if let anchored = CompilerDiagnosticAnchorer.annotateIfNeeded(output: raw, workspaceRoot: cwdURL) {
+                response += "\n\n\(anchored)"
+            }
+            if let guardHint = ThrashingCycleDetector.shared.recordFailure(tool: "run_shell", target: command, errorText: raw) {
+                response += "\n\n\(guardHint)"
+            }
+        } else {
+            ThrashingCycleDetector.shared.recordSuccess(tool: "run_shell", target: command)
+        }
+        return response
     }
 }
 

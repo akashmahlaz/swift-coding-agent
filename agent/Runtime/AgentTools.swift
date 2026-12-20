@@ -85,6 +85,8 @@ nonisolated enum AgentToolRegistry {
             GetCurrentDateTimeTool(),
             LSPQueryTool(),
             OpenURLTool(),
+            RaceInShadowTool(),
+            RankContextTool(),
             ReadFileTool(),
             ReadSkeletonTool(),
             ReadTerminalBufferTool(),
@@ -108,6 +110,7 @@ nonisolated enum AgentToolRegistry {
             FindFilesTool(),
             GetCurrentDateTimeTool(),
             LSPQueryTool(),
+            RankContextTool(),
             ReadFileTool(),
             ReadSkeletonTool(),
             RelatedFilesTool(),
@@ -121,6 +124,7 @@ nonisolated enum AgentToolRegistry {
         switch toolName {
         case "repo_map": return "folder.badge.gearshape"
         case "find_files": return "doc.text.magnifyingglass"
+        case "rank_context": return "point.3.filled.connected.trianglepath.dotted"
         case "read_file": return "doc.text"
         case "read_skeleton": return "list.bullet.indent"
         case "related_files": return "point.3.connected.trianglepath.dotted"
@@ -130,6 +134,7 @@ nonisolated enum AgentToolRegistry {
         case "edit_file": return "pencil.and.outline"
         case "apply_patch": return "doc.badge.plus"
         case "verify_in_shadow": return "checkmark.shield"
+        case "race_in_shadow": return "flag.checkered.2.crossed"
         case "read_terminal_buffer": return "apple.terminal"
         case "run_shell": return "terminal"
         case "spawn_subagent": return "sparkles.rectangle.stack"
@@ -193,11 +198,21 @@ nonisolated enum AgentToolRegistry {
             return "Edited file"
         case "apply_patch":
             return "Applied multi-file patch"
+        case "rank_context":
+            if let q = stringArg(args, keys: ["query"]) {
+                return "Ranked context for \(quoted(q))"
+            }
+            return "Ranked codebase context (PPR)"
         case "verify_in_shadow":
             if let cmd = stringArg(args, keys: ["verify_command"]) {
                 return "Shadow-verified via \(truncated(cmd, max: 36))"
             }
             return "Verified patch in APFS shadow"
+        case "race_in_shadow":
+            if let cmd = stringArg(args, keys: ["verify_command"]) {
+                return "Raced patches via \(truncated(cmd, max: 36))"
+            }
+            return "Raced candidate patches in APFS shadows"
         case "read_terminal_buffer":
             return "Read live ⌘J terminal output"
         case "spawn_subagent":
@@ -292,11 +307,21 @@ nonisolated enum AgentToolRegistry {
             return "Editing file"
         case "apply_patch":
             return "Applying multi-file patch"
+        case "rank_context":
+            if let q = stringArg(args, keys: ["query"]) {
+                return "Ranking PPR context for \(quoted(q))"
+            }
+            return "Ranking codebase context (PPR)"
         case "verify_in_shadow":
             if let cmd = stringArg(args, keys: ["verify_command"]) {
                 return "Cloning APFS shadow & running \(truncated(cmd, max: 32))"
             }
             return "Verifying patch in APFS shadow clone"
+        case "race_in_shadow":
+            if let cmd = stringArg(args, keys: ["verify_command"]) {
+                return "Racing APFS shadows via \(truncated(cmd, max: 32))"
+            }
+            return "Racing candidate patches in parallel shadows"
         case "read_terminal_buffer":
             return "Reading ⌘J terminal buffer"
         case "spawn_subagent":
@@ -1168,7 +1193,7 @@ nonisolated struct SpawnSubagentTool: FoundationModels.Tool {
         let session = LanguageModelSession(profile: subProfile, history: [])
 
         var prompt = """
-        You are an isolated read-only codebase research subagent. Use your read-only tools (repo_map, find_files, read_skeleton, read_file, search_code, related_files, dataflow_slice, lsp_query, search_web, fetch_webpage) to investigate thoroughly and return a dense, factual summary with exact file paths, line numbers, and symbol names. Do not ask follow-up questions.
+        You are an isolated read-only codebase research subagent. Use your read-only tools (rank_context, repo_map, find_files, read_skeleton, read_file, search_code, related_files, dataflow_slice, lsp_query, search_web, fetch_webpage) to investigate thoroughly and return a dense, factual summary with exact file paths, line numbers, and symbol names. Do not ask follow-up questions.
         """
         if let focusPath, !focusPath.isEmpty {
             prompt += "\nFocus path: \(focusPath)"
@@ -1427,9 +1452,73 @@ nonisolated struct LSPQueryTool: FoundationModels.Tool {
     }
 }
 
+nonisolated struct RankContextTool: FoundationModels.Tool {
+    let name = "rank_context"
+    let description = "Hybrid Personalized PageRank (PPR) Context Oracle: fuses static symbol references, git co-change history, and q-log BM25 lexical scores in-memory using Accelerate vDSP power iteration to return the top-K most relevant files for a task (with optional folded skeletons) in 1 single tool call — zero disk index."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "RankContextArguments",
+            description: "Hybrid PPR context ranking parameters.",
+            properties: [
+                .init(
+                    name: "query",
+                    description: "Task description, bug symptom, or symbol names to rank relevant files for.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "seed_files",
+                    description: "Optional comma-separated relative/absolute seed file paths to anchor the PPR walk (3x weight).",
+                    schema: DynamicGenerationSchema(type: String.self),
+                    isOptional: true
+                ),
+                .init(
+                    name: "top_k",
+                    description: "Optional number of top-ranked files to return (default 8, max 20).",
+                    schema: DynamicGenerationSchema(type: Int.self),
+                    isOptional: true
+                ),
+                .init(
+                    name: "include_skeletons",
+                    description: "Optional boolean (default false): inline folded code skeletons for the top ranked files.",
+                    schema: DynamicGenerationSchema(type: Bool.self),
+                    isOptional: true
+                ),
+                .init(
+                    name: "path",
+                    description: "Optional subdirectory to scope ranking (defaults to active workspace).",
+                    schema: DynamicGenerationSchema(type: String.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let query = (try? arguments.value(String.self, forProperty: "query")) ?? ""
+        let seedsRaw = (try? arguments.value(String.self, forProperty: "seed_files")) ?? ""
+        let seeds = seedsRaw
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let topK = (try? arguments.value(Int.self, forProperty: "top_k")) ?? 8
+        let includeSkeletons = (try? arguments.value(Bool.self, forProperty: "include_skeletons")) ?? false
+        let path = try? arguments.value(String.self, forProperty: "path")
+        return HybridPPRContextOracle.rankContext(
+            query: query,
+            seedFiles: seeds,
+            topK: topK,
+            includeSkeletons: includeSkeletons,
+            path: path
+        )
+    }
+}
+
 nonisolated struct VerifyInShadowTool: FoundationModels.Tool {
     let name = "verify_in_shadow"
-    let description = "macOS APFS Copy-on-Write superpower: clones the active workspace in O(1) (~0 MB extra disk), applies a Codex-style multi-file patch inside the isolated shadow clone, runs verify_command (e.g. 'swift build', 'swift test', 'pytest', 'npm test'), and atomically promotes ONLY the verified modified files to the real workspace if exit code is 0 (leaving the real tree 100% untouched if verification fails)."
+    let description = "macOS APFS Copy-on-Write superpower: clones the active workspace in O(1) (~0 MB extra disk), applies a Codex-style multi-file patch inside the isolated shadow clone, runs verify_command (e.g. 'swift build', 'swift test', 'pytest', 'npm test'), and atomically promotes ONLY the verified modified files to the real workspace if exit code is 0 (leaving the real tree 100% untouched if verification fails). Set auto_bisect=true on multi-file patches to run Zeller's ddmin delta debugging on failure."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -1453,6 +1542,12 @@ nonisolated struct VerifyInShadowTool: FoundationModels.Tool {
                     isOptional: true
                 ),
                 .init(
+                    name: "auto_bisect",
+                    description: "Optional boolean (default false): if a multi-file patch fails verification, automatically run Zeller's ddmin bisection across APFS shadows to isolate the 1-minimal failing file(s).",
+                    schema: DynamicGenerationSchema(type: Bool.self),
+                    isOptional: true
+                ),
+                .init(
                     name: "timeout_seconds",
                     description: "Optional timeout for verify_command in seconds (default 180, max 600).",
                     schema: DynamicGenerationSchema(type: Int.self),
@@ -1468,6 +1563,7 @@ nonisolated struct VerifyInShadowTool: FoundationModels.Tool {
         let patch = (try? arguments.value(String.self, forProperty: "patch")) ?? ""
         let verifyCmd = (try? arguments.value(String.self, forProperty: "verify_command")) ?? ""
         let promote = (try? arguments.value(Bool.self, forProperty: "promote_on_success")) ?? true
+        let autoBisect = (try? arguments.value(Bool.self, forProperty: "auto_bisect")) ?? false
         let timeout = (try? arguments.value(Int.self, forProperty: "timeout_seconds")) ?? 180
         guard !patch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !verifyCmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -1477,7 +1573,84 @@ nonisolated struct VerifyInShadowTool: FoundationModels.Tool {
             patchText: patch,
             verifyCommand: verifyCmd,
             timeoutSeconds: timeout,
-            promoteOnSuccess: promote
+            promoteOnSuccess: promote,
+            autoBisect: autoBisect
+        )
+    }
+}
+
+nonisolated struct RaceInShadowTool: FoundationModels.Tool {
+    let name = "race_in_shadow"
+    let description = "Parallel APFS Shadow Racing: spawns 2 to 4 competing Codex-style candidate patches in concurrent APFS CoW shadow clones across Apple Silicon cores, runs verify_command in parallel, cooperatively cancels all losing process trees the instant one exits 0, and atomically promotes ONLY the winning patch to the real workspace."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "RaceInShadowArguments",
+            description: "Parallel APFS shadow race parameters (2 to 4 competing patches).",
+            properties: [
+                .init(
+                    name: "patch_1",
+                    description: "First candidate Codex-style patch ('*** Begin Patch' ... '*** End Patch').",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "patch_2",
+                    description: "Second candidate Codex-style patch ('*** Begin Patch' ... '*** End Patch').",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "patch_3",
+                    description: "Optional third candidate Codex-style patch.",
+                    schema: DynamicGenerationSchema(type: String.self),
+                    isOptional: true
+                ),
+                .init(
+                    name: "patch_4",
+                    description: "Optional fourth candidate Codex-style patch.",
+                    schema: DynamicGenerationSchema(type: String.self),
+                    isOptional: true
+                ),
+                .init(
+                    name: "verify_command",
+                    description: "Shell command to verify each competing shadow clone (e.g. 'swift test', 'pytest -q').",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "promote_winner",
+                    description: "Optional boolean (default true): atomically promote the first passing candidate to the real workspace.",
+                    schema: DynamicGenerationSchema(type: Bool.self),
+                    isOptional: true
+                ),
+                .init(
+                    name: "timeout_seconds",
+                    description: "Optional per-candidate timeout in seconds (default 180, max 600).",
+                    schema: DynamicGenerationSchema(type: Int.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let p1 = (try? arguments.value(String.self, forProperty: "patch_1")) ?? ""
+        let p2 = (try? arguments.value(String.self, forProperty: "patch_2")) ?? ""
+        let p3 = (try? arguments.value(String.self, forProperty: "patch_3")) ?? ""
+        let p4 = (try? arguments.value(String.self, forProperty: "patch_4")) ?? ""
+        let verifyCmd = (try? arguments.value(String.self, forProperty: "verify_command")) ?? ""
+        let promote = (try? arguments.value(Bool.self, forProperty: "promote_winner")) ?? true
+        let timeout = (try? arguments.value(Int.self, forProperty: "timeout_seconds")) ?? 180
+
+        let patches = [p1, p2, p3, p4].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard patches.count >= 2, !verifyCmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "Error: at least patch_1, patch_2, and verify_command are required."
+        }
+        return await APFSShadowWorkspace.racePatchesInShadow(
+            patches: patches,
+            verifyCommand: verifyCmd,
+            timeoutSeconds: timeout,
+            promoteWinner: promote
         )
     }
 }

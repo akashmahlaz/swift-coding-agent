@@ -488,6 +488,19 @@ nonisolated final class GitCoChangeEngine: Sendable {
         lock.withLock { $0.headSHA = "" }
     }
 
+    /// Returns the `HEAD`-SHA-cached co-change adjacency graph (`relPath -> [neighborRelPath: supportCount]`)
+    /// for the repository containing `workspacePath`, reusing the exact same cache as `relatedFiles`.
+    func coChangeGraph(for workspacePath: String) -> [String: [String: Int]] {
+        let dirURL = URL(fileURLWithPath: workspacePath).standardizedFileURL
+        guard FileManager.default.fileExists(atPath: dirURL.path),
+              let topLevel = runGit(["rev-parse", "--show-toplevel"], in: dirURL), !topLevel.isEmpty,
+              let headSHA = runGit(["rev-parse", "HEAD"], in: dirURL), !headSHA.isEmpty else {
+            return [:]
+        }
+        let repoRoot = URL(fileURLWithPath: topLevel).standardizedFileURL.path
+        return loadOrBuildCache(repoRoot: repoRoot, headSHA: headSHA).coChanges
+    }
+
     func relatedFiles(for rawPath: String, maxResults: Int = 12) -> String {
         let targetURL = WorkspaceContextBridge.shared.resolveURL(for: rawPath)
         let dirURL = FileManager.default.fileExists(atPath: targetURL.path)
