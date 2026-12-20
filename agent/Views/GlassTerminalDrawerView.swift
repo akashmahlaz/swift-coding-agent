@@ -83,12 +83,18 @@ final class TerminalPanelStore {
             tabs = [fresh]
             activeTabID = fresh.id
             isMaximized = false
-            fresh.activateBufferBridge()
+            fresh.session.activateBufferBridge()
             onAllClosed()
         } else {
             let nextIdx = min(idx, tabs.count - 1)
             activeTabID = tabs[nextIdx].id
             tabs[nextIdx].session.activateBufferBridge()
+        }
+    }
+
+    func stopAllTabs() {
+        for tab in tabs {
+            tab.session.stop()
         }
     }
 }

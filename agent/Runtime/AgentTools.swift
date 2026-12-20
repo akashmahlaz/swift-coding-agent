@@ -614,7 +614,7 @@ nonisolated struct SearchWebTool: FoundationModels.Tool {
         )
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
 
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
+        guard let (data, response) = try? await AgentHTTPClient.shortSession.data(for: request),
               let html = String(data: data, encoding: .utf8) else {
             return nil
         }
@@ -775,7 +775,7 @@ nonisolated struct FetchWebpageTool: FoundationModels.Tool {
             forHTTPHeaderField: "User-Agent"
         )
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await AgentHTTPClient.shortSession.data(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             return "Error: HTTP \(http.statusCode) while fetching \(targetRaw)."
         }

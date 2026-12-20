@@ -4,13 +4,24 @@
 //
 
 import AppIntents
+import AppKit
 import Foundation
 import os
 import SwiftData
 import SwiftUI
 
+final class AgentAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillTerminate(_ notification: Notification) {
+        ManagedBackgroundProcessManager.shared.stopAll()
+        NativeTerminalSession.stopAllActiveSessions()
+        SerializedLSPActor.terminateAllTrackedProcesses()
+        NativeMCPConnection.terminateAllTrackedProcesses()
+    }
+}
+
 @main
 struct agentApp: App {
+    @NSApplicationDelegateAdaptor(AgentAppDelegate.self) private var appDelegate
     @State private var runtime = AgentRuntime()
     @State private var authService = ChatGPTAuthService.shared
 

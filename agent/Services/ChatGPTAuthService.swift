@@ -515,7 +515,7 @@ final class ChatGPTAuthService {
         components.queryItems = params.map { URLQueryItem(name: $0.0, value: $0.1) }
         req.httpBody = (components.percentEncodedQuery ?? "").data(using: .utf8)
 
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await AgentHTTPClient.shortSession.data(for: req)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             let body = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
             throw AuthError.tokenExchangeFailed(String(body.prefix(240)))

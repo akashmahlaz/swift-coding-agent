@@ -76,6 +76,9 @@ final class AgentRuntime {
     private var reasoningStartDates: [String: Date] = [:]
     private var finalizedReasoningIDs: Set<String> = []
     private var firstOutputTokenAt: Date?
+    private var pendingLiveTraceFlushTask: Task<Void, Never>?
+    private var lastLiveTracePublishUptime: UInt64 = 0
+    private static let liveTraceMinIntervalNs: UInt64 = 16_000_000 // ~60 Hz UI stream coalescing
 
     func effectiveTrace(for message: AgentMessage) -> ExecutionTrace? {
         if message.id == streamingMessageID, let live = streamingTrace {
@@ -177,6 +180,8 @@ final class AgentRuntime {
     func stopGenerating() {
         activeTask?.cancel()
         activeTask = nil
+        pendingLiveTraceFlushTask?.cancel()
+        pendingLiveTraceFlushTask = nil
         ExecutionTraceBus.shared.setObserver(nil)
         SubagentProgressBus.shared.setObserver(nil)
         if let pending = pendingApproval {
@@ -470,7 +475,7 @@ final class AgentRuntime {
             activeStatusText = statusLabel
         }
         activeTrace = trace
-        publishLiveTrace(trace)
+        publishLiveTrace(trace, immediate: true)
     }
 
     private func updateAutoTitle(for thread: AgentThread, prompt: String, firstAttachmentName: String?) {
@@ -489,9 +494,33 @@ final class AgentRuntime {
         msg.executionTrace = trace
     }
 
-    /// Pushes the latest in-memory trace and response text directly to `@Observable` UI state
-    /// with zero artificial typewriter delay and zero `CADisplayLink` deadlock risk.
-    private func publishLiveTrace(_ trace: ExecutionTrace) {
+    /// Pushes the latest in-memory trace and response text to `@Observable` UI state.
+    /// Discrete lifecycle events (tool calls, network connect, final flush) publish immediately;
+    /// high-rate token deltas coalesce to 60 Hz (16 ms) trailing-edge flushes to prevent SwiftUI diff storms.
+    private func publishLiveTrace(_ trace: ExecutionTrace, immediate: Bool = false) {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let elapsed = now >= lastLiveTracePublishUptime ? (now - lastLiveTracePublishUptime) : Self.liveTraceMinIntervalNs
+        if immediate || elapsed >= Self.liveTraceMinIntervalNs {
+            pendingLiveTraceFlushTask?.cancel()
+            pendingLiveTraceFlushTask = nil
+            applyLiveTraceToUI(trace)
+            lastLiveTracePublishUptime = now
+            return
+        }
+        guard pendingLiveTraceFlushTask == nil else { return }
+        let remaining = Self.liveTraceMinIntervalNs - elapsed
+        pendingLiveTraceFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: remaining)
+            guard !Task.isCancelled, let self else { return }
+            self.pendingLiveTraceFlushTask = nil
+            if let latest = self.activeTrace {
+                self.applyLiveTraceToUI(latest)
+                self.lastLiveTracePublishUptime = DispatchTime.now().uptimeNanoseconds
+            }
+        }
+    }
+
+    private func applyLiveTraceToUI(_ trace: ExecutionTrace) {
         self.streamingTrace = trace
         let liveText = trace.orderedParts.compactMap { part -> String? in
             if case .text(_, let t) = part { return t }
@@ -546,7 +575,7 @@ final class AgentRuntime {
             }
         }
         activeTrace = trace
-        publishLiveTrace(trace)
+        publishLiveTrace(trace, immediate: true)
     }
 
     private func streamReply(
@@ -672,6 +701,11 @@ final class AgentRuntime {
                     } else {
                         _ = EditCheckpointStore.endTurn(id: turnID)
                     }
+                    self.pendingLiveTraceFlushTask?.cancel()
+                    self.pendingLiveTraceFlushTask = nil
+                    if let latestTrace = self.activeTrace {
+                        self.applyLiveTraceToUI(latestTrace)
+                    }
                     if !self.streamingDisplayText.isEmpty && assistantMessage.content.isEmpty {
                         assistantMessage.content = self.streamingDisplayText
                     }
@@ -762,7 +796,7 @@ final class AgentRuntime {
                         ]
                     }
                     self.activeTrace = trace
-                    self.publishLiveTrace(trace)
+                    self.publishLiveTrace(trace, immediate: true)
                 }
 
                 // Expose active route for isolated read-only subagents spawned during this turn
@@ -1105,7 +1139,7 @@ final class AgentRuntime {
                         }
                         trace.upsertTool(step)
                         self.activeTrace = trace
-                        self.publishLiveTrace(trace)
+                        self.publishLiveTrace(trace, immediate: true)
                     }
 
                 case .toolCallCompleted(let callID, _, let outputPreview):
@@ -1124,7 +1158,7 @@ final class AgentRuntime {
                         }
                         trace.phaseLabel = "Streaming…"
                         self.activeTrace = trace
-                        self.publishLiveTrace(trace)
+                        self.publishLiveTrace(trace, immediate: true)
                     }
                     if self.isGenerating {
                         self.activeStatusText = "Streaming…"
@@ -1223,14 +1257,32 @@ final class AgentRuntime {
             var images: [(label: String, cgImage: CGImage)]
         }
 
+        // Preserve compact prior-turn tool/edit context on the last 6 assistant messages with tool activity
+        // so cold-starting a persisted thread after app restart remembers what files were edited/checked.
+        let toolSummaryIndices: Set<Int> = {
+            var indices: [Int] = []
+            for (idx, msg) in cleaned.enumerated() where msg.role == .assistant {
+                if let trace = msg.executionTrace, Self.priorTurnActionSummary(from: trace) != nil {
+                    indices.append(idx)
+                }
+            }
+            return Set(indices.suffix(6))
+        }()
+
         var merged: [PendingEntry] = []
-        for msg in cleaned {
+        for (idx, msg) in cleaned.enumerated() {
             let docBlocks = msg.attachments.compactMap(\.promptContextBlock)
-            let fullText: String = {
+            var bodyText: String = {
                 if docBlocks.isEmpty { return msg.content }
                 let joined = docBlocks.joined(separator: "\n\n")
                 return msg.content.isEmpty ? joined : joined + "\n\n" + msg.content
             }()
+            if toolSummaryIndices.contains(idx),
+               let trace = msg.executionTrace,
+               let summary = Self.priorTurnActionSummary(from: trace) {
+                bodyText = bodyText.isEmpty ? summary : "\(summary)\n\(bodyText)"
+            }
+            let fullText = bodyText
             let trimmed = fullText.trimmingCharacters(in: .whitespacesAndNewlines)
             let imgs: [(label: String, cgImage: CGImage)] = msg.role == .user
                 ? msg.attachments.compactMap { att in
@@ -1278,6 +1330,31 @@ final class AgentRuntime {
                 return nil
             }
         }
+    }
+
+    /// Builds a compact single-line summary of prior-turn edits and tool calls (capped at ~240 chars)
+    /// for cold-start thread resume so restarting the app never erases recent coding actions.
+    nonisolated static func priorTurnActionSummary(from trace: ExecutionTrace) -> String? {
+        let uniqueEdited = NSOrderedSet(array: trace.editedFiles.map { ($0 as NSString).lastPathComponent })
+            .compactMap { $0 as? String }
+        let editedNames = Array(uniqueEdited.prefix(4))
+        let doneSteps = trace.steps.filter { $0.status == .completed || $0.status == .denied }
+        let stepTitles = doneSteps.prefix(5).map(\.title)
+        guard !editedNames.isEmpty || !stepTitles.isEmpty else { return nil }
+        var parts: [String] = []
+        if !editedNames.isEmpty {
+            let extra = uniqueEdited.count > editedNames.count ? " (+\(uniqueEdited.count - editedNames.count))" : ""
+            parts.append("Edited: " + editedNames.joined(separator: ", ") + extra)
+        }
+        if !stepTitles.isEmpty {
+            let extra = doneSteps.count > stepTitles.count ? " (+\(doneSteps.count - stepTitles.count) more)" : ""
+            parts.append("Tools: " + stepTitles.joined(separator: "; ") + extra)
+        }
+        let combined = "[Prior turn actions — " + parts.joined(separator: " | ") + "]"
+        if combined.count > 240 {
+            return String(combined.prefix(237)) + "…]"
+        }
+        return combined
     }
 
     /// Builds a concise, factual summary when a tool-running turn is stopped mid-flight so the

@@ -1120,6 +1120,20 @@ nonisolated enum NativeCodeIntelligence {
 actor SerializedLSPActor {
     static let shared = SerializedLSPActor()
 
+    private nonisolated static let activePIDsLock = OSAllocatedUnfairLock<Set<pid_t>>(initialState: [])
+
+    /// Synchronous process teardown for `applicationWillTerminate` so no orphan LSP servers survive app quit.
+    nonisolated static func terminateAllTrackedProcesses() {
+        let pids = activePIDsLock.withLock { set -> [pid_t] in
+            let list = Array(set)
+            set.removeAll(keepingCapacity: false)
+            return list
+        }
+        for pid in pids where pid > 0 {
+            _ = kill(pid, SIGTERM)
+        }
+    }
+
     private struct ServerSession {
         let kind: String
         let rootURI: String
@@ -1361,6 +1375,9 @@ actor SerializedLSPActor {
         proc.standardOutput = outPipe
         proc.standardError = FileHandle.nullDevice
         try proc.run()
+        if proc.processIdentifier > 0 {
+            _ = Self.activePIDsLock.withLock { $0.insert(proc.processIdentifier) }
+        }
         // Close parent's unused ends immediately so child exit delivers EOF cleanly (Apple Pipe contract)
         try? inPipe.fileHandleForReading.close()
         try? outPipe.fileHandleForWriting.close()
@@ -1475,11 +1492,14 @@ actor SerializedLSPActor {
 
     private func terminateSession(key: String) {
         guard let session = sessions.removeValue(forKey: key) else { return }
+        let pid = session.process.processIdentifier
+        if pid > 0 {
+            _ = Self.activePIDsLock.withLock { $0.remove(pid) }
+        }
         try? session.stdinHandle.close()
         try? session.outPipe.fileHandleForReading.close()
         if session.process.isRunning {
             let proc = session.process
-            let pid = proc.processIdentifier
             proc.terminate()
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
                 if proc.isRunning && pid > 0 {

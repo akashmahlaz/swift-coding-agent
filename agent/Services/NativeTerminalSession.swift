@@ -988,6 +988,44 @@ nonisolated final class TerminalScreenGrid {
 /// and a true 2D VT100/xterm-256color `TerminalScreenGrid` with alternate screen buffer & 4,000-line scrollback.
 @Observable
 final class NativeTerminalSession {
+    private nonisolated static let activeChildPIDsLock = OSAllocatedUnfairLock<Set<pid_t>>(initialState: [])
+
+    nonisolated static func registerActiveChildPID(_ pid: pid_t) {
+        guard pid > 0 else { return }
+        _ = activeChildPIDsLock.withLock { $0.insert(pid) }
+    }
+
+    nonisolated static func unregisterActiveChildPID(_ pid: pid_t) {
+        guard pid > 0 else { return }
+        _ = activeChildPIDsLock.withLock { $0.remove(pid) }
+    }
+
+    /// Synchronous process-group teardown for `applicationWillTerminate` so no orphan login shells
+    /// or child dev servers survive app quit.
+    nonisolated static func stopAllActiveSessions() {
+        let pids = activeChildPIDsLock.withLock { set -> [pid_t] in
+            let list = Array(set)
+            set.removeAll(keepingCapacity: false)
+            return list
+        }
+        guard !pids.isEmpty else { return }
+        for pid in pids where pid > 0 {
+            _ = kill(-pid, SIGHUP)
+            _ = kill(pid, SIGHUP)
+            _ = kill(-pid, SIGTERM)
+            _ = kill(pid, SIGTERM)
+        }
+        usleep(120_000)
+        for pid in pids where pid > 0 {
+            var status: Int32 = 0
+            if waitpid(pid, &status, WNOHANG) == 0 {
+                _ = kill(-pid, SIGKILL)
+                _ = kill(pid, SIGKILL)
+                _ = waitpid(pid, &status, WNOHANG)
+            }
+        }
+    }
+
     var isRunning: Bool = false
     var currentDirectory: String
     var outputVersion: Int = 0
@@ -1156,6 +1194,7 @@ final class NativeTerminalSession {
 
         self.masterFD = mFD
         self.childPID = pid
+        Self.registerActiveChildPID(pid)
         self.isRunning = true
         self.statusTitle = "zsh"
 
@@ -1175,6 +1214,7 @@ final class NativeTerminalSession {
         procSource.setEventHandler { [weak self] in
             var status: Int32 = 0
             _ = waitpid(pid, &status, WNOHANG)
+            Self.unregisterActiveChildPID(pid)
             Task { @MainActor [weak self] in
                 guard let self, self.childPID == pid else { return }
                 self.isRunning = false
@@ -1196,6 +1236,7 @@ final class NativeTerminalSession {
         }
 
         if pid > 0 {
+            Self.unregisterActiveChildPID(pid)
             _ = kill(-pid, SIGHUP)
             _ = kill(pid, SIGHUP)
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.4) {
@@ -1203,6 +1244,14 @@ final class NativeTerminalSession {
                 if waitpid(pid, &status, WNOHANG) == 0 {
                     _ = kill(-pid, SIGTERM)
                     _ = kill(pid, SIGTERM)
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.8) {
+                        var finalStatus: Int32 = 0
+                        if waitpid(pid, &finalStatus, WNOHANG) == 0 {
+                            _ = kill(-pid, SIGKILL)
+                            _ = kill(pid, SIGKILL)
+                            _ = waitpid(pid, &finalStatus, WNOHANG)
+                        }
+                    }
                 }
             }
         }

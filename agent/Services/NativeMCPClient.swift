@@ -133,6 +133,19 @@ nonisolated struct DynamicMCPTool: FoundationModels.Tool {
 actor NativeMCPConnection {
     private static let protocolVersion = "2025-03-26"
     private static let logger = Logger(subsystem: "akash.agent", category: "NativeMCP")
+    private nonisolated static let activeStdioPIDsLock = OSAllocatedUnfairLock<Set<pid_t>>(initialState: [])
+
+    /// Synchronous process teardown for `applicationWillTerminate` so no orphan stdio MCP servers survive app quit.
+    nonisolated static func terminateAllTrackedProcesses() {
+        let pids = activeStdioPIDsLock.withLock { set -> [pid_t] in
+            let list = Array(set)
+            set.removeAll(keepingCapacity: false)
+            return list
+        }
+        for pid in pids where pid > 0 {
+            _ = kill(pid, SIGTERM)
+        }
+    }
 
     let config: MCPServerConfig
 
@@ -159,8 +172,14 @@ actor NativeMCPConnection {
     deinit {
         try? stdinHandle?.close()
         try? outPipe?.fileHandleForReading.close()
-        if let proc = process, proc.isRunning {
-            proc.terminate()
+        if let proc = process {
+            let pid = proc.processIdentifier
+            if pid > 0 {
+                _ = Self.activeStdioPIDsLock.withLock { $0.remove(pid) }
+            }
+            if proc.isRunning {
+                proc.terminate()
+            }
         }
     }
 
@@ -314,6 +333,9 @@ actor NativeMCPConnection {
         stdoutFD = -1
         if let proc = process {
             let pid = proc.processIdentifier
+            if pid > 0 {
+                _ = Self.activeStdioPIDsLock.withLock { $0.remove(pid) }
+            }
             if proc.isRunning {
                 proc.terminate()
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
@@ -366,7 +388,13 @@ actor NativeMCPConnection {
             inPipe = nil
             outPipe = nil
             stdoutFD = -1
-            if let oldProc = process, oldProc.isRunning { oldProc.terminate() }
+            if let oldProc = process {
+                let oldPID = oldProc.processIdentifier
+                if oldPID > 0 {
+                    _ = Self.activeStdioPIDsLock.withLock { $0.remove(oldPID) }
+                }
+                if oldProc.isRunning { oldProc.terminate() }
+            }
             process = nil
             try launchStdioProcess(command: command, args: args, extraEnv: env)
         case .streamableHTTP:
@@ -417,6 +445,9 @@ actor NativeMCPConnection {
         proc.standardError = FileHandle.nullDevice
 
         try proc.run()
+        if proc.processIdentifier > 0 {
+            _ = Self.activeStdioPIDsLock.withLock { $0.insert(proc.processIdentifier) }
+        }
         // Close parent's unused ends immediately so child exit produces clean EOF
         try? inPipe.fileHandleForReading.close()
         try? outPipe.fileHandleForWriting.close()
@@ -586,7 +617,7 @@ actor NativeMCPConnection {
         }
         request.httpBody = try JSONSerialization.data(withJSONObject: bodyObject)
 
-        let (data, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await AgentHTTPClient.shortSession.data(for: request)
         if let http = response as? HTTPURLResponse {
             if let sid = http.value(forHTTPHeaderField: "Mcp-Session-Id"), !sid.isEmpty {
                 self.httpSessionID = sid

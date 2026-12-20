@@ -269,6 +269,22 @@ private nonisolated struct InlineThinkTagParser {
     }
 }
 
+/// Dedicated bounded ephemeral URLSession for short-lived non-streaming API calls
+/// (model discovery, OAuth token exchange, web search/fetch, registry sync, MCP HTTP).
+/// Avoids URLSession.shared's 60s request / 7-day resource timeouts and shared cache/cookie state.
+nonisolated enum AgentHTTPClient {
+    static let shortSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 45
+        config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 8
+        config.urlCache = nil
+        config.httpCookieStorage = nil
+        return URLSession(configuration: config)
+    }()
+}
+
 nonisolated enum ProviderClient {
     private static let logger = Logger(subsystem: "akash.agent", category: "ProviderClient")
 
@@ -308,7 +324,7 @@ nonisolated enum ProviderClient {
                 req.httpMethod = "GET"
                 req.setValue(trimmedKey, forHTTPHeaderField: "x-api-key")
                 req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-                let (data, response) = try await URLSession.shared.data(for: req)
+                let (data, response) = try await AgentHTTPClient.shortSession.data(for: req)
                 try validateHTTP(response: response, data: data)
                 let ids = parseOpenAIOrAnthropicModels(from: data)
                 return ProviderConnectionResult(
@@ -325,7 +341,7 @@ nonisolated enum ProviderClient {
                 guard let url = components.url else { throw ProviderClientError.invalidURL }
                 var req = URLRequest(url: url)
                 req.httpMethod = "GET"
-                let (data, response) = try await URLSession.shared.data(for: req)
+                let (data, response) = try await AgentHTTPClient.shortSession.data(for: req)
                 try validateHTTP(response: response, data: data)
                 let ids = parseGeminiModels(from: data)
                 return ProviderConnectionResult(
@@ -341,7 +357,7 @@ nonisolated enum ProviderClient {
                 if !trimmedKey.isEmpty {
                     req.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
                 }
-                let (data, response) = try await URLSession.shared.data(for: req)
+                let (data, response) = try await AgentHTTPClient.shortSession.data(for: req)
                 try validateHTTP(response: response, data: data)
                 let ids = parseOpenAIOrAnthropicModels(from: data)
                 return ProviderConnectionResult(

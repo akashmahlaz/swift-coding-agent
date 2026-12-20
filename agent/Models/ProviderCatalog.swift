@@ -157,7 +157,7 @@ final class ProviderCatalogStore {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await AgentHTTPClient.shortSession.data(for: request)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 lastSyncError = "Registry HTTP \(http.statusCode)"
                 return
