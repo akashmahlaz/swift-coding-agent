@@ -685,3 +685,41 @@ nonisolated final class ThrashingCycleDetector: Sendable {
         return hash
     }
 }
+
+// MARK: - 4. Live Session Context Telemetry (Zero-System-Prompt Compaction & Pressure Tracking)
+
+/// Lock-protected, zero-allocation telemetry store tracking the latest deterministic context
+/// compaction stats (estimated prompt tokens, masked tool outputs, compacted marathon turns)
+/// so the UI can surface context pressure and token savings without bloating the prompt.
+nonisolated final class SessionContextTelemetry: Sendable {
+    static let shared = SessionContextTelemetry()
+
+    struct Snapshot: Sendable {
+        var estimatedContextTokens: Int = 0
+        var maskedToolOutputs: Int = 0
+        var compactedTurns: Int = 0
+        var activeToolSchemaCount: Int = 0
+    }
+
+    private let lock = OSAllocatedUnfairLock<Snapshot>(initialState: Snapshot())
+
+    private init() {}
+
+    var latest: Snapshot {
+        lock.withLock { $0 }
+    }
+
+    func record(
+        estimatedContextTokens: Int,
+        maskedToolOutputs: Int,
+        compactedTurns: Int,
+        activeToolSchemaCount: Int
+    ) {
+        lock.withLock { state in
+            state.estimatedContextTokens = estimatedContextTokens
+            state.maskedToolOutputs = maskedToolOutputs
+            state.compactedTurns = compactedTurns
+            state.activeToolSchemaCount = activeToolSchemaCount
+        }
+    }
+}

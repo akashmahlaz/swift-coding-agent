@@ -56,14 +56,15 @@ nonisolated final class ThreadProfileState: Sendable {
     private struct Storage: Sendable {
         var route: ActiveModelRoute
         var toolsEnabled: Bool
+        var hasWorkspace: Bool
         var switchCount: Int = 0
     }
 
     private let lock: OSAllocatedUnfairLock<Storage>
 
-    init(initialRoute: ActiveModelRoute, toolsEnabled: Bool = false) {
+    init(initialRoute: ActiveModelRoute, toolsEnabled: Bool = false, hasWorkspace: Bool = true) {
         self.lock = OSAllocatedUnfairLock(
-            initialState: Storage(route: initialRoute, toolsEnabled: toolsEnabled)
+            initialState: Storage(route: initialRoute, toolsEnabled: toolsEnabled, hasWorkspace: hasWorkspace)
         )
     }
 
@@ -73,6 +74,10 @@ nonisolated final class ThreadProfileState: Sendable {
 
     var toolsEnabled: Bool {
         lock.withLock { $0.toolsEnabled }
+    }
+
+    var hasWorkspace: Bool {
+        lock.withLock { $0.hasWorkspace }
     }
 
     var switchCount: Int {
@@ -93,6 +98,12 @@ nonisolated final class ThreadProfileState: Sendable {
             storage.toolsEnabled = enabled
         }
     }
+
+    func updateHasWorkspace(_ hasWorkspace: Bool) {
+        lock.withLock { storage in
+            storage.hasWorkspace = hasWorkspace
+        }
+    }
 }
 
 // MARK: - Official macOS 27 DynamicProfile (Unbounded Long-Running Agent Loop)
@@ -105,8 +116,9 @@ nonisolated final class ThreadProfileState: Sendable {
 /// - Any of the 200+ connected cloud or local providers (`ExternalLanguageModel`)
 ///
 /// Unbounded execution: zero arbitrary per-turn tool-call caps or forced aborts.
-/// The agent runs continuously until it finishes with no tool calls or the user clicks Stop,
-/// and uses `.transcriptErrorHandlingPolicy(.preserveTranscript)` to keep completed steps intact.
+/// Zero system prompt: uses workspace-aware tool pruning (6 general tools when no workspace is
+/// attached vs. full 22 coding tools when a workspace is active) to save ~1,600+ tokens on
+/// non-coding chats while keeping KV-cache prefix order deterministic within each mode.
 nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
     static let onDeviceHistoryWindowLimit = 12
 
@@ -115,7 +127,7 @@ nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
 
     var body: some LanguageModelSession.DynamicProfile {
         let activeTools: [any FoundationModels.Tool] = state.toolsEnabled
-            ? AgentToolRegistry.defaultTools
+            ? (state.hasWorkspace ? AgentToolRegistry.defaultTools : AgentToolRegistry.generalTools)
             : []
 
         let toolMode: GenerationOptions.ToolCallingMode = activeTools.isEmpty ? .disallowed : .allowed

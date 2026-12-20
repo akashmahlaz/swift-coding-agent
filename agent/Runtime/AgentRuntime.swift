@@ -219,10 +219,11 @@ final class AgentRuntime {
         case .privateCloud, .external:
             return
         }
+        let hasWorkspace = (thread.resolvedWorkspaceURL?.path.isEmpty == false)
         let initialHistory = liveSessions[thread.id] == nil
             ? buildHistoryEntries(from: thread.sortedMessages)
             : []
-        let session = dynamicSession(for: thread.id, route: route, initialHistory: initialHistory)
+        let session = dynamicSession(for: thread.id, route: route, hasWorkspace: hasWorkspace, initialHistory: initialHistory)
         prewarmIfLocal(session: session, route: route)
     }
 
@@ -425,7 +426,11 @@ final class AgentRuntime {
         thread.messages.append(assistantMessage)
 
         let startTime = Date()
-        let activeToolCount = toolsEnabled ? AgentToolRegistry.defaultTools.count : 0
+        let activeWorkspacePath = thread.resolvedWorkspaceURL?.path
+        let hasWorkspace = (activeWorkspacePath?.isEmpty == false)
+        let activeToolCount = toolsEnabled
+            ? (hasWorkspace ? AgentToolRegistry.defaultTools.count : AgentToolRegistry.generalTools.count)
+            : 0
 
         isGenerating = true
         activeAssistantMessage = assistantMessage
@@ -466,7 +471,6 @@ final class AgentRuntime {
         }
 
         let threadID = thread.id
-        let activeWorkspacePath = thread.resolvedWorkspaceURL?.path
         WorkspaceContextBridge.shared.setActiveWorkspacePath(activeWorkspacePath)
         let resolvedCustom = resolveCustomProvider(for: selectedModelID, in: modelContext)
         let resolvedCoreAI = resolveCoreAIModel(for: selectedModelID, in: modelContext)
@@ -593,6 +597,7 @@ final class AgentRuntime {
                 let session = self.dynamicSession(
                     for: threadID,
                     route: targetRoute,
+                    hasWorkspace: hasWorkspace,
                     initialHistory: priorHistory
                 )
 
@@ -602,7 +607,7 @@ final class AgentRuntime {
                     return
                 }
 
-                // Build rich workspace context (AGENTS.md / CLAUDE.md + git snapshot) off-MainActor
+                // Build live workspace context (cwd + git snapshot only, zero repo pollution) off-MainActor
                 // only on Turn 1 or when the user switches workspace folders mid-chat (keeps cache prefix intact).
                 let workspaceContextBlock: String? = if let cwd = workspacePathToInject {
                     await Task.detached(priority: .userInitiated) {
@@ -857,18 +862,20 @@ final class AgentRuntime {
     private func dynamicSession(
         for threadID: UUID,
         route: ActiveModelRoute,
+        hasWorkspace: Bool,
         initialHistory: [Transcript.Entry]
     ) -> LanguageModelSession {
         if let existing = liveSessions[threadID] {
             existing.profileState.updateRoute(route)
             existing.profileState.updateToolsEnabled(toolsEnabled)
+            existing.profileState.updateHasWorkspace(hasWorkspace)
             liveSessionOrder.removeAll { $0 == threadID }
             liveSessionOrder.append(threadID)
             activeProfileLabel = route.displayLabel
             return existing.session
         }
 
-        let profileState = ThreadProfileState(initialRoute: route, toolsEnabled: toolsEnabled)
+        let profileState = ThreadProfileState(initialRoute: route, toolsEnabled: toolsEnabled, hasWorkspace: hasWorkspace)
         let profile = AgentDynamicProfile(state: profileState) { [weak self] event in
             Task { @MainActor [weak self] in
                 guard let self else { return }

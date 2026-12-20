@@ -101,6 +101,19 @@ nonisolated enum AgentToolRegistry {
         ]
     }
 
+    /// Compact 6-tool set for general non-coding chats (when no workspace folder is attached),
+    /// saving ~1,600+ schema tokens per turn while preserving deterministic alphabetical KV-cache order.
+    static var generalTools: [any FoundationModels.Tool] {
+        [
+            CalculateTool(),
+            FetchWebpageTool(),
+            GetCurrentDateTimeTool(),
+            OpenURLTool(),
+            SearchConversationsTool(),
+            SearchWebTool(),
+        ]
+    }
+
     /// Read-only isolated toolset for parallel subagents (strictly depth 1 — cannot spawn nested subagents).
     static var readOnlySubagentTools: [any FoundationModels.Tool] {
         [
@@ -923,7 +936,7 @@ nonisolated struct SearchConversationsTool: FoundationModels.Tool {
 
 nonisolated struct RepoMapTool: FoundationModels.Tool {
     let name = "repo_map"
-    let description = "Returns a compact directory tree and top-level symbol outline (structs, classes, functions) for a folder or file. Use first to orient yourself in a codebase with minimal tokens."
+    let description = "Directory tree + top-level symbols for a folder/file. Use for structural overview; prefer rank_context for task-specific file discovery."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -957,7 +970,7 @@ nonisolated struct RepoMapTool: FoundationModels.Tool {
 
 nonisolated struct FindFilesTool: FoundationModels.Tool {
     let name = "find_files"
-    let description = "Finds files by name or glob pattern (e.g. '*.kt', '*Payment*', '**/*.swift') across the workspace, respecting .gitignore and skipping build/vendor folders. Faster and more complete than repo_map on large repositories."
+    let description = "Fast glob/name file finder (respects .gitignore). Use when you know a filename pattern."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -990,7 +1003,7 @@ nonisolated struct FindFilesTool: FoundationModels.Tool {
 
 nonisolated struct ReadFileTool: FoundationModels.Tool {
     let name = "read_file"
-    let description = "Reads a line range of a local file with line numbers (defaults to lines 1-250). Use start_line/end_line to inspect exact sections without wasting tokens."
+    let description = "Reads exact hash-anchored lines (default 1-250). Prefer read_skeleton first on large files (>350 lines)."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -1033,7 +1046,7 @@ nonisolated struct ReadFileTool: FoundationModels.Tool {
 
 nonisolated struct SearchCodeTool: FoundationModels.Tool {
     let name = "search_code"
-    let description = "Searches local files for a text or regex pattern and returns matching file:line snippets (respects .gitignore when ripgrep is installed)."
+    let description = "q-log BM25 ranked ripgrep regex/text search. Use for exact literal/symbol lookups; prefer rank_context for broad tasks."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -1073,7 +1086,7 @@ nonisolated struct SearchCodeTool: FoundationModels.Tool {
 
 nonisolated struct EditFileTool: FoundationModels.Tool {
     let name = "edit_file"
-    let description = "Atomically patches an existing file via search-and-replace (supports exact, trailing-whitespace, and indentation-aligned matching) or creates/overwrites a file when old_text is omitted. Returns a compact unified diff and saves an automatic pre-edit checkpoint backup."
+    let description = "Atomic single-file edit/create with 3-pass indent-safe matching, Histogram diff, checkpoint backup, and instant syntax check."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -1127,7 +1140,7 @@ nonisolated struct EditFileTool: FoundationModels.Tool {
 
 nonisolated struct ApplyPatchTool: FoundationModels.Tool {
     let name = "apply_patch"
-    let description = "Applies a Codex-style multi-file atomic patch (*** Begin Patch / *** Add File: / *** Update File: / *** Delete File: / *** Move to: / @@ / *** End Patch). Validates all hunks in memory with 4-pass fuzzy matching, saves pre-edit checkpoints, rolls back atomically on failure, and runs post-edit syntax diagnostics."
+    let description = "Atomic multi-file Codex patch (*** Begin Patch ... *** End Patch) with rollback & syntax check. For risky changes, prefer verify_in_shadow."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -1156,7 +1169,7 @@ nonisolated struct ApplyPatchTool: FoundationModels.Tool {
 
 nonisolated struct SpawnSubagentTool: FoundationModels.Tool {
     let name = "spawn_subagent"
-    let description = "Spawns an isolated read-only subagent with its own clean context window to research files, trace symbols, or inspect documentation in parallel without polluting the main conversation context. Call multiple spawn_subagent tools in parallel for independent codebase areas."
+    let description = "Spawns a parallel read-only subagent with its own context window for independent codebase/doc research."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -1246,7 +1259,7 @@ private nonisolated struct IsolatedReadOnlySubagentProfile: LanguageModelSession
 
 nonisolated struct RunShellTool: FoundationModels.Tool {
     let name = "run_shell"
-    let description = "Runs a command in a persistent native /bin/zsh session (inherits your real macOS login PATH, Homebrew, JAVA_HOME, ANDROID_HOME, nvm, cargo; keeps cd & env state across calls) with output capping and clean process-tree cancellation."
+    let description = "Runs commands in a persistent /bin/zsh (real login PATH, auto-anchored compiler diagnostics on failure)."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -1292,7 +1305,7 @@ nonisolated struct RunShellTool: FoundationModels.Tool {
 
 nonisolated struct ReadSkeletonTool: FoundationModels.Tool {
     let name = "read_skeleton"
-    let description = "Returns a structural skeleton of a source file: keeps imports, type/class/struct/protocol declarations, and function signatures with exact line numbers while folding long function bodies into `... // folded Lstart-Lend`. Saves 70-90% tokens before reading specific lines."
+    let description = "Folds function bodies into line ranges (70-90% fewer tokens). Use before read_file on large files."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -1321,7 +1334,7 @@ nonisolated struct ReadSkeletonTool: FoundationModels.Tool {
 
 nonisolated struct RelatedFilesTool: FoundationModels.Tool {
     let name = "related_files"
-    let description = "Analyzes git co-change history (last 1,000 first-parent commits, filtering noisy bulk commits >25 files) to reveal files that frequently change together with the target file — catches cross-layer coupling (configs, shaders, tests, API contracts) that static imports miss."
+    let description = "Git co-change coupling for a file (last 1,000 commits) to uncover hidden cross-layer dependencies."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -1357,7 +1370,7 @@ nonisolated struct RelatedFilesTool: FoundationModels.Tool {
 
 nonisolated struct DataflowSliceTool: FoundationModels.Tool {
     let name = "dataflow_slice"
-    let description = "Runs a reaching-definition backward/forward program slice for a variable at a specific file:line, plus 1-hop cross-file callee resolution for project functions called in the causal slice — ideal for root-cause debugging."
+    let description = "Reaching-definition backward/forward variable slice + 1-hop cross-file callees. Use for root-cause bug tracing."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -1405,7 +1418,7 @@ nonisolated struct DataflowSliceTool: FoundationModels.Tool {
 
 nonisolated struct LSPQueryTool: FoundationModels.Tool {
     let name = "lsp_query"
-    let description = "Queries a native on-demand Language Server (sourcekit-lsp for Swift, clangd for C/C++/ObjC, pyright for Python, typescript-language-server for TS/JS) for exact compiler-resolved definitions, references, hover type signatures, document symbols, or incoming/outgoing call hierarchy. Lazily spawned with 180s idle auto-reap."
+    let description = "Compiler-exact LSP query (definition, references, hover, symbols, incoming_calls, outgoing_calls) via sourcekit-lsp/clangd/pyright/tsserver."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -1454,7 +1467,7 @@ nonisolated struct LSPQueryTool: FoundationModels.Tool {
 
 nonisolated struct RankContextTool: FoundationModels.Tool {
     let name = "rank_context"
-    let description = "Hybrid Personalized PageRank (PPR) Context Oracle: fuses static symbol references, git co-change history, and q-log BM25 lexical scores in-memory using Accelerate vDSP power iteration to return the top-K most relevant files for a task (with optional folded skeletons) in 1 single tool call — zero disk index."
+    let description = "Use FIRST on multi-file tasks: Hybrid PPR (symbol graph + git co-change + q-log BM25) returning top-K files + optional skeletons in 1 call."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -1518,7 +1531,7 @@ nonisolated struct RankContextTool: FoundationModels.Tool {
 
 nonisolated struct VerifyInShadowTool: FoundationModels.Tool {
     let name = "verify_in_shadow"
-    let description = "macOS APFS Copy-on-Write superpower: clones the active workspace in O(1) (~0 MB extra disk), applies a Codex-style multi-file patch inside the isolated shadow clone, runs verify_command (e.g. 'swift build', 'swift test', 'pytest', 'npm test'), and atomically promotes ONLY the verified modified files to the real workspace if exit code is 0 (leaving the real tree 100% untouched if verification fails). Set auto_bisect=true on multi-file patches to run Zeller's ddmin delta debugging on failure."
+    let description = "Use before risky edits: clones repo via APFS CoW, applies patch, runs verify_command, and promotes ONLY on exit 0 (set auto_bisect=true for ddmin failure isolation)."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -1581,7 +1594,7 @@ nonisolated struct VerifyInShadowTool: FoundationModels.Tool {
 
 nonisolated struct RaceInShadowTool: FoundationModels.Tool {
     let name = "race_in_shadow"
-    let description = "Parallel APFS Shadow Racing: spawns 2 to 4 competing Codex-style candidate patches in concurrent APFS CoW shadow clones across Apple Silicon cores, runs verify_command in parallel, cooperatively cancels all losing process trees the instant one exits 0, and atomically promotes ONLY the winning patch to the real workspace."
+    let description = "Use when 2-4 distinct fix hypotheses compete: races patches concurrently in APFS CoW shadows, cancels losers on first exit 0, promotes winner."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(
@@ -1657,7 +1670,7 @@ nonisolated struct RaceInShadowTool: FoundationModels.Tool {
 
 nonisolated struct ReadTerminalBufferTool: FoundationModels.Tool {
     let name = "read_terminal_buffer"
-    let description = "Reads the live rolling output and current working directory from the user's built-in ⌘J interactive Glass terminal drawer. Use when the user references an error or output from their interactive terminal."
+    let description = "Reads recent output & cwd from the user's built-in ⌘J integrated terminal."
 
     var parameters: GenerationSchema {
         let root = DynamicGenerationSchema(

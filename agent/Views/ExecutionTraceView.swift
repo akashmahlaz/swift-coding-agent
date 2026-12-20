@@ -135,6 +135,8 @@ struct ThinkingRunView: View {
     @State private var isOpen: Bool = true
     @State private var expandedToolIDs: Set<String> = []
     @State private var revertedToolIDs: [String: String] = [:]
+    @State private var inspectedDiffSnapshot: EditCheckpointStore.CheckpointDiffSnapshot? = nil
+    @State private var inspectedDiffStepID: String? = nil
     @State private var isHovered: Bool = false
 
     private let gutterWidth: CGFloat = 14
@@ -304,6 +306,15 @@ struct ThinkingRunView: View {
                 }
             }
         }
+        .sheet(item: $inspectedDiffSnapshot) { snapshot in
+            DiffInspectorSheet(snapshot: snapshot) { statusMessage in
+                if let stepID = inspectedDiffStepID {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        revertedToolIDs[stepID] = statusMessage
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Reasoning Row (6pt Dot Centered Inside the 14pt Gutter — Zero Negative Offsets)
@@ -452,7 +463,7 @@ struct ThinkingRunView: View {
 
                             if let output = step.outputPreview, !output.isEmpty {
                                 let editPath = extractEditedPath(from: step)
-                                let isBatchTool = (step.toolName == "apply_patch" || step.toolName == "verify_in_shadow")
+                                let isBatchTool = (step.toolName == "apply_patch" || step.toolName == "verify_in_shadow" || step.toolName == "race_in_shadow")
                                 let canRevertBatch = isBatchTool && EditCheckpointStore.hasBatchCheckpoint()
                                 let canRevertSingle = editPath.map { EditCheckpointStore.hasCheckpoint(for: $0) } ?? false
                                 let showDiff = isDiffOutput(output, toolName: step.toolName)
@@ -465,6 +476,27 @@ struct ThinkingRunView: View {
                                             .foregroundStyle(.tertiary)
 
                                         Spacer(minLength: 4)
+
+                                        if canRevertSingle, let path = editPath, revertedToolIDs[step.id] == nil {
+                                            Button {
+                                                if let snap = EditCheckpointStore.diffAgainstCheckpoint(for: path) {
+                                                    inspectedDiffStepID = step.id
+                                                    inspectedDiffSnapshot = snap
+                                                }
+                                            } label: {
+                                                Label("Inspect Diff", systemImage: "doc.text.magnifyingglass")
+                                                    .font(.system(size: 10.5, weight: .medium))
+                                                    .foregroundStyle(.secondary)
+                                                    .padding(.horizontal, 7)
+                                                    .padding(.vertical, 2)
+                                                    .background(
+                                                        Capsule()
+                                                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06))
+                                                    )
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("Open full Histogram diff against pre-edit checkpoint")
+                                        }
 
                                         if let revertStatus = revertedToolIDs[step.id] {
                                             Label(revertStatus, systemImage: "arrow.uturn.backward.circle.fill")
@@ -534,7 +566,7 @@ struct ThinkingRunView: View {
     }
 
     private func isDiffOutput(_ output: String, toolName: String) -> Bool {
-        guard toolName == "edit_file" || toolName == "apply_patch" else { return false }
+        guard toolName == "edit_file" || toolName == "apply_patch" || toolName == "verify_in_shadow" || toolName == "race_in_shadow" else { return false }
         return output.contains("@@ ") || output.contains("\n+") || output.contains("\n-")
     }
 
@@ -769,6 +801,17 @@ struct TelemetryPopoverView: View {
                             Text("Tools").foregroundStyle(.secondary)
                             Text("\(usage.activeToolCount) active").monospacedDigit()
                         }
+                        let ctxSnap = SessionContextTelemetry.shared.latest
+                        if ctxSnap.estimatedContextTokens > 0 {
+                            GridRow {
+                                Text("Context").foregroundStyle(.secondary)
+                                let kVal = String(format: "%.1fk", Double(ctxSnap.estimatedContextTokens) / 1000.0)
+                                let compNote = ctxSnap.compactedTurns > 0
+                                    ? " (\(ctxSnap.compactedTurns) compacted)"
+                                    : (ctxSnap.maskedToolOutputs > 0 ? " (\(ctxSnap.maskedToolOutputs) masked)" : "")
+                                Text("~\(kVal) tok\(compNote)").monospacedDigit()
+                            }
+                        }
                     }
                     .font(.system(size: 11.5, design: .monospaced))
                 }
@@ -786,6 +829,108 @@ struct TelemetryPopoverView: View {
         if let ttfb = net.ttfbMs { bits.append("TTFB \(ttfb)ms") }
         if let total = net.totalMs { bits.append("Total \(formatCompactDuration(ms: total))") }
         return bits
+    }
+}
+
+// MARK: - Native Clickable Histogram Diff & Checkpoint Inspector Sheet
+
+private struct DiffInspectorSheet: View {
+    let snapshot: EditCheckpointStore.CheckpointDiffSnapshot
+    let onReverted: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var revertResult: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "doc.text.magnifyingglass")
+                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(snapshot.fileName)
+                        .font(.system(size: 13.5, weight: .semibold))
+                    Text(snapshot.canonicalPath)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer()
+                HStack(spacing: 6) {
+                    Text("+\(snapshot.addedLines)")
+                        .foregroundStyle(.green)
+                    Text("-\(snapshot.removedLines)")
+                        .foregroundStyle(.red)
+                }
+                .font(.system(size: 11.5, weight: .semibold, design: .monospaced).monospacedDigit())
+
+                if let revertResult {
+                    Label(revertResult, systemImage: "checkmark.circle.fill")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.green)
+                } else {
+                    Button {
+                        let msg = EditCheckpointStore.revertFile(at: snapshot.canonicalPath)
+                        revertResult = msg
+                        onReverted(msg)
+                    } label: {
+                        Label("Revert File", systemImage: "arrow.uturn.backward")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.orange)
+                }
+
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+
+            Divider()
+
+            ScrollView([.vertical, .horizontal]) {
+                VStack(alignment: .leading, spacing: 1) {
+                    ForEach(Array(snapshot.diff.components(separatedBy: .newlines).enumerated()), id: \.offset) { _, line in
+                        Text(line.isEmpty ? " " : line)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(lineColor(line))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 1.5)
+                            .background(lineBackground(line))
+                    }
+                }
+                .textSelection(.enabled)
+                .padding(.vertical, 8)
+            }
+        }
+        .frame(minWidth: 640, minHeight: 420)
+    }
+
+    private func lineColor(_ line: String) -> Color {
+        if line.hasPrefix("+") && !line.hasPrefix("+++") {
+            return colorScheme == .dark ? Color(red: 0.48, green: 0.90, blue: 0.56) : Color(red: 0.08, green: 0.48, blue: 0.18)
+        }
+        if line.hasPrefix("-") && !line.hasPrefix("---") {
+            return colorScheme == .dark ? Color(red: 0.98, green: 0.52, blue: 0.52) : Color(red: 0.72, green: 0.14, blue: 0.14)
+        }
+        if line.hasPrefix("@@") { return .accentColor }
+        return .secondary
+    }
+
+    private func lineBackground(_ line: String) -> Color {
+        if line.hasPrefix("+") && !line.hasPrefix("+++") {
+            return Color.green.opacity(colorScheme == .dark ? 0.14 : 0.10)
+        }
+        if line.hasPrefix("-") && !line.hasPrefix("---") {
+            return Color.red.opacity(colorScheme == .dark ? 0.14 : 0.10)
+        }
+        if line.hasPrefix("@@") {
+            return Color.accentColor.opacity(colorScheme == .dark ? 0.12 : 0.08)
+        }
+        return .clear
     }
 }
 

@@ -254,13 +254,21 @@ nonisolated enum EditCheckpointStore {
         let digest = SHA256.hash(data: Data(workspaceRoot.utf8))
         let wsHash = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
 
-        let dir = appSupport
+        let primaryDir = appSupport
+            .appendingPathComponent("akash.agent/checkpoints", isDirectory: true)
+            .appendingPathComponent(wsHash, isDirectory: true)
+        let fallbackDir = fm.temporaryDirectory
             .appendingPathComponent("akash.agent/checkpoints", isDirectory: true)
             .appendingPathComponent(wsHash, isDirectory: true)
 
-        if !fm.fileExists(atPath: dir.path) {
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
+        let dir: URL = {
+            if (try? fm.createDirectory(at: primaryDir, withIntermediateDirectories: true)) != nil,
+               fm.isWritableFile(atPath: primaryDir.path) {
+                return primaryDir
+            }
+            try? fm.createDirectory(at: fallbackDir, withIntermediateDirectories: true)
+            return fallbackDir
+        }()
 
         let stamp = Int(Date().timeIntervalSince1970 * 1000)
         let safeName = fileURL.lastPathComponent.replacingOccurrences(of: "/", with: "_")
@@ -314,6 +322,40 @@ nonisolated enum EditCheckpointStore {
             stack.append(entries)
             if stack.count > 25 { stack.removeFirst(stack.count - 25) }
         }
+    }
+
+    struct CheckpointDiffSnapshot: Sendable, Identifiable {
+        let id = UUID()
+        let fileName: String
+        let canonicalPath: String
+        let diff: String
+        let addedLines: Int
+        let removedLines: Int
+    }
+
+    /// Computes a live full Histogram diff between the saved pre-edit checkpoint and the current file on disk.
+    static func diffAgainstCheckpoint(for rawPath: String) -> CheckpointDiffSnapshot? {
+        let url = WorkspaceContextBridge.shared.resolveURL(for: rawPath)
+        guard let backup = latestBackupLock.withLock({ $0[url.path] }),
+              let origData = try? Data(contentsOf: backup),
+              let origText = String(data: origData, encoding: .utf8) else {
+            return nil
+        }
+        let currentText = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        let diff = HistogramDiffEngine.unifiedDiff(original: origText, updated: currentText, contextLines: 3, maxLines: 400)
+        var added = 0
+        var removed = 0
+        for line in diff.components(separatedBy: .newlines) {
+            if line.hasPrefix("+") && !line.hasPrefix("+++") { added += 1 }
+            else if line.hasPrefix("-") && !line.hasPrefix("---") { removed += 1 }
+        }
+        return CheckpointDiffSnapshot(
+            fileName: url.lastPathComponent,
+            canonicalPath: url.path,
+            diff: diff,
+            addedLines: added,
+            removedLines: removed
+        )
     }
 
     static func hasBatchCheckpoint() -> Bool {
@@ -792,7 +834,8 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
         }
 
         if actualEnd < totalLines {
-            out.append("[Showing lines \(requestedStart)-\(actualEnd) of \(totalLines). Pass start_line/end_line for more.]")
+            let jitTip = totalLines > 350 ? " Tip: use read_skeleton for full outline or dataflow_slice for causal lines." : ""
+            out.append("[Showing lines \(requestedStart)-\(actualEnd) of \(totalLines). Pass start_line/end_line for more.\(jitTip)]")
         }
         return out.joined(separator: "\n")
     }
@@ -871,7 +914,7 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
         }
         var formatted = QLogBM25Ranker.rankSearchHits(relativeLines, query: query, limit: limit)
         if rawLines.count > limit {
-            formatted.append("[Showing top \(limit) q-log BM25 ranked of \(rawLines.count) matches. Narrow query or path.]")
+            formatted.append("[Showing top \(limit) q-log BM25 ranked of \(rawLines.count) matches. Narrow query/path or use rank_context for graph-ranked files.]")
         }
         return formatted.joined(separator: "\n")
     }
@@ -1403,6 +1446,9 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
             let diagBlock = diagnostics.joined(separator: "\n")
             out += "\n\n" + diagBlock
             if diagBlock.contains("syntax error") {
+                if ops.count >= 2 {
+                    out += "\nTip: use verify_in_shadow(auto_bisect: true) to isolate the exact failing file without touching the working tree."
+                }
                 if let guardHint = ThrashingCycleDetector.shared.recordFailure(tool: "apply_patch", target: "multi-file-patch", errorText: diagBlock) {
                     out += "\n\n\(guardHint)"
                 }
