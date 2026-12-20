@@ -132,6 +132,7 @@ struct ThinkingRunView: View {
     let showTelemetryFooter: Bool
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(AgentRuntime.self) private var runtime: AgentRuntime?
     @State private var isOpen: Bool = true
     @State private var expandedToolIDs: Set<String> = []
     @State private var revertedToolIDs: [String: String] = [:]
@@ -425,6 +426,24 @@ struct ThinkingRunView: View {
 
                         Spacer(minLength: 4)
 
+                        if let shellCmd = extractShellCommand(from: step), let runtime {
+                            Button {
+                                runtime.requestRunInTerminal(shellCmd)
+                            } label: {
+                                Label("⌘J", systemImage: "terminal")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(
+                                        Capsule()
+                                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .help("Run this command in the integrated ⌘J terminal")
+                        }
+
                         if hasInspectableData {
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 9, weight: .semibold))
@@ -447,10 +466,30 @@ struct ThinkingRunView: View {
                         VStack(alignment: .leading, spacing: 6) {
                             if let detail = step.detail, !detail.isEmpty, detail != "{}" {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("INPUT")
-                                        .font(.system(size: 9.5, weight: .semibold))
-                                        .tracking(0.5)
-                                        .foregroundStyle(.tertiary)
+                                    HStack(spacing: 8) {
+                                        Text("INPUT")
+                                            .font(.system(size: 9.5, weight: .semibold))
+                                            .tracking(0.5)
+                                            .foregroundStyle(.tertiary)
+                                        Spacer(minLength: 4)
+                                        if let shellCmd = extractShellCommand(from: step), let runtime {
+                                            Button {
+                                                runtime.requestRunInTerminal(shellCmd)
+                                            } label: {
+                                                Label("Run in ⌘J", systemImage: "terminal")
+                                                    .font(.system(size: 10.5, weight: .medium))
+                                                    .foregroundStyle(.secondary)
+                                                    .padding(.horizontal, 7)
+                                                    .padding(.vertical, 2)
+                                                    .background(
+                                                        Capsule()
+                                                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06))
+                                                    )
+                                            }
+                                            .buttonStyle(.plain)
+                                            .help("Send and execute in the integrated ⌘J terminal")
+                                        }
+                                    }
                                     Text(detail)
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundStyle(.secondary)
@@ -477,9 +516,14 @@ struct ThinkingRunView: View {
 
                                         if canRevertSingle, let path = editPath, revertedToolIDs[step.id] == nil {
                                             Button {
-                                                if let snap = EditCheckpointStore.diffAgainstCheckpoint(for: path) {
-                                                    inspectedDiffStepID = step.id
-                                                    inspectedDiffSnapshot = snap
+                                                Task {
+                                                    let snap = await CodingWorkspaceEngine.runOffCooperativePool {
+                                                        EditCheckpointStore.diffAgainstCheckpoint(for: path)
+                                                    }
+                                                    if let snap {
+                                                        inspectedDiffStepID = step.id
+                                                        inspectedDiffSnapshot = snap
+                                                    }
                                                 }
                                             } label: {
                                                 Label("Inspect Diff", systemImage: "doc.text.magnifyingglass")
@@ -493,7 +537,7 @@ struct ThinkingRunView: View {
                                                     )
                                             }
                                             .buttonStyle(.plain)
-                                            .help("Open full Histogram diff against pre-edit checkpoint")
+                                            .help("Open full per-hunk Histogram diff against pre-edit checkpoint")
                                         }
 
                                         if let revertStatus = revertedToolIDs[step.id] {
@@ -503,9 +547,13 @@ struct ThinkingRunView: View {
                                                 .lineLimit(1)
                                         } else if canRevertBatch {
                                             Button {
-                                                let result = EditCheckpointStore.revertLastBatch()
-                                                withAnimation(.snappy(duration: 0.18)) {
-                                                    revertedToolIDs[step.id] = result
+                                                Task {
+                                                    let result = await CodingWorkspaceEngine.runOffCooperativePool {
+                                                        EditCheckpointStore.revertLastBatch()
+                                                    }
+                                                    withAnimation(.snappy(duration: 0.18)) {
+                                                        revertedToolIDs[step.id] = result
+                                                    }
                                                 }
                                             } label: {
                                                 Label("Revert All", systemImage: "arrow.uturn.backward")
@@ -522,9 +570,13 @@ struct ThinkingRunView: View {
                                             .help("Restore all files modified by this multi-file patch")
                                         } else if canRevertSingle, let path = editPath {
                                             Button {
-                                                let result = EditCheckpointStore.revertFile(at: path)
-                                                withAnimation(.snappy(duration: 0.18)) {
-                                                    revertedToolIDs[step.id] = result
+                                                Task {
+                                                    let result = await CodingWorkspaceEngine.runOffCooperativePool {
+                                                        EditCheckpointStore.revertFile(at: path)
+                                                    }
+                                                    withAnimation(.snappy(duration: 0.18)) {
+                                                        revertedToolIDs[step.id] = result
+                                                    }
                                                 }
                                             } label: {
                                                 Label("Revert", systemImage: "arrow.uturn.backward")
@@ -566,6 +618,18 @@ struct ThinkingRunView: View {
     private func isDiffOutput(_ output: String, toolName: String) -> Bool {
         guard toolName == "edit_file" || toolName == "apply_patch" || toolName == "verify_in_shadow" || toolName == "race_in_shadow" else { return false }
         return output.contains("@@ ") || output.contains("\n+") || output.contains("\n-")
+    }
+
+    private func extractShellCommand(from step: TraceStep) -> String? {
+        guard step.toolName == "run_shell" || step.toolName == "start_process" else { return nil }
+        guard let detail = step.detail, !detail.isEmpty,
+              let data = detail.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let cmd = obj["command"] as? String else {
+            return nil
+        }
+        let trimmed = cmd.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private func extractEditedPath(from step: TraceStep) -> String? {
@@ -865,9 +929,13 @@ struct TurnChangedFilesBar: View {
                             .foregroundStyle(.green)
                     } else if canRewindTurn, let turnID {
                         Button {
-                            let msg = EditCheckpointStore.revertTurn(turnID: turnID)
-                            withAnimation(.snappy(duration: 0.18)) {
-                                rewindStatus = msg
+                            Task {
+                                let msg = await CodingWorkspaceEngine.runOffCooperativePool {
+                                    EditCheckpointStore.revertTurn(turnID: turnID)
+                                }
+                                withAnimation(.snappy(duration: 0.18)) {
+                                    rewindStatus = msg
+                                }
                             }
                         } label: {
                             Label("Rewind Turn", systemImage: "arrow.uturn.backward")
@@ -890,8 +958,13 @@ struct TurnChangedFilesBar: View {
                         ForEach(editedFiles, id: \.self) { path in
                             let fileName = (path as NSString).lastPathComponent
                             Button {
-                                if let snap = EditCheckpointStore.diffTurnFile(turnID: turnID, path: path) {
-                                    inspectedSnapshot = snap
+                                Task {
+                                    let snap = await CodingWorkspaceEngine.runOffCooperativePool {
+                                        EditCheckpointStore.diffTurnFile(turnID: turnID, path: path)
+                                    }
+                                    if let snap {
+                                        inspectedSnapshot = snap
+                                    }
                                 }
                             } label: {
                                 HStack(spacing: 4) {
@@ -915,7 +988,7 @@ struct TurnChangedFilesBar: View {
                                 )
                             }
                             .buttonStyle(.plain)
-                            .help("Inspect Histogram diff for \(path)")
+                            .help("Inspect per-hunk Histogram diff for \(path)")
                         }
                     }
                 }
@@ -931,7 +1004,11 @@ struct TurnChangedFilesBar: View {
                     .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.06), lineWidth: 0.5)
             )
             .sheet(item: $inspectedSnapshot) { snapshot in
-                DiffInspectorSheet(snapshot: snapshot) { statusMsg in
+                DiffInspectorSheet(
+                    snapshot: snapshot,
+                    turnID: turnID,
+                    siblingFiles: editedFiles
+                ) { statusMsg in
                     withAnimation(.snappy(duration: 0.18)) {
                         rewindStatus = statusMsg
                     }
@@ -941,55 +1018,80 @@ struct TurnChangedFilesBar: View {
     }
 }
 
-// MARK: - Native Clickable Histogram Diff & Checkpoint Inspector Sheet
+// MARK: - Native Per-Hunk Diff & Review Drawer (Unified / Split + Per-Hunk Revert)
 
 struct DiffInspectorSheet: View {
-    let snapshot: EditCheckpointStore.CheckpointDiffSnapshot
+    enum ViewMode: String, CaseIterable {
+        case unified = "Unified"
+        case split = "Split"
+    }
+
+    let turnID: UUID?
+    let siblingFiles: [String]
     let onReverted: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
-    @State private var revertResult: String? = nil
+    @State private var activeSnapshot: EditCheckpointStore.CheckpointDiffSnapshot
+    @State private var viewMode: ViewMode = .unified
+    @State private var statusBanner: String? = nil
+    @State private var isWorking: Bool = false
+
+    init(
+        snapshot: EditCheckpointStore.CheckpointDiffSnapshot,
+        turnID: UUID? = nil,
+        siblingFiles: [String] = [],
+        onReverted: @escaping (String) -> Void
+    ) {
+        self._activeSnapshot = State(initialValue: snapshot)
+        self.turnID = turnID
+        self.siblingFiles = siblingFiles
+        self.onReverted = onReverted
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            // Top bar: file identity, +/- counts, Unified/Split switcher, Revert File, Done
             HStack(spacing: 10) {
                 Image(systemName: "doc.text.magnifyingglass")
                     .foregroundStyle(.secondary)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(snapshot.fileName)
+                    Text(activeSnapshot.fileName)
                         .font(.system(size: 13.5, weight: .semibold))
-                    Text(snapshot.canonicalPath)
+                    Text(activeSnapshot.canonicalPath)
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
                 Spacer()
+
+                Picker("", selection: $viewMode) {
+                    ForEach(ViewMode.allCases, id: \.self) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 132)
+
                 HStack(spacing: 6) {
-                    Text("+\(snapshot.addedLines)")
+                    Text("+\(activeSnapshot.addedLines)")
                         .foregroundStyle(.green)
-                    Text("-\(snapshot.removedLines)")
+                    Text("-\(activeSnapshot.removedLines)")
                         .foregroundStyle(.red)
                 }
                 .font(.system(size: 11.5, weight: .semibold, design: .monospaced).monospacedDigit())
 
-                if let revertResult {
-                    Label(revertResult, systemImage: "checkmark.circle.fill")
+                Button {
+                    revertWholeFile()
+                } label: {
+                    Label("Revert File", systemImage: "arrow.uturn.backward")
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.green)
-                } else {
-                    Button {
-                        let msg = EditCheckpointStore.revertFile(at: snapshot.canonicalPath)
-                        revertResult = msg
-                        onReverted(msg)
-                    } label: {
-                        Label("Revert File", systemImage: "arrow.uturn.backward")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .tint(.orange)
                 }
+                .buttonStyle(.bordered)
+                .tint(.orange)
+                .disabled(isWorking)
 
                 Button("Done") { dismiss() }
                     .keyboardShortcut(.cancelAction)
@@ -997,49 +1099,308 @@ struct DiffInspectorSheet: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
 
+            // Multi-file switcher strip when reviewing a multi-file turn
+            if siblingFiles.count > 1 {
+                Divider().opacity(0.6)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(siblingFiles, id: \.self) { path in
+                            let isSelected = (path == activeSnapshot.canonicalPath)
+                            Button {
+                                switchToFile(path)
+                            } label: {
+                                Text((path as NSString).lastPathComponent)
+                                    .font(.system(size: 11, weight: isSelected ? .semibold : .regular, design: .monospaced))
+                                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(isSelected ? Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.14) : Color.primary.opacity(0.04))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                }
+            }
+
+            if let statusBanner {
+                Divider().opacity(0.6)
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text(statusBanner)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .background(Color.green.opacity(colorScheme == .dark ? 0.10 : 0.07))
+            }
+
             Divider()
 
-            ScrollView([.vertical, .horizontal]) {
-                VStack(alignment: .leading, spacing: 1) {
-                    ForEach(Array(snapshot.diff.components(separatedBy: .newlines).enumerated()), id: \.offset) { _, line in
-                        Text(line.isEmpty ? " " : line)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(lineColor(line))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 1.5)
-                            .background(lineBackground(line))
-                    }
+            if activeSnapshot.hunks.isEmpty {
+                VStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle")
+                        .font(.system(size: 24))
+                        .foregroundStyle(.secondary)
+                    Text("No differences remaining for \(activeSnapshot.fileName).")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.secondary)
                 }
-                .textSelection(.enabled)
-                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView(.vertical) {
+                    LazyVStack(alignment: .leading, spacing: 12) {
+                        ForEach(activeSnapshot.hunks) { hunk in
+                            hunkCard(hunk)
+                        }
+                    }
+                    .padding(14)
+                }
             }
         }
-        .frame(minWidth: 640, minHeight: 420)
+        .frame(minWidth: 740, minHeight: 480)
     }
 
-    private func lineColor(_ line: String) -> Color {
-        if line.hasPrefix("+") && !line.hasPrefix("+++") {
+    // MARK: - Per-Hunk Card
+
+    private func hunkCard(_ hunk: EditCheckpointStore.DiffHunk) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(hunk.header)
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Color.accentColor)
+                    .lineLimit(1)
+                Spacer()
+                HStack(spacing: 5) {
+                    if hunk.addedCount > 0 {
+                        Text("+\(hunk.addedCount)").foregroundStyle(.green)
+                    }
+                    if hunk.removedCount > 0 {
+                        Text("-\(hunk.removedCount)").foregroundStyle(.red)
+                    }
+                }
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced).monospacedDigit())
+
+                Button {
+                    revertSingleHunk(hunk)
+                } label: {
+                    Label("Revert Hunk", systemImage: "arrow.uturn.backward")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule()
+                                .fill(Color.orange.opacity(colorScheme == .dark ? 0.16 : 0.12))
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(isWorking)
+                .help("Atomically revert only this hunk back to its pre-edit lines")
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.accentColor.opacity(colorScheme == .dark ? 0.10 : 0.06))
+
+            Divider().opacity(0.5)
+
+            if viewMode == .unified {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(hunk.lines) { line in
+                            unifiedLineRow(line)
+                        }
+                    }
+                    .textSelection(.enabled)
+                }
+            } else {
+                splitHunkView(hunk)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.09), lineWidth: 0.75)
+        )
+    }
+
+    private func unifiedLineRow(_ line: EditCheckpointStore.DiffHunkLine) -> some View {
+        HStack(spacing: 0) {
+            Text(line.oldLineNumber.map(String.init) ?? "")
+                .frame(width: 40, alignment: .trailing)
+                .foregroundStyle(.tertiary)
+                .padding(.trailing, 6)
+            Text(line.newLineNumber.map(String.init) ?? "")
+                .frame(width: 40, alignment: .trailing)
+                .foregroundStyle(.tertiary)
+                .padding(.trailing, 8)
+            Text(prefixSymbol(for: line.kind))
+                .frame(width: 14, alignment: .center)
+                .foregroundStyle(kindColor(line.kind))
+            Text(line.text.isEmpty ? " " : line.text)
+                .foregroundStyle(kindColor(line.kind))
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .font(.system(size: 11.5, design: .monospaced).monospacedDigit())
+        .padding(.horizontal, 8)
+        .padding(.vertical, 1.5)
+        .background(kindBackground(line.kind))
+    }
+
+    private func splitHunkView(_ hunk: EditCheckpointStore.DiffHunk) -> some View {
+        let pairs = buildSplitPairs(from: hunk.lines)
+        return LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(pairs.enumerated()), id: \.offset) { _, pair in
+                HStack(spacing: 0) {
+                    splitCell(pair.left, isRight: false)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Rectangle()
+                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.08))
+                        .frame(width: 1)
+                    splitCell(pair.right, isRight: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+        }
+        .textSelection(.enabled)
+    }
+
+    private func splitCell(_ line: EditCheckpointStore.DiffHunkLine?, isRight: Bool) -> some View {
+        HStack(spacing: 0) {
+            let num = isRight ? line?.newLineNumber : line?.oldLineNumber
+            Text(num.map(String.init) ?? "")
+                .frame(width: 36, alignment: .trailing)
+                .foregroundStyle(.tertiary)
+                .padding(.trailing, 6)
+            Text(line?.text ?? " ")
+                .foregroundStyle(line.map { kindColor($0.kind) } ?? .clear)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .font(.system(size: 11, design: .monospaced).monospacedDigit())
+        .padding(.horizontal, 6)
+        .padding(.vertical, 1.5)
+        .background(line.map { kindBackground($0.kind) } ?? Color.primary.opacity(colorScheme == .dark ? 0.025 : 0.015))
+    }
+
+    private func buildSplitPairs(from lines: [EditCheckpointStore.DiffHunkLine]) -> [(left: EditCheckpointStore.DiffHunkLine?, right: EditCheckpointStore.DiffHunkLine?)] {
+        var pairs: [(EditCheckpointStore.DiffHunkLine?, EditCheckpointStore.DiffHunkLine?)] = []
+        var i = 0
+        while i < lines.count {
+            let current = lines[i]
+            if current.kind == .context {
+                pairs.append((current, current))
+                i += 1
+            } else {
+                var removed: [EditCheckpointStore.DiffHunkLine] = []
+                var added: [EditCheckpointStore.DiffHunkLine] = []
+                while i < lines.count && lines[i].kind != .context {
+                    if lines[i].kind == .removed { removed.append(lines[i]) }
+                    else { added.append(lines[i]) }
+                    i += 1
+                }
+                let count = max(removed.count, added.count)
+                for k in 0..<count {
+                    pairs.append((k < removed.count ? removed[k] : nil, k < added.count ? added[k] : nil))
+                }
+            }
+        }
+        return pairs
+    }
+
+    // MARK: - Off-MainActor Actions
+
+    private func switchToFile(_ path: String) {
+        let tid = turnID
+        isWorking = true
+        Task {
+            let snap = await CodingWorkspaceEngine.runOffCooperativePool {
+                EditCheckpointStore.diffTurnFile(turnID: tid, path: path)
+            }
+            if let snap {
+                activeSnapshot = snap
+                statusBanner = nil
+            }
+            isWorking = false
+        }
+    }
+
+    private func revertSingleHunk(_ hunk: EditCheckpointStore.DiffHunk) {
+        let path = activeSnapshot.canonicalPath
+        let tid = turnID
+        isWorking = true
+        Task {
+            let msg = await CodingWorkspaceEngine.runOffCooperativePool {
+                EditCheckpointStore.revertHunk(at: path, hunk: hunk)
+            }
+            let refreshed = await CodingWorkspaceEngine.runOffCooperativePool {
+                EditCheckpointStore.diffTurnFile(turnID: tid, path: path)
+            }
+            if let refreshed {
+                activeSnapshot = refreshed
+            }
+            statusBanner = msg
+            onReverted(msg)
+            isWorking = false
+        }
+    }
+
+    private func revertWholeFile() {
+        let path = activeSnapshot.canonicalPath
+        let tid = turnID
+        isWorking = true
+        Task {
+            let msg = await CodingWorkspaceEngine.runOffCooperativePool {
+                EditCheckpointStore.revertFile(at: path)
+            }
+            let refreshed = await CodingWorkspaceEngine.runOffCooperativePool {
+                EditCheckpointStore.diffTurnFile(turnID: tid, path: path)
+            }
+            if let refreshed {
+                activeSnapshot = refreshed
+            }
+            statusBanner = msg
+            onReverted(msg)
+            isWorking = false
+        }
+    }
+
+    private func prefixSymbol(for kind: EditCheckpointStore.DiffLineKind) -> String {
+        switch kind {
+        case .added: return "+"
+        case .removed: return "-"
+        case .context: return " "
+        }
+    }
+
+    private func kindColor(_ kind: EditCheckpointStore.DiffLineKind) -> Color {
+        switch kind {
+        case .added:
             return colorScheme == .dark ? Color(red: 0.48, green: 0.90, blue: 0.56) : Color(red: 0.08, green: 0.48, blue: 0.18)
-        }
-        if line.hasPrefix("-") && !line.hasPrefix("---") {
+        case .removed:
             return colorScheme == .dark ? Color(red: 0.98, green: 0.52, blue: 0.52) : Color(red: 0.72, green: 0.14, blue: 0.14)
+        case .context:
+            return .secondary
         }
-        if line.hasPrefix("@@") { return .accentColor }
-        return .secondary
     }
 
-    private func lineBackground(_ line: String) -> Color {
-        if line.hasPrefix("+") && !line.hasPrefix("+++") {
+    private func kindBackground(_ kind: EditCheckpointStore.DiffLineKind) -> Color {
+        switch kind {
+        case .added:
             return Color.green.opacity(colorScheme == .dark ? 0.14 : 0.10)
-        }
-        if line.hasPrefix("-") && !line.hasPrefix("---") {
+        case .removed:
             return Color.red.opacity(colorScheme == .dark ? 0.14 : 0.10)
+        case .context:
+            return .clear
         }
-        if line.hasPrefix("@@") {
-            return Color.accentColor.opacity(colorScheme == .dark ? 0.12 : 0.08)
-        }
-        return .clear
     }
 }
 

@@ -373,6 +373,24 @@ struct FloatingCommandDock: View {
                 Label("Attach Image…", systemImage: "photo.badge.plus")
             }
 
+            if ScreenCaptureService.shared.isAvailable {
+                Divider()
+
+                Button {
+                    attachBounceCount += 1
+                    captureScreen(style: .window)
+                } label: {
+                    Label("Capture Window…", systemImage: "macwindow")
+                }
+
+                Button {
+                    attachBounceCount += 1
+                    captureScreen(style: .display)
+                } label: {
+                    Label("Capture Display…", systemImage: "display")
+                }
+            }
+
             Divider()
 
             Button {
@@ -438,6 +456,21 @@ struct FloatingCommandDock: View {
            let draft = ImageAttachmentCodec.makeDraftAttachment(from: first, filename: "Clipboard Image.jpg") {
             withAnimation(.snappy(duration: 0.22)) {
                 attachments.append(draft)
+            }
+        }
+    }
+
+    private func captureScreen(style: ScreenCaptureService.CaptureStyle) {
+        Task { @MainActor in
+            do {
+                let draft = try await ScreenCaptureService.shared.captureAttachment(style: style)
+                withAnimation(.snappy(duration: 0.22)) {
+                    attachments.append(draft)
+                }
+            } catch ScreenCaptureService.CaptureError.cancelled {
+                // User dismissed system picker — no error banner needed.
+            } catch {
+                runtime.lastErrorMessage = error.localizedDescription
             }
         }
     }

@@ -364,6 +364,16 @@ struct ContentView: View {
                 isTerminalOpen.toggle()
             }
         }
+        .onChange(of: runtime.pendingTerminalCommandCount) { _, _ in
+            guard let cmd = runtime.pendingTerminalCommand, !cmd.isEmpty else { return }
+            runtime.pendingTerminalCommand = nil
+            let cwd = activeThread?.resolvedWorkspaceURL?.path
+            withTransaction(Transaction(animation: nil)) {
+                isTerminalOpen = true
+            }
+            terminalStore.ensureStarted(in: cwd)
+            terminalStore.activeSession.write(cmd + "\r")
+        }
         .onContinueUserActivity(CSSearchableItemActionType) { userActivity in
             handleSpotlightItemContinuation(userActivity)
         }

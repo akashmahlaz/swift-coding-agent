@@ -54,6 +54,8 @@ final class AgentRuntime {
     var pendingNewThreadRequestCount: Int = 0
     var pendingExportRequestCount: Int = 0
     var pendingToggleTerminalCount: Int = 0
+    var pendingTerminalCommand: String? = nil
+    var pendingTerminalCommandCount: Int = 0
 
     private struct LiveThreadSession {
         let session: LanguageModelSession
@@ -121,6 +123,14 @@ final class AgentRuntime {
 
     func requestToggleTerminal() {
         pendingToggleTerminalCount += 1
+    }
+
+    /// Hands a shell command from an agent tool step straight into the integrated `⌘J` PTY terminal.
+    func requestRunInTerminal(_ command: String) {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pendingTerminalCommand = trimmed
+        pendingTerminalCommandCount += 1
     }
 
     /// Checks the app's own code signature for `com.apple.developer.private-cloud-compute`

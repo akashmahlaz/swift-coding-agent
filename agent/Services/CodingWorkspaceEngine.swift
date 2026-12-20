@@ -463,6 +463,33 @@ nonisolated enum EditCheckpointStore {
         }
     }
 
+    enum DiffLineKind: Sendable, Equatable {
+        case context
+        case added
+        case removed
+    }
+
+    struct DiffHunkLine: Sendable, Identifiable, Equatable {
+        let id: Int
+        let kind: DiffLineKind
+        let oldLineNumber: Int?
+        let newLineNumber: Int?
+        let text: String
+    }
+
+    struct DiffHunk: Sendable, Identifiable, Equatable {
+        let id: Int
+        let header: String
+        let oldStart: Int
+        let oldCount: Int
+        let newStart: Int
+        let newCount: Int
+        let lines: [DiffHunkLine]
+
+        var addedCount: Int { lines.filter { $0.kind == .added }.count }
+        var removedCount: Int { lines.filter { $0.kind == .removed }.count }
+    }
+
     struct CheckpointDiffSnapshot: Sendable, Identifiable {
         let id = UUID()
         let fileName: String
@@ -470,6 +497,203 @@ nonisolated enum EditCheckpointStore {
         let diff: String
         let addedLines: Int
         let removedLines: Int
+        let hunks: [DiffHunk]
+
+        init(
+            fileName: String,
+            canonicalPath: String,
+            diff: String,
+            addedLines: Int,
+            removedLines: Int,
+            hunks: [DiffHunk]? = nil
+        ) {
+            self.fileName = fileName
+            self.canonicalPath = canonicalPath
+            self.diff = diff
+            self.addedLines = addedLines
+            self.removedLines = removedLines
+            self.hunks = hunks ?? EditCheckpointStore.parseHunks(from: diff)
+        }
+    }
+
+    /// Parses a unified diff string (`@@ -oldStart,oldCount +newStart,newCount @@`) into structured
+    /// hunks with exact old/new line numbers for both unified and split review UI and per-hunk revert.
+    static func parseHunks(from unifiedDiff: String) -> [DiffHunk] {
+        let rawLines = unifiedDiff.components(separatedBy: .newlines)
+        var hunks: [DiffHunk] = []
+        var currentHeader: String? = nil
+        var oldStart = 1
+        var oldCount = 0
+        var newStart = 1
+        var newCount = 0
+        var oldCursor = 1
+        var newCursor = 1
+        var currentLines: [DiffHunkLine] = []
+        var lineSeq = 0
+
+        func flushHunk() {
+            guard let header = currentHeader, !currentLines.isEmpty else { return }
+            hunks.append(DiffHunk(
+                id: hunks.count,
+                header: header,
+                oldStart: oldStart,
+                oldCount: oldCount,
+                newStart: newStart,
+                newCount: newCount,
+                lines: currentLines
+            ))
+            currentHeader = nil
+            currentLines = []
+        }
+
+        for raw in rawLines {
+            if raw.hasPrefix("@@ ") {
+                flushHunk()
+                currentHeader = raw
+                let parsed = parseHunkHeader(raw)
+                oldStart = parsed.oldStart
+                oldCount = parsed.oldCount
+                newStart = parsed.newStart
+                newCount = parsed.newCount
+                oldCursor = oldStart
+                newCursor = newStart
+                continue
+            }
+            guard currentHeader != nil else { continue }
+            if raw.hasPrefix("+++") || raw.hasPrefix("---") { continue }
+            if raw.hasPrefix("…") { break }
+
+            if raw.hasPrefix("+") {
+                lineSeq += 1
+                currentLines.append(DiffHunkLine(
+                    id: lineSeq,
+                    kind: .added,
+                    oldLineNumber: nil,
+                    newLineNumber: newCursor,
+                    text: String(raw.dropFirst())
+                ))
+                newCursor += 1
+            } else if raw.hasPrefix("-") {
+                lineSeq += 1
+                currentLines.append(DiffHunkLine(
+                    id: lineSeq,
+                    kind: .removed,
+                    oldLineNumber: oldCursor,
+                    newLineNumber: nil,
+                    text: String(raw.dropFirst())
+                ))
+                oldCursor += 1
+            } else if raw.hasPrefix(" ") {
+                lineSeq += 1
+                currentLines.append(DiffHunkLine(
+                    id: lineSeq,
+                    kind: .context,
+                    oldLineNumber: oldCursor,
+                    newLineNumber: newCursor,
+                    text: String(raw.dropFirst())
+                ))
+                oldCursor += 1
+                newCursor += 1
+            }
+        }
+        flushHunk()
+        return hunks
+    }
+
+    private static func parseHunkHeader(_ header: String) -> (oldStart: Int, oldCount: Int, newStart: Int, newCount: Int) {
+        // Format: @@ -12,5 +12,7 @@ optional context
+        var oStart = 1, oCount = 1, nStart = 1, nCount = 1
+        let tokens = header.split(separator: " ")
+        for tok in tokens {
+            if tok.hasPrefix("-") && tok.count > 1 {
+                let parts = tok.dropFirst().split(separator: ",")
+                oStart = Int(parts[0]) ?? 1
+                oCount = parts.count > 1 ? (Int(parts[1]) ?? 1) : 1
+            } else if tok.hasPrefix("+") && tok.count > 1 {
+                let parts = tok.dropFirst().split(separator: ",")
+                nStart = Int(parts[0]) ?? 1
+                nCount = parts.count > 1 ? (Int(parts[1]) ?? 1) : 1
+            }
+        }
+        return (oStart, oCount, nStart, nCount)
+    }
+
+    /// Atomically reverts a single diff hunk in the file on disk back to its pre-edit lines
+    /// while leaving all other hunks in the file untouched.
+    static func revertHunk(at rawPath: String, hunk: DiffHunk) -> String {
+        let url = WorkspaceContextBridge.shared.resolveURL(for: rawPath)
+        guard let currentData = try? Data(contentsOf: url),
+              let currentText = String(data: currentData, encoding: .utf8) else {
+            return "Could not read \(url.lastPathComponent) to revert hunk."
+        }
+        let usesCRLF = currentText.contains("\r\n")
+        let nl = usesCRLF ? "\r\n" : "\n"
+        var fileLines = currentText.components(separatedBy: nl)
+
+        let expectedCurrent: [String] = hunk.lines.compactMap { line in
+            switch line.kind {
+            case .context, .added: return line.text
+            case .removed: return nil
+            }
+        }
+        let restoredOriginal: [String] = hunk.lines.compactMap { line in
+            switch line.kind {
+            case .context, .removed: return line.text
+            case .added: return nil
+            }
+        }
+
+        if expectedCurrent.isEmpty {
+            let insertAt = max(0, min(fileLines.count, hunk.newStart))
+            fileLines.insert(contentsOf: restoredOriginal, at: insertAt)
+        } else {
+            let approxStart = max(0, min(fileLines.count - expectedCurrent.count, hunk.newStart - 1))
+            guard let matchIdx = locateHunkSlice(in: fileLines, needle: expectedCurrent, near: approxStart) else {
+                return "Hunk no longer matches current file contents (already modified or reverted)."
+            }
+            fileLines.replaceSubrange(matchIdx..<(matchIdx + expectedCurrent.count), with: restoredOriginal)
+        }
+
+        let updated = fileLines.joined(separator: nl)
+        do {
+            try Data(updated.utf8).write(to: url, options: .atomic)
+            HashlineSnapshotStore.shared.invalidate(path: url.path)
+            HybridPPRContextOracle.invalidate(path: url.path)
+            return "Reverted hunk (@@ -\(hunk.oldStart),\(hunk.oldCount) +\(hunk.newStart),\(hunk.newCount) @@)."
+        } catch {
+            return "Hunk revert failed: \(error.localizedDescription)"
+        }
+    }
+
+    private static func locateHunkSlice(in haystack: [String], needle: [String], near approx: Int) -> Int? {
+        let maxStart = haystack.count - needle.count
+        guard maxStart >= 0, !needle.isEmpty else { return nil }
+        let clampedApprox = max(0, min(approx, maxStart))
+
+        func matches(at idx: Int, trimTrailing: Bool) -> Bool {
+            for j in 0..<needle.count {
+                if trimTrailing {
+                    if haystack[idx + j].trimmingTrailingWhitespace() != needle[j].trimmingTrailingWhitespace() {
+                        return false
+                    }
+                } else {
+                    if haystack[idx + j] != needle[j] { return false }
+                }
+            }
+            return true
+        }
+
+        for trimTrailing in [false, true] {
+            if matches(at: clampedApprox, trimTrailing: trimTrailing) { return clampedApprox }
+            let maxDelta = max(clampedApprox, maxStart - clampedApprox)
+            for delta in 1...max(1, maxDelta) {
+                let down = clampedApprox - delta
+                if down >= 0 && matches(at: down, trimTrailing: trimTrailing) { return down }
+                let up = clampedApprox + delta
+                if up <= maxStart && matches(at: up, trimTrailing: trimTrailing) { return up }
+            }
+        }
+        return nil
     }
 
     /// Computes a live full Histogram diff between the saved pre-edit checkpoint and the current file on disk.

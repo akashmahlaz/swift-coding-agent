@@ -100,7 +100,12 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                 )
             }
 
-        let (rawHistory, stats) = Self.extractChatTurnsWithStats(from: request.transcript)
+        let (rawHistory, stats) = Self.extractChatTurnsWithStats(
+            from: request.transcript,
+            kind: config.kind,
+            baseURL: config.baseURL,
+            modelID: config.modelID
+        )
         let history = Self.sanitizeChatTurns(rawHistory)
         SessionContextTelemetry.shared.record(
             estimatedContextTokens: stats.estimatedTokens,
@@ -244,7 +249,48 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         let compactedTurns: Int
     }
 
-    private static func extractChatTurnsWithStats(from transcript: Transcript) -> ([ChatTurn], CompactionStats) {
+    /// Returns a provider-, endpoint-, and model-aware soft token ceiling for Tier-2 deterministic
+    /// compaction so local servers (Ollama/LM Studio/MLX) never hit KV-cache OOM while large cloud
+    /// models keep long coding contexts intact.
+    static func softTokenCeiling(for kind: ProviderKind, baseURL: String = "", modelID: String) -> Int {
+        let lowerModel = modelID.lowercased()
+        let lowerURL = baseURL.lowercased()
+        let isLocal = lowerURL.contains("localhost") || lowerURL.contains("127.0.0.1") || lowerURL.contains("::1")
+        switch kind {
+        case .appleOnDevice:
+            return 6_000
+        case .applePrivateCloud:
+            return 24_000
+        case .coreAI:
+            if lowerModel.contains("128k") || lowerModel.contains("200k") { return 64_000 }
+            return 24_000
+        case .googleGemini:
+            return 180_000
+        case .anthropic:
+            return 140_000
+        case .openAI:
+            if lowerModel.contains("8k") { return 6_000 }
+            if lowerModel.contains("16k") { return 12_000 }
+            if lowerModel.contains("32k") { return 24_000 }
+            return 110_000
+        case .custom:
+            if isLocal {
+                if lowerModel.contains("128k") || lowerModel.contains("200k") { return 64_000 }
+                return 24_000
+            }
+            if lowerModel.contains("8k") { return 6_000 }
+            if lowerModel.contains("16k") { return 12_000 }
+            if lowerModel.contains("32k") { return 24_000 }
+            return 110_000
+        }
+    }
+
+    private static func extractChatTurnsWithStats(
+        from transcript: Transcript,
+        kind: ProviderKind,
+        baseURL: String,
+        modelID: String
+    ) -> ([ChatTurn], CompactionStats) {
         // Tier-1 KV-Cache-Safe Batched Observation Masking (JetBrains Research / SWE-agent):
         // 1. Keep at least the latest M=10 tool outputs completely verbatim.
         // 2. Quantize the compaction boundary to batches of N=8 so the masked prefix stays
@@ -331,14 +377,16 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
             }
         }
 
-        // Tier-2 Deterministic Marathon-Session Pressure Compaction (0 system prompt, 0 extra LLM call)
-        let (finalTurns, compactedCount, estTokens) = compactTurnsUnderPressure(turns, softTokenCeiling: 110_000)
+        // Tier-2 Deterministic Adaptive Marathon-Session Compaction (0 system prompt, 0 extra LLM call)
+        let ceiling = softTokenCeiling(for: kind, baseURL: baseURL, modelID: modelID)
+        let (finalTurns, compactedCount, estTokens) = compactTurnsUnderPressure(turns, softTokenCeiling: ceiling)
         return (finalTurns, CompactionStats(estimatedTokens: estTokens, maskedOutputs: maskedCount, compactedTurns: compactedCount))
     }
 
     /// Deterministically compacts middle turns when a marathon session exceeds `softTokenCeiling`
-    /// while preserving Turn 1's original goal, exact touched file paths, recent commands, and the
-    /// latest verbatim tail without splitting assistant tool-call / tool-result pairs.
+    /// while preserving Turn 1's original goal, follow-up user constraints, assistant decisions,
+    /// exact touched file paths, recent commands, and the latest verbatim tail without splitting
+    /// assistant tool-call / tool-result pairs. Quantizes compaction boundaries to preserve KV-cache hits.
     static func compactTurnsUnderPressure(
         _ turns: [ChatTurn],
         softTokenCeiling: Int = 110_000,
@@ -349,9 +397,11 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
             return (turns, 0, initialTokens)
         }
 
-        // Find safe split point that starts on a `user` turn (never orphans a `tool` output)
+        // Find safe split point that starts on a `user` turn (never orphans a `tool` output),
+        // quantized in 4-turn strides so the compacted prefix stays byte-stable across turns.
         let rawTailStart = max(1, turns.count - keepRecentTail)
-        var tailStart = rawTailStart
+        let quantizedStart = max(1, (rawTailStart / 4) * 4)
+        var tailStart = quantizedStart
         while tailStart > 1 && turns[tailStart].role != "user" {
             tailStart -= 1
         }
@@ -363,11 +413,24 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         let middleSlice = turns[1..<tailStart]
         let tailSlice = turns[tailStart...]
 
+        var userNotes: [String] = []
+        var assistantNotes: [String] = []
         var touchedFiles: [String] = []
         var seenFiles = Set<String>()
         var recentCommands: [String] = []
 
         for t in middleSlice {
+            let cleanText = t.content
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if t.role == "user" && !cleanText.isEmpty && !cleanText.hasPrefix("<workspace_context>") {
+                let clipped = cleanText.count > 120 ? String(cleanText.prefix(117)) + "…" : cleanText
+                userNotes.append(clipped)
+            } else if t.role == "assistant" && t.toolCalls.isEmpty && !cleanText.isEmpty && !cleanText.hasPrefix("[Prior turn actions") {
+                let firstSentence = cleanText.split(separator: ".", maxSplits: 1).first.map(String.init) ?? cleanText
+                let clipped = firstSentence.count > 140 ? String(firstSentence.prefix(137)) + "…" : firstSentence
+                assistantNotes.append(clipped)
+            }
             for call in t.toolCalls {
                 if let data = call.argumentsJSON.data(using: .utf8),
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
@@ -382,8 +445,14 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         }
 
         var summaryLines: [String] = [
-            "[Deterministic Context Compaction: \(middleSlice.count) earlier turns condensed to preserve context headroom]"
+            "[Rolling Context Compaction: \(middleSlice.count) earlier turns condensed to preserve context headroom]"
         ]
+        if !userNotes.isEmpty {
+            summaryLines.append("Earlier user instructions: " + userNotes.suffix(5).joined(separator: " | "))
+        }
+        if !assistantNotes.isEmpty {
+            summaryLines.append("Earlier findings/decisions: " + assistantNotes.suffix(4).joined(separator: " | "))
+        }
         if !touchedFiles.isEmpty {
             summaryLines.append("Touched/inspected files: \(touchedFiles.prefix(20).joined(separator: ", "))")
         }
@@ -391,7 +460,11 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
             summaryLines.append("Recent shell commands: \(recentCommands.suffix(6).joined(separator: " ; "))")
         }
 
-        let summaryTurn = ChatTurn(role: "assistant", content: summaryLines.joined(separator: "\n"))
+        var summaryBody = summaryLines.joined(separator: "\n")
+        if summaryBody.count > 3_200 {
+            summaryBody = String(summaryBody.prefix(3_196)) + "…]"
+        }
+        let summaryTurn = ChatTurn(role: "assistant", content: summaryBody)
         var result: [ChatTurn] = [headTurn, summaryTurn]
         result.append(contentsOf: tailSlice)
         return (result, middleSlice.count, estimateTokens(for: result))
