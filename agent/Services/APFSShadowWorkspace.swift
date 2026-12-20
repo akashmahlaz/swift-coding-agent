@@ -53,28 +53,33 @@ nonisolated enum APFSShadowWorkspace {
         let shadowURL = shadowBase.appendingPathComponent("shadow_\(shadowID)", isDirectory: true)
 
         do {
-            if !fm.fileExists(atPath: shadowBase.path) {
-                try fm.createDirectory(at: shadowBase, withIntermediateDirectories: true)
+            try await CodingWorkspaceEngine.runOffCooperativePool {
+                let localFM = FileManager.default
+                if !localFM.fileExists(atPath: shadowBase.path) {
+                    try localFM.createDirectory(at: shadowBase, withIntermediateDirectories: true)
+                }
+                try cloneWorkspaceTree(from: workspaceURL, to: shadowURL)
             }
-            try cloneWorkspaceTree(from: workspaceURL, to: shadowURL)
         } catch {
-            try? fm.removeItem(at: shadowURL)
+            removeShadowAsync(shadowURL)
             return "Error creating APFS shadow workspace: \(error.localizedDescription)"
         }
 
         defer {
-            try? fm.removeItem(at: shadowURL)
+            removeShadowAsync(shadowURL)
         }
 
         let cloneElapsed = ContinuousClock.now - cloneStart
         let cloneMs = Int(cloneElapsed.components.seconds * 1000) + Int(cloneElapsed.components.attoseconds / 1_000_000_000_000_000)
 
         // 1. Apply the patch strictly inside the shadow workspace (never touches user's real tree)
-        let (patchOK, patchSummary, touchedRelPaths) = applyPatchInsideShadow(
-            patchText: patchText,
-            shadowRoot: shadowURL,
-            realRoot: workspaceURL
-        )
+        let (patchOK, patchSummary, touchedRelPaths) = await CodingWorkspaceEngine.runOffCooperativePool {
+            applyPatchInsideShadow(
+                patchText: patchText,
+                shadowRoot: shadowURL,
+                realRoot: workspaceURL
+            )
+        }
         guard patchOK else {
             var msg = """
             [APFS Shadow Clone: \(cloneMs) ms · Patch Failed · Real Workspace Untouched]
@@ -146,11 +151,13 @@ nonisolated enum APFSShadowWorkspace {
         var promotedList: [String] = []
         if promoteOnSuccess {
             do {
-                promotedList = try promoteChanges(
-                    relativePaths: touchedRelPaths,
-                    from: shadowURL,
-                    to: workspaceURL
-                )
+                promotedList = try await CodingWorkspaceEngine.runOffCooperativePool {
+                    try promoteChanges(
+                        relativePaths: touchedRelPaths,
+                        from: shadowURL,
+                        to: workspaceURL
+                    )
+                }
             } catch {
                 return """
                 [APFS Shadow Verification PASSED · Promotion Error: \(error.localizedDescription)]
@@ -231,9 +238,11 @@ nonisolated enum APFSShadowWorkspace {
                     let shadowURL = shadowBase.appendingPathComponent("shadow_race_\(idx + 1)_\(shadowID)", isDirectory: true)
 
                     do {
-                        try cloneWorkspaceTree(from: workspaceURL, to: shadowURL)
+                        try await CodingWorkspaceEngine.runOffCooperativePool {
+                            try cloneWorkspaceTree(from: workspaceURL, to: shadowURL)
+                        }
                     } catch {
-                        try? fm.removeItem(at: shadowURL)
+                        removeShadowAsync(shadowURL)
                         return RaceCandidateOutcome(
                             index: idx,
                             succeeded: false,
@@ -252,7 +261,7 @@ nonisolated enum APFSShadowWorkspace {
                     let cloneMs = Int(cloneElapsed.components.seconds * 1000) + Int(cloneElapsed.components.attoseconds / 1_000_000_000_000_000)
 
                     if Task.isCancelled {
-                        try? fm.removeItem(at: shadowURL)
+                        removeShadowAsync(shadowURL)
                         return RaceCandidateOutcome(
                             index: idx, succeeded: false, cloneMs: cloneMs, totalMs: cloneMs,
                             exitCode: 130, patchSummary: "(cancelled before patch)", verifyOutput: "",
@@ -260,13 +269,15 @@ nonisolated enum APFSShadowWorkspace {
                         )
                     }
 
-                    let (patchOK, patchSummary, touchedRelPaths) = applyPatchInsideShadow(
-                        patchText: patchText,
-                        shadowRoot: shadowURL,
-                        realRoot: workspaceURL
-                    )
+                    let (patchOK, patchSummary, touchedRelPaths) = await CodingWorkspaceEngine.runOffCooperativePool {
+                        applyPatchInsideShadow(
+                            patchText: patchText,
+                            shadowRoot: shadowURL,
+                            realRoot: workspaceURL
+                        )
+                    }
                     guard patchOK else {
-                        try? fm.removeItem(at: shadowURL)
+                        removeShadowAsync(shadowURL)
                         let tot = ContinuousClock.now - candStart
                         let totMs = Int(tot.components.seconds * 1000) + Int(tot.components.attoseconds / 1_000_000_000_000_000)
                         return RaceCandidateOutcome(
@@ -286,7 +297,7 @@ nonisolated enum APFSShadowWorkspace {
                     let passed = (cmdRes.exitCode == 0 && !cmdRes.timedOut && !cmdRes.cancelled)
 
                     if !passed {
-                        try? fm.removeItem(at: shadowURL)
+                        removeShadowAsync(shadowURL)
                         return RaceCandidateOutcome(
                             index: idx, succeeded: false, cloneMs: cloneMs, totalMs: totMs,
                             exitCode: cmdRes.exitCode, patchSummary: patchSummary, verifyOutput: cmdRes.output,
@@ -308,7 +319,7 @@ nonisolated enum APFSShadowWorkspace {
                     winner = outcome
                     group.cancelAll()
                 } else if let leftoverShadow = outcome.shadowURL {
-                    try? fm.removeItem(at: leftoverShadow)
+                    removeShadowAsync(leftoverShadow)
                 }
             }
         }
@@ -317,17 +328,19 @@ nonisolated enum APFSShadowWorkspace {
         let raceMs = Int(raceElapsed.components.seconds * 1000) + Int(raceElapsed.components.attoseconds / 1_000_000_000_000_000)
 
         if let win = winner, let winShadow = win.shadowURL {
-            defer { try? fm.removeItem(at: winShadow) }
+            defer { removeShadowAsync(winShadow) }
             ThrashingCycleDetector.shared.recordSuccess(tool: "race_in_shadow", target: verifyCommand)
 
             var promoNote = "Winning candidate #\(win.index + 1) passed (promote_winner=false; real workspace unchanged)."
             if promoteWinner {
                 do {
-                    let promoted = try promoteChanges(
-                        relativePaths: win.touchedRelPaths,
-                        from: winShadow,
-                        to: workspaceURL
-                    )
+                    let promoted = try await CodingWorkspaceEngine.runOffCooperativePool {
+                        try promoteChanges(
+                            relativePaths: win.touchedRelPaths,
+                            from: winShadow,
+                            to: workspaceURL
+                        )
+                    }
                     promoNote = "Atomically promoted candidate #\(win.index + 1) (\(promoted.count) file(s): \(promoted.joined(separator: ", "))) to \(workspaceURL.path)."
                 } catch {
                     return "[APFS Shadow Race WON by Candidate #\(win.index + 1) · Promotion Error: \(error.localizedDescription)]"
@@ -440,14 +453,18 @@ nonisolated enum APFSShadowWorkspace {
 
             let shadowURL = shadowBase.appendingPathComponent("shadow_ddmin_\(UUID().uuidString.prefix(8))", isDirectory: true)
             do {
-                try cloneWorkspaceTree(from: workspaceURL, to: shadowURL)
+                try await CodingWorkspaceEngine.runOffCooperativePool {
+                    try cloneWorkspaceTree(from: workspaceURL, to: shadowURL)
+                }
             } catch {
-                try? FileManager.default.removeItem(at: shadowURL)
+                removeShadowAsync(shadowURL)
                 return false
             }
-            defer { try? FileManager.default.removeItem(at: shadowURL) }
+            defer { removeShadowAsync(shadowURL) }
 
-            let (ok, _, _) = applyPatchInsideShadow(patchText: reconstructed, shadowRoot: shadowURL, realRoot: workspaceURL)
+            let (ok, _, _) = await CodingWorkspaceEngine.runOffCooperativePool {
+                applyPatchInsideShadow(patchText: reconstructed, shadowRoot: shadowURL, realRoot: workspaceURL)
+            }
             guard ok else { return true }
             let res = await runShadowCommand(command: verifyCommand, in: shadowURL, timeoutSeconds: timeoutSeconds)
             return res.exitCode != 0 && !res.cancelled
@@ -637,6 +654,12 @@ nonisolated enum APFSShadowWorkspace {
         return (ok, result, Array(NSOrderedSet(array: touchedRel).compactMap { $0 as? String }))
     }
 
+    private static func removeShadowAsync(_ url: URL) {
+        DispatchQueue.global(qos: .utility).async {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
     private static func promoteChanges(
         relativePaths: [String],
         from shadowRoot: URL,
@@ -663,12 +686,16 @@ nonisolated enum APFSShadowWorkspace {
                     EditCheckpointStore.savePreEditBackup(of: realFile, originalData: prevData)
                 }
                 try data.write(to: realFile, options: .atomic)
+                HashlineSnapshotStore.shared.invalidate(path: realFile.path)
+                HybridPPRContextOracle.invalidate(path: realFile.path)
                 promoted.append(rel)
             } else if fm.fileExists(atPath: realFile.path) {
                 if let prevData {
                     EditCheckpointStore.savePreEditBackup(of: realFile, originalData: prevData)
                 }
                 try fm.removeItem(at: realFile)
+                HashlineSnapshotStore.shared.invalidate(path: realFile.path)
+                HybridPPRContextOracle.invalidate(path: realFile.path)
                 promoted.append("deleted:\(rel)")
             }
         }
@@ -709,31 +736,76 @@ nonisolated enum APFSShadowWorkspace {
         } catch {
             return ShadowCmdOutcome(output: "Error launching verify command: \(error.localizedDescription)", exitCode: 1, timedOut: false, cancelled: false)
         }
+        // Close parent's write end immediately so EOF arrives cleanly when the child exits.
+        try? outPipe.fileHandleForWriting.close()
 
         let pid = proc.processIdentifier
         if pid > 0 { _ = setpgid(pid, pid) }
         let cancelFlag = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let maxCaptureBytes = 4 * 1024 * 1024
+
+        func terminateTree() {
+            if pid > 0 { _ = kill(-pid, SIGTERM) }
+            if proc.isRunning { proc.terminate() }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.45) {
+                if proc.isRunning && pid > 0 {
+                    _ = kill(-pid, SIGKILL)
+                }
+            }
+        }
 
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
+                    defer { try? outPipe.fileHandleForReading.close() }
                     let fd = outPipe.fileHandleForReading.fileDescriptor
                     let deadline = Date().addingTimeInterval(TimeInterval(timeoutSeconds))
                     var data = Data()
+                    var droppedBytes = 0
                     var buf = [UInt8](repeating: 0, count: 8192)
+                    var lastProgressEmit = ContinuousClock.now - .seconds(1)
+
+                    func emitTailProgress() {
+                        let now = ContinuousClock.now
+                        guard (now - lastProgressEmit) >= .milliseconds(250) else { return }
+                        lastProgressEmit = now
+                        let tailSlice = data.suffix(512)
+                        if let s = String(data: tailSlice, encoding: .utf8), !s.isEmpty {
+                            let lastLine = s.components(separatedBy: .newlines)
+                                .reversed()
+                                .first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })?
+                                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            if !lastLine.isEmpty {
+                                let clipped = lastLine.count > 72 ? String(lastLine.prefix(71)) + "…" : lastLine
+                                ExecutionTraceBus.shared.emit(.toolProgress(
+                                    toolName: "verify_in_shadow",
+                                    target: command,
+                                    statusLine: clipped
+                                ))
+                            }
+                        }
+                    }
+
+                    func appendCapped(_ bytes: ArraySlice<UInt8>) {
+                        if data.count < maxCaptureBytes {
+                            let room = maxCaptureBytes - data.count
+                            data.append(contentsOf: bytes.prefix(room))
+                            if bytes.count > room { droppedBytes += (bytes.count - room) }
+                        } else {
+                            droppedBytes += bytes.count
+                        }
+                    }
 
                     while true {
                         if cancelFlag.withLock({ $0 }) {
-                            if pid > 0 { _ = kill(-pid, SIGTERM) }
-                            proc.terminate()
+                            terminateTree()
                             let text = String(data: data, encoding: .utf8) ?? ""
                             continuation.resume(returning: ShadowCmdOutcome(output: text, exitCode: 130, timedOut: false, cancelled: true))
                             return
                         }
                         let rem = deadline.timeIntervalSinceNow
                         if rem <= 0 {
-                            if pid > 0 { _ = kill(-pid, SIGTERM) }
-                            proc.terminate()
+                            terminateTree()
                             let text = String(data: data, encoding: .utf8) ?? ""
                             continuation.resume(returning: ShadowCmdOutcome(output: text, exitCode: 124, timedOut: true, cancelled: false))
                             return
@@ -743,19 +815,19 @@ nonisolated enum APFSShadowWorkspace {
                         if ready > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
                             let n = read(fd, &buf, buf.count)
                             if n > 0 {
-                                data.append(contentsOf: buf[0..<n])
+                                appendCapped(buf[0..<n])
+                                emitTailProgress()
                             } else {
                                 break
                             }
                         } else if ready > 0 && (pfd.revents & Int16(POLLHUP | POLLERR)) != 0 {
                             break
                         } else if !proc.isRunning {
-                            // Drain remaining bytes
                             while true {
                                 var dp = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
                                 guard poll(&dp, 1, 10) > 0, (dp.revents & Int16(POLLIN)) != 0 else { break }
                                 let n = read(fd, &buf, buf.count)
-                                if n > 0 { data.append(contentsOf: buf[0..<n]) } else { break }
+                                if n > 0 { appendCapped(buf[0..<n]) } else { break }
                             }
                             break
                         }
@@ -763,7 +835,10 @@ nonisolated enum APFSShadowWorkspace {
 
                     proc.waitUntilExit()
                     let wasCancelled = cancelFlag.withLock { $0 }
-                    let text = String(data: data, encoding: .utf8) ?? ""
+                    var text = String(data: data, encoding: .utf8) ?? ""
+                    if droppedBytes > 0 {
+                        text += "\n… [output capped at 4 MB; \(droppedBytes) additional bytes omitted]"
+                    }
                     continuation.resume(returning: ShadowCmdOutcome(
                         output: text,
                         exitCode: wasCancelled ? 130 : Int(proc.terminationStatus),
@@ -774,8 +849,7 @@ nonisolated enum APFSShadowWorkspace {
             }
         } onCancel: {
             cancelFlag.withLock { $0 = true }
-            if pid > 0 { _ = kill(-pid, SIGTERM) }
-            if proc.isRunning { proc.terminate() }
+            terminateTree()
         }
     }
 

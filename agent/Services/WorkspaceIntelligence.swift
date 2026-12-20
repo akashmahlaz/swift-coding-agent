@@ -597,19 +597,15 @@ nonisolated final class GitCoChangeEngine: Sendable {
     }
 
     private func runGit(_ args: [String], in dirURL: URL) -> String? {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        proc.arguments = args
-        proc.currentDirectoryURL = dirURL
-        proc.standardInput = FileHandle.nullDevice
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        do { try proc.run() } catch { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        guard proc.terminationStatus == 0 else { return nil }
-        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let res = CodingWorkspaceEngine.runBoundedProcess(
+            executable: "/usr/bin/git",
+            arguments: args,
+            cwd: dirURL,
+            timeoutSeconds: 15.0,
+            maxBytes: 4 * 1024 * 1024
+        )
+        guard res.exitCode == 0 && !res.timedOut else { return nil }
+        return res.output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -734,6 +730,16 @@ nonisolated enum QLogBM25Ranker {
 // MARK: - 6. Zero-Dependency Structural AST Skeletonizer & ARISE Lazy Def-Use Slicer
 
 nonisolated enum NativeCodeIntelligence {
+    private static let fnHeaderPattern = try? NSRegularExpression(
+        pattern: #"^\s*(?:(?:public|private|fileprivate|internal|open|final|nonisolated|static|class|override|mutating|async|export|default|pub|suspend|inline|virtual|extern)\s+)*(?:func|init|deinit|subscript|function|fn|fun)\b|^\s*(?:var|let)\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*[^=]+\{\s*$"#,
+        options: []
+    )
+    private static let identRegex = try? NSRegularExpression(pattern: #"\b[A-Za-z_][A-Za-z0-9_]*\b"#, options: [])
+    private static let callRegex = try? NSRegularExpression(pattern: #"\b([A-Za-z_][A-Za-z0-9_]{2,})\s*\("#, options: [])
+    private static let fnBoundsRegex = try? NSRegularExpression(
+        pattern: #"^\s*(?:(?:public|private|fileprivate|internal|open|final|nonisolated|static|override|mutating|async|export|pub)\s+)*(?:func|init|def|function|fn|fun)\b"#,
+        options: []
+    )
 
     // MARK: 6A. Structural Skeletonizer (70–90% Token Reduction, Lossless Signatures + Line Ranges)
 
@@ -755,10 +761,6 @@ nonisolated enum NativeCodeIntelligence {
     }
 
     private static func foldBraceSkeleton(_ lines: [String]) -> [String] {
-        let fnHeaderPattern = try? NSRegularExpression(
-            pattern: #"^\s*(?:(?:public|private|fileprivate|internal|open|final|nonisolated|static|class|override|mutating|async|export|default|pub|suspend|inline|virtual|extern)\s+)*(?:func|init|deinit|subscript|function|fn|fun)\b|^\s*(?:var|let)\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*[^=]+\{\s*$"#,
-            options: []
-        )
 
         var out: [String] = []
         var scanState = BraceScanState()
@@ -946,7 +948,6 @@ nonisolated enum NativeCodeIntelligence {
 
         // Locate enclosing function bounds (up to ±200 lines)
         let (fnStart, fnEnd) = findEnclosingFunctionBounds(lines: lines, targetIdx: targetLine - 1)
-        let identRegex = try? NSRegularExpression(pattern: #"\b[A-Za-z_][A-Za-z0-9_]*\b"#, options: [])
 
         // Classify each line in [fnStart...fnEnd] into (defs, uses)
         var lineDefs: [Int: Set<String>] = [:]
@@ -1057,11 +1058,10 @@ nonisolated enum NativeCodeIntelligence {
         }
 
         // 1-Hop Inter-Procedural Cross-File Callee Expansion: resolve up to 3 project functions called in causal lines
-        let callRegex = try? NSRegularExpression(pattern: #"\b([A-Za-z_][A-Za-z0-9_]{2,})\s*\("#, options: [])
         var candidateCallees: [String] = []
         var seenCallees = Set<String>([varName])
         for idx in sortedLines where idx != fnStart {
-            guard let callRegex else { break }
+            guard let callRegex = Self.callRegex else { break }
             let line = lines[idx]
             let ns = line as NSString
             for m in callRegex.matches(in: line, range: NSRange(location: 0, length: ns.length)) {
@@ -1090,14 +1090,10 @@ nonisolated enum NativeCodeIntelligence {
     }
 
     private static func findEnclosingFunctionBounds(lines: [String], targetIdx: Int) -> (Int, Int) {
-        let fnRegex = try? NSRegularExpression(
-            pattern: #"^\s*(?:(?:public|private|fileprivate|internal|open|final|nonisolated|static|override|mutating|async|export|pub)\s+)*(?:func|init|def|function|fn|fun)\b"#,
-            options: []
-        )
         var start = max(0, targetIdx - 120)
         for i in stride(from: targetIdx, through: max(0, targetIdx - 200), by: -1) {
             let ns = lines[i] as NSString
-            if fnRegex?.firstMatch(in: lines[i], range: NSRange(location: 0, length: ns.length)) != nil {
+            if Self.fnBoundsRegex?.firstMatch(in: lines[i], range: NSRange(location: 0, length: ns.length)) != nil {
                 start = i
                 break
             }
@@ -1128,6 +1124,9 @@ actor SerializedLSPActor {
         let kind: String
         let rootURI: String
         let process: Process
+        /// Retained pipes so ARC never closes the underlying file descriptors while the session is live.
+        let inPipe: Pipe
+        let outPipe: Pipe
         let stdinHandle: FileHandle
         let stdoutFD: Int32
         var nextID: Int = 1
@@ -1136,6 +1135,34 @@ actor SerializedLSPActor {
     }
 
     private var sessions: [String: ServerSession] = [:]
+    /// Per-session FIFO async lock preventing Swift actor reentrancy from interleaving
+    /// `nextID`, `stdinHandle`, `stdoutFD`, and `readBuffer` across parallel `lsp_query` calls.
+    private var busyKeys: Set<String> = []
+    private var waitersByKey: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+    private func acquireKey(_ key: String) async {
+        if !busyKeys.contains(key) {
+            busyKeys.insert(key)
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waitersByKey[key, default: []].append(continuation)
+        }
+    }
+
+    private func releaseKey(_ key: String) {
+        if var waiters = waitersByKey[key], !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            if waiters.isEmpty {
+                waitersByKey.removeValue(forKey: key)
+            } else {
+                waitersByKey[key] = waiters
+            }
+            next.resume()
+        } else {
+            busyKeys.remove(key)
+        }
+    }
 
     func query(
         operation: String,
@@ -1156,6 +1183,9 @@ actor SerializedLSPActor {
         let workspacePath = WorkspaceContextBridge.shared.activeWorkspacePath ?? url.deletingLastPathComponent().path
         let rootURI = URL(fileURLWithPath: workspacePath).standardizedFileURL.absoluteString
         let sessionKey = "\(kind)::\(rootURI)"
+
+        await acquireKey(sessionKey)
+        defer { releaseKey(sessionKey) }
 
         do {
             var session = try await getOrStartSession(
@@ -1331,11 +1361,16 @@ actor SerializedLSPActor {
         proc.standardOutput = outPipe
         proc.standardError = FileHandle.nullDevice
         try proc.run()
+        // Close parent's unused ends immediately so child exit delivers EOF cleanly (Apple Pipe contract)
+        try? inPipe.fileHandleForReading.close()
+        try? outPipe.fileHandleForWriting.close()
 
         var session = ServerSession(
             kind: kind,
             rootURI: rootURI,
             process: proc,
+            inPipe: inPipe,
+            outPipe: outPipe,
             stdinHandle: inPipe.fileHandleForWriting,
             stdoutFD: outPipe.fileHandleForReading.fileDescriptor
         )
@@ -1439,8 +1474,18 @@ actor SerializedLSPActor {
     }
 
     private func terminateSession(key: String) {
-        if let session = sessions.removeValue(forKey: key), session.process.isRunning {
-            session.process.terminate()
+        guard let session = sessions.removeValue(forKey: key) else { return }
+        try? session.stdinHandle.close()
+        try? session.outPipe.fileHandleForReading.close()
+        if session.process.isRunning {
+            let proc = session.process
+            let pid = proc.processIdentifier
+            proc.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                if proc.isRunning && pid > 0 {
+                    _ = kill(pid, SIGKILL)
+                }
+            }
         }
     }
 

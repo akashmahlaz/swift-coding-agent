@@ -137,20 +137,49 @@ actor NativeMCPConnection {
     let config: MCPServerConfig
 
     private var process: Process?
+    /// Retained pipes so ARC never closes underlying file descriptors while the connection is active.
+    private var inPipe: Pipe?
+    private var outPipe: Pipe?
     private var stdinHandle: FileHandle?
     private var stdoutFD: Int32 = -1
     private var stdoutBuffer = Data()
     private var httpSessionID: String?
     private var nextRequestID: Int = 1
     private var isInitialized: Bool = false
+    /// Coalesces concurrent `ensureConnected()` callers so parallel cold tool calls don't kill each other's process.
+    private var connectTask: Task<Void, Error>?
+    /// FIFO async lock serializing `.stdio` JSON-RPC request/response pairs against Swift actor reentrancy.
+    private var stdioBusy: Bool = false
+    private var stdioWaiters: [CheckedContinuation<Void, Never>] = []
 
     init(config: MCPServerConfig) {
         self.config = config
     }
 
     deinit {
+        try? stdinHandle?.close()
+        try? outPipe?.fileHandleForReading.close()
         if let proc = process, proc.isRunning {
             proc.terminate()
+        }
+    }
+
+    private func acquireStdioLock() async {
+        if !stdioBusy {
+            stdioBusy = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            stdioWaiters.append(continuation)
+        }
+    }
+
+    private func releaseStdioLock() {
+        if !stdioWaiters.isEmpty {
+            let next = stdioWaiters.removeFirst()
+            next.resume()
+        } else {
+            stdioBusy = false
         }
     }
 
@@ -272,13 +301,27 @@ actor NativeMCPConnection {
     }
 
     func disconnect() {
+        connectTask?.cancel()
+        connectTask = nil
         isInitialized = false
         httpSessionID = nil
         stdoutBuffer.removeAll(keepingCapacity: false)
+        try? stdinHandle?.close()
+        try? outPipe?.fileHandleForReading.close()
         stdinHandle = nil
+        inPipe = nil
+        outPipe = nil
         stdoutFD = -1
         if let proc = process {
-            if proc.isRunning { proc.terminate() }
+            let pid = proc.processIdentifier
+            if proc.isRunning {
+                proc.terminate()
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+                    if proc.isRunning && pid > 0 {
+                        _ = kill(pid, SIGKILL)
+                    }
+                }
+            }
             process = nil
         }
     }
@@ -286,12 +329,45 @@ actor NativeMCPConnection {
     // MARK: - Handshake & Transport Internals
 
     private func ensureConnected() async throws {
+        if isAlreadyConnected() { return }
+        if let existingTask = connectTask {
+            try await existingTask.value
+            return
+        }
+        let task = Task { [weak self] in
+            guard let self else { return }
+            try await self.performConnectHandshake()
+        }
+        connectTask = task
+        defer { connectTask = nil }
+        try await task.value
+    }
+
+    private func isAlreadyConnected() -> Bool {
+        switch config.transport {
+        case .stdio:
+            return process?.isRunning == true && isInitialized
+        case .streamableHTTP:
+            return isInitialized
+        }
+    }
+
+    private func performConnectHandshake() async throws {
         switch config.transport {
         case .stdio(let command, let args, let env):
             if let proc = process, proc.isRunning, isInitialized {
                 return
             }
-            disconnect()
+            isInitialized = false
+            stdoutBuffer.removeAll(keepingCapacity: false)
+            try? stdinHandle?.close()
+            try? outPipe?.fileHandleForReading.close()
+            stdinHandle = nil
+            inPipe = nil
+            outPipe = nil
+            stdoutFD = -1
+            if let oldProc = process, oldProc.isRunning { oldProc.terminate() }
+            process = nil
             try launchStdioProcess(command: command, args: args, extraEnv: env)
         case .streamableHTTP:
             if isInitialized { return }
@@ -341,7 +417,13 @@ actor NativeMCPConnection {
         proc.standardError = FileHandle.nullDevice
 
         try proc.run()
+        // Close parent's unused ends immediately so child exit produces clean EOF
+        try? inPipe.fileHandleForReading.close()
+        try? outPipe.fileHandleForWriting.close()
+
         self.process = proc
+        self.inPipe = inPipe
+        self.outPipe = outPipe
         self.stdinHandle = inPipe.fileHandleForWriting
         self.stdoutFD = outPipe.fileHandleForReading.fileDescriptor
         self.stdoutBuffer.removeAll(keepingCapacity: true)
@@ -384,26 +466,36 @@ actor NativeMCPConnection {
         params: [String: Any],
         timeoutSeconds: Double
     ) async throws -> [String: Any] {
-        let reqID = nextRequestID
-        nextRequestID += 1
-        let payload: [String: Any] = [
-            "jsonrpc": "2.0",
-            "id": reqID,
-            "method": method,
-            "params": params,
-        ]
-
         switch config.transport {
         case .stdio:
+            await acquireStdioLock()
+            defer { releaseStdioLock() }
+
             guard let stdinHandle, stdoutFD >= 0 else {
                 throw NSError(domain: "NativeMCP", code: 503, userInfo: [NSLocalizedDescriptionKey: "MCP stdio transport not connected."])
             }
+            let reqID = nextRequestID
+            nextRequestID += 1
+            let payload: [String: Any] = [
+                "jsonrpc": "2.0",
+                "id": reqID,
+                "method": method,
+                "params": params,
+            ]
             var data = try JSONSerialization.data(withJSONObject: payload)
             data.append(0x0A)
             try stdinHandle.write(contentsOf: data)
             return try await readStdioJSONRPCResponse(expectedID: reqID, timeoutSeconds: timeoutSeconds)
 
         case .streamableHTTP(let urlString, let headers):
+            let reqID = nextRequestID
+            nextRequestID += 1
+            let payload: [String: Any] = [
+                "jsonrpc": "2.0",
+                "id": reqID,
+                "method": method,
+                "params": params,
+            ]
             return try await postStreamableHTTP(
                 urlString: urlString,
                 headers: headers,

@@ -138,8 +138,9 @@ nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
             .historyTransform { entries in
                 let limit = Self.onDeviceHistoryWindowLimit
                 if entries.count > limit {
-                    onEvent(.historyWindowedForOnDevice(originalCount: entries.count, keptCount: limit))
-                    return Array(entries.suffix(limit))
+                    let sliced = Self.sliceHistorySafely(entries, limit: limit)
+                    onEvent(.historyWindowedForOnDevice(originalCount: entries.count, keptCount: sliced.count))
+                    return sliced
                 }
                 return entries
             }
@@ -175,6 +176,28 @@ nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
                 )
             )
         }
+    }
+
+    /// Slices `Transcript.Entry` history for on-device context windows without ever splitting
+    /// a `.toolCalls` / `.toolOutput` pair or starting on an orphaned `.toolOutput` / `.response`.
+    static func sliceHistorySafely(_ entries: [Transcript.Entry], limit: Int) -> [Transcript.Entry] {
+        guard entries.count > limit, limit > 0 else { return entries }
+        let rawStart = entries.count - limit
+        // Prefer walking forward from rawStart to the first `.prompt` so we stay <= limit.
+        if let forwardPrompt = (rawStart..<entries.count).first(where: {
+            if case .prompt = entries[$0] { return true }
+            return false
+        }) {
+            return Array(entries[forwardPrompt...])
+        }
+        // If no `.prompt` exists inside the tail, walk backward to include the active turn's `.prompt`.
+        if let backwardPrompt = stride(from: rawStart - 1, through: 0, by: -1).first(where: {
+            if case .prompt = entries[$0] { return true }
+            return false
+        }) {
+            return Array(entries[backwardPrompt...])
+        }
+        return Array(entries.suffix(limit))
     }
 }
 

@@ -15,27 +15,48 @@ import os
 nonisolated final class TerminalBufferBridge: Sendable {
     static let shared = TerminalBufferBridge()
 
-    private let lock = OSAllocatedUnfairLock<(cwd: String, text: String)>(initialState: ("", ""))
+    private struct State: @unchecked Sendable {
+        var cwd: String = ""
+        var fallbackText: String = ""
+        var provider: (@Sendable (Int) -> (cwd: String, text: String))? = nil
+    }
+
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
 
     private init() {}
+
+    /// Registers a pull-based snapshot closure for the active terminal tab so PTY bursts
+    /// pay zero snapshot/string-allocation overhead until `read_terminal_buffer` is actually called.
+    func registerProvider(_ provider: (@Sendable (Int) -> (cwd: String, text: String))?) {
+        lock.withLock { state in
+            state.provider = provider
+        }
+    }
 
     func update(cwd: String, plainText: String) {
         let lines = plainText.components(separatedBy: .newlines)
         let tail = lines.count > 120 ? lines.suffix(120).joined(separator: "\n") : plainText
         let capped = tail.count > 14_000 ? String(tail.suffix(14_000)) : tail
-        lock.withLock { $0 = (cwd, capped) }
+        lock.withLock { state in
+            state.cwd = cwd
+            state.fallbackText = capped
+        }
     }
 
     func readTail(maxLines: Int = 80) -> String {
-        let state = lock.withLock { $0 }
-        let trimmed = state.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clamped = max(10, min(maxLines, 120))
+        let (provider, fallbackCwd, fallbackText) = lock.withLock { state in
+            (state.provider, state.cwd, state.fallbackText)
+        }
+        let snapshot: (cwd: String, text: String) = provider?(clamped) ?? (cwd: fallbackCwd, text: fallbackText)
+        let trimmed = snapshot.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return "Interactive terminal buffer is empty (open with ⌘J and run a command first)."
         }
         let lines = trimmed.components(separatedBy: .newlines)
-        let clamped = max(10, min(maxLines, 120))
         let slice = lines.suffix(clamped).joined(separator: "\n")
-        return "Interactive Terminal (cwd: \(state.cwd), last \(min(lines.count, clamped)) lines):\n\(slice)"
+        let capped = slice.count > 14_000 ? String(slice.suffix(14_000)) : slice
+        return "Interactive Terminal (cwd: \(snapshot.cwd), last \(min(lines.count, clamped)) lines):\n\(capped)"
     }
 }
 
@@ -972,8 +993,13 @@ final class NativeTerminalSession {
     var outputVersion: Int = 0
     var statusTitle: String = "zsh"
 
-    /// Authoritative 2D VT100/xterm-256color cell-grid rendered by `TerminalGridNSView`.
-    let grid = TerminalScreenGrid(cols: 100, rows: 24)
+    /// Lock-protected 2D VT100/xterm-256color cell-grid parsed off-MainActor on `ioQueue` and
+    /// snapshotted briefly during CoreText rendering (zero MainActor stalls under 1 MB PTY bursts).
+    private nonisolated let gridBox = OSAllocatedUnfairLock<TerminalScreenGrid>(
+        uncheckedState: TerminalScreenGrid(cols: 100, rows: 24)
+    )
+    private nonisolated let cwdBox = OSAllocatedUnfairLock<String>(initialState: "")
+    private nonisolated let flushScheduledLock = OSAllocatedUnfairLock<Bool>(initialState: false)
 
     private let ioQueue = DispatchQueue(label: "akash.agent.pty.io", qos: .userInteractive)
 
@@ -987,14 +1013,33 @@ final class NativeTerminalSession {
     init(initialDirectory: String? = nil) {
         let dir = initialDirectory ?? WorkspaceContextBridge.shared.activeWorkspacePath ?? NSHomeDirectory()
         self.currentDirectory = dir
+        self.cwdBox.withLock { $0 = dir }
+        activateBufferBridge()
     }
 
     deinit {
         stop()
     }
 
+    nonisolated func withGrid<R>(_ body: (TerminalScreenGrid) -> R) -> R {
+        gridBox.withLockUnchecked { grid in
+            body(grid)
+        }
+    }
+
+    /// Registers this session as the active lazy provider for `TerminalBufferBridge`.
+    func activateBufferBridge() {
+        let gridBox = self.gridBox
+        let cwdBox = self.cwdBox
+        TerminalBufferBridge.shared.registerProvider { maxLines in
+            let cwd = cwdBox.withLock { $0 }
+            let text = gridBox.withLockUnchecked { $0.plainTextSnapshot(maxLines: maxLines) }
+            return (cwd, text)
+        }
+    }
+
     var plainTextForBridge: String {
-        grid.plainTextSnapshot(maxLines: 120)
+        withGrid { $0.plainTextSnapshot(maxLines: 120) }
     }
 
     // MARK: - Start / Restart / Stop
@@ -1002,7 +1047,9 @@ final class NativeTerminalSession {
     func startIfNeeded(in directory: String? = nil) {
         if let directory, !directory.isEmpty {
             currentDirectory = directory
+            cwdBox.withLock { $0 = directory }
         }
+        activateBufferBridge()
         guard !isRunning else { return }
         start(in: currentDirectory)
     }
@@ -1012,12 +1059,16 @@ final class NativeTerminalSession {
         clearScreen()
         let target = directory ?? WorkspaceContextBridge.shared.activeWorkspacePath ?? currentDirectory
         currentDirectory = target
+        cwdBox.withLock { $0 = target }
+        activateBufferBridge()
         start(in: target)
     }
 
     func start(in directory: String) {
         stop()
         currentDirectory = directory
+        cwdBox.withLock { $0 = directory }
+        activateBufferBridge()
 
         var mFD: Int32 = -1
         var sFD: Int32 = -1
@@ -1215,7 +1266,7 @@ final class NativeTerminalSession {
         guard safeCols != lastCols || safeRows != lastRows else { return }
         lastCols = safeCols
         lastRows = safeRows
-        grid.resize(cols: Int(safeCols), rows: Int(safeRows))
+        gridBox.withLockUnchecked { $0.resize(cols: Int(safeCols), rows: Int(safeRows)) }
         outputVersion &+= 1
 
         let fd = masterFD
@@ -1234,18 +1285,58 @@ final class NativeTerminalSession {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         currentDirectory = trimmed
+        cwdBox.withLock { $0 = trimmed }
         guard isRunning else { return }
         let escaped = trimmed.replacingOccurrences(of: "'", with: "'\\''")
         write("cd '\(escaped)'\r")
     }
 
     func clearScreen() {
-        grid.clearAll()
+        gridBox.withLockUnchecked { $0.clearAll() }
         TerminalBufferBridge.shared.update(cwd: currentDirectory, plainText: "")
         outputVersion &+= 1
     }
 
-    // MARK: - Non-Blocking Master FD Drain & 2D Grid Application
+    // MARK: - Non-Blocking Master FD Drain & Off-MainActor 2D Grid Application (60fps Coalesced)
+
+    /// Feeds raw PTY bytes directly into the lock-protected `TerminalScreenGrid` off the MainActor,
+    /// then coalesces UI redraw notifications at 60fps (16ms). Exposed internally for stress testing.
+    nonisolated func ingestPTYBytesOffMainActor(_ payload: Data) {
+        guard !payload.isEmpty else { return }
+        let meta: (title: String?, cwd: String?) = gridBox.withLockUnchecked { grid in
+            grid.feed(payload)
+            return (grid.windowTitle, grid.reportedWorkingDirectory)
+        }
+        if let cwd = meta.cwd, !cwd.isEmpty {
+            cwdBox.withLock { $0 = cwd }
+        }
+        scheduleCoalescedFlush(title: meta.title, cwd: meta.cwd)
+    }
+
+    private nonisolated func scheduleCoalescedFlush(title: String?, cwd: String?) {
+        let shouldSchedule: Bool = flushScheduledLock.withLock { scheduled in
+            if scheduled { return false }
+            scheduled = true
+            return true
+        }
+        guard shouldSchedule else { return }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(16)) { [weak self] in
+            guard let self else { return }
+            self.flushScheduledLock.withLock { $0 = false }
+            let latestMeta: (title: String?, cwd: String?) = self.gridBox.withLockUnchecked { grid in
+                (grid.windowTitle ?? title, grid.reportedWorkingDirectory ?? cwd)
+            }
+            if let t = latestMeta.title, !t.isEmpty, t != self.statusTitle {
+                self.statusTitle = t
+            }
+            if let c = latestMeta.cwd, !c.isEmpty, c != self.currentDirectory {
+                self.currentDirectory = c
+                self.cwdBox.withLock { $0 = c }
+            }
+            self.outputVersion &+= 1
+        }
+    }
 
     private nonisolated func drainMasterFD(_ fd: Int32) {
         var collected = Data()
@@ -1272,38 +1363,22 @@ final class NativeTerminalSession {
             }
         }
 
-        let payload = collected
-        let eof = reachedEOF
-        if !payload.isEmpty || eof {
+        if !collected.isEmpty {
+            ingestPTYBytesOffMainActor(collected)
+        }
+        if reachedEOF {
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if !payload.isEmpty {
-                    self.grid.feed(payload)
-                    if let title = self.grid.windowTitle, !title.isEmpty, title != self.statusTitle {
-                        self.statusTitle = title
-                    }
-                    if let cwd = self.grid.reportedWorkingDirectory, !cwd.isEmpty, cwd != self.currentDirectory {
-                        self.currentDirectory = cwd
-                    }
-                    TerminalBufferBridge.shared.update(
-                        cwd: self.currentDirectory,
-                        plainText: self.grid.plainTextSnapshot(maxLines: 120)
-                    )
-                    self.outputVersion &+= 1
-                }
-                if eof {
-                    self.readSource?.cancel()
-                    self.readSource = nil
-                    self.masterFD = -1
-                    self.isRunning = false
-                }
+                self.readSource?.cancel()
+                self.readSource = nil
+                self.masterFD = -1
+                self.isRunning = false
             }
         }
     }
 
     private func appendSystemNotice(_ message: String) {
-        grid.appendSystemNotice(message)
-        TerminalBufferBridge.shared.update(cwd: currentDirectory, plainText: grid.plainTextSnapshot(maxLines: 120))
+        gridBox.withLockUnchecked { $0.appendSystemNotice(message) }
         outputVersion &+= 1
     }
 }

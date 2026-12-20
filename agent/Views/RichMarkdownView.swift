@@ -69,7 +69,9 @@ struct RichMarkdownView: View {
     }
 
     private var blocks: [MarkdownBlock] {
-        AppleMarkdownParser.parse(normalizedStreamingText, cacheResult: !isStreaming)
+        isStreaming
+            ? AppleMarkdownParser.parseStreaming(normalizedStreamingText)
+            : AppleMarkdownParser.parse(normalizedStreamingText, cacheResult: true)
     }
 
     var body: some View {
@@ -518,6 +520,76 @@ private enum AppleMarkdownParser {
         c.countLimit = 256
         return c
     }()
+
+    /// Incremental O(1)-amortized streaming parser: splits the document into top-level
+    /// blank-line-delimited chunks (respecting fenced code blocks), serves completed
+    /// prefix chunks from `NSCache`, and only re-parses the final incomplete tail.
+    static func parseStreaming(_ input: String) -> [MarkdownBlock] {
+        let normalized = input.replacingOccurrences(of: "\r\n", with: "\n")
+        guard !normalized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return []
+        }
+
+        let chunks = splitTopLevelChunks(normalized)
+        if chunks.count <= 1 {
+            return parse(normalized, cacheResult: false)
+        }
+
+        var combined: [MarkdownBlock] = []
+        combined.reserveCapacity(chunks.count * 2)
+        let lastIdx = chunks.count - 1
+        for (chunkIdx, chunk) in chunks.enumerated() {
+            let parsed = parse(chunk, cacheResult: chunkIdx < lastIdx)
+            for block in parsed {
+                combined.append(MarkdownBlock(id: "c\(chunkIdx)-\(block.id)", kind: block.kind))
+            }
+        }
+        return combined
+    }
+
+    private static func splitTopLevelChunks(_ text: String) -> [String] {
+        var chunks: [String] = []
+        var current: [String] = []
+        var inFence = false
+        var fenceChar: Character = "`"
+        var fenceLen = 0
+
+        for rawLine in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let line = String(rawLine)
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            if !inFence {
+                if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+                    let ch = trimmed.first!
+                    let run = trimmed.prefix(while: { $0 == ch }).count
+                    if run >= 3 {
+                        inFence = true
+                        fenceChar = ch
+                        fenceLen = run
+                    }
+                }
+            } else {
+                let run = trimmed.prefix(while: { $0 == fenceChar }).count
+                if run >= fenceLen && trimmed.dropFirst(run).trimmingCharacters(in: .whitespaces).isEmpty {
+                    inFence = false
+                }
+            }
+
+            if !inFence && trimmed.isEmpty {
+                if !current.isEmpty {
+                    chunks.append(current.joined(separator: "\n"))
+                    current.removeAll(keepingCapacity: true)
+                }
+            } else {
+                current.append(line)
+            }
+        }
+
+        if !current.isEmpty {
+            chunks.append(current.joined(separator: "\n"))
+        }
+        return chunks
+    }
 
     static func parse(_ input: String, cacheResult: Bool = true) -> [MarkdownBlock] {
         let cacheKey = input as NSString

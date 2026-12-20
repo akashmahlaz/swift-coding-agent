@@ -52,6 +52,7 @@ final class TerminalPanelStore {
 
     func ensureStarted(in directory: String?) {
         activeSession.startIfNeeded(in: directory)
+        activeSession.activateBufferBridge()
     }
 
     func addTab(in directory: String?) {
@@ -61,13 +62,13 @@ final class TerminalPanelStore {
         tabs.append(tab)
         activeTabID = tab.id
         session.startIfNeeded(in: directory)
-        TerminalBufferBridge.shared.update(cwd: session.currentDirectory, plainText: session.plainTextForBridge)
+        session.activateBufferBridge()
     }
 
     func selectTab(_ id: UUID) {
         guard let match = tabs.first(where: { $0.id == id }) else { return }
         activeTabID = match.id
-        TerminalBufferBridge.shared.update(cwd: match.session.currentDirectory, plainText: match.session.plainTextForBridge)
+        match.session.activateBufferBridge()
     }
 
     func killActiveTab(workspaceDirectory: String?, onAllClosed: () -> Void) {
@@ -82,13 +83,12 @@ final class TerminalPanelStore {
             tabs = [fresh]
             activeTabID = fresh.id
             isMaximized = false
-            TerminalBufferBridge.shared.update(cwd: fresh.session.currentDirectory, plainText: "")
+            fresh.activateBufferBridge()
             onAllClosed()
         } else {
             let nextIdx = min(idx, tabs.count - 1)
             activeTabID = tabs[nextIdx].id
-            let current = tabs[nextIdx].session
-            TerminalBufferBridge.shared.update(cwd: current.currentDirectory, plainText: current.plainTextForBridge)
+            tabs[nextIdx].session.activateBufferBridge()
         }
     }
 }
@@ -547,15 +547,16 @@ private final class TerminalGridNSView: NSView {
             needsDisplay = true
             return
         }
-        let grid = session.grid
+        let metrics: (isAlt: Bool, totalLines: Int, cols: Int) = session.withGrid { grid in
+            (grid.isUsingAlternateScreen, max(1, grid.totalLineCount), grid.cols)
+        }
         let clipSize = scrollView.contentView.bounds.size
-        let shouldStick = grid.isUsingAlternateScreen || forceStickToBottom || forceScrollToBottomOnNextSync || isNearBottom()
+        let shouldStick = metrics.isAlt || forceStickToBottom || forceScrollToBottomOnNextSync || isNearBottom()
         forceScrollToBottomOnNextSync = false
         let savedOrigin = scrollView.contentView.bounds.origin
 
-        let totalLines = max(1, grid.totalLineCount)
-        let contentHeight = max(clipSize.height, CGFloat(totalLines) * cellHeight + verticalInset * 2)
-        let targetWidth = max(clipSize.width, CGFloat(grid.cols) * cellWidth + horizontalInset * 2)
+        let contentHeight = max(clipSize.height, CGFloat(metrics.totalLines) * cellHeight + verticalInset * 2)
+        let targetWidth = max(clipSize.width, CGFloat(metrics.cols) * cellWidth + horizontalInset * 2)
 
         if abs(frame.size.height - contentHeight) > 0.5 || abs(frame.size.width - targetWidth) > 0.5 {
             super.setFrameSize(NSSize(width: targetWidth, height: contentHeight))
@@ -585,30 +586,61 @@ private final class TerminalGridNSView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let grid = session.grid
 
         // Fill base background
         Self.defaultBGColor.setFill()
         dirtyRect.fill()
 
-        let totalLines = grid.totalLineCount
-        guard totalLines > 0 else { return }
+        // Snapshot only the visible rows under the unfair lock so CoreText never blocks PTY I/O
+        struct RenderSnapshot {
+            let firstRow: Int
+            let rows: [[TerminalCell]]
+            let cols: Int
+            let cursorAbsRow: Int
+            let cursorCol: Int
+            let showCursor: Bool
+        }
 
-        let firstRow = max(0, Int(floor((dirtyRect.minY - verticalInset) / cellHeight)))
-        let lastRow = min(totalLines - 1, Int(ceil((dirtyRect.maxY - verticalInset) / cellHeight)))
-        guard firstRow <= lastRow else { return }
+        let minY = dirtyRect.minY
+        let maxY = dirtyRect.maxY
+        let vInset = verticalInset
+        let cHeight = cellHeight
+        let snapshot: RenderSnapshot? = session.withGrid { grid in
+            let totalLines = grid.totalLineCount
+            guard totalLines > 0 else { return nil }
+            let firstRow = max(0, Int(floor((minY - vInset) / cHeight)))
+            let lastRow = min(totalLines - 1, Int(ceil((maxY - vInset) / cHeight)))
+            guard firstRow <= lastRow else { return nil }
+            var rows: [[TerminalCell]] = []
+            rows.reserveCapacity(lastRow - firstRow + 1)
+            for r in firstRow...lastRow {
+                rows.append(grid.line(at: r) ?? [])
+            }
+            return RenderSnapshot(
+                firstRow: firstRow,
+                rows: rows,
+                cols: grid.cols,
+                cursorAbsRow: grid.absoluteCursorRow,
+                cursorCol: grid.cursorCol,
+                showCursor: grid.cursorVisible
+            )
+        }
+
+        guard let snapshot else { return }
 
         let normalizedSelection = normalizedSelectionRange()
-        let cursorAbsRow = grid.absoluteCursorRow
-        let cursorCol = grid.cursorCol
-        let showCursor = grid.cursorVisible
+        let cursorAbsRow = snapshot.cursorAbsRow
+        let cursorCol = snapshot.cursorCol
+        let showCursor = snapshot.showCursor
+        let gridCols = snapshot.cols
 
         // Flip text matrix once for crisp CoreText drawing inside flipped NSView
         ctx.saveGState()
         ctx.textMatrix = CGAffineTransform(scaleX: 1.0, y: -1.0)
 
-        for rowIdx in firstRow...lastRow {
-            guard let rowCells = grid.line(at: rowIdx) else { continue }
+        for (offset, rowCells) in snapshot.rows.enumerated() {
+            let rowIdx = snapshot.firstRow + offset
+            guard !rowCells.isEmpty else { continue }
             let rowY = verticalInset + CGFloat(rowIdx) * cellHeight
             let colCount = rowCells.count
 
@@ -691,7 +723,7 @@ private final class TerminalGridNSView: NSView {
             }
 
             // 3. Pass 3: Crisp block cursor on active cursor row
-            if showCursor && rowIdx == cursorAbsRow && cursorCol >= 0 && cursorCol < max(colCount, grid.cols) {
+            if showCursor && rowIdx == cursorAbsRow && cursorCol >= 0 && cursorCol < max(colCount, gridCols) {
                 let cursorRect = CGRect(
                     x: horizontalInset + CGFloat(cursorCol) * cellWidth,
                     y: rowY + 1.0,
@@ -757,9 +789,9 @@ private final class TerminalGridNSView: NSView {
 
     private func cellPosition(for event: NSEvent) -> CellPos {
         let pt = convert(event.locationInWindow, from: nil)
-        let total = max(1, session.grid.totalLineCount)
+        let (total, cols) = session.withGrid { (max(1, $0.totalLineCount), $0.cols) }
         let row = max(0, min(total - 1, Int(floor((pt.y - verticalInset) / cellHeight))))
-        let col = max(0, min(session.grid.cols - 1, Int(floor((pt.x - horizontalInset) / cellWidth))))
+        let col = max(0, min(cols - 1, Int(floor((pt.x - horizontalInset) / cellWidth))))
         return CellPos(row: row, col: col)
     }
 
@@ -783,7 +815,7 @@ private final class TerminalGridNSView: NSView {
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
         let pos = cellPosition(for: event)
-        if event.clickCount == 2, let rowCells = session.grid.line(at: pos.row) {
+        if event.clickCount == 2, let rowCells = session.withGrid({ $0.line(at: pos.row) }) {
             // Double-click selects contiguous word
             let isWordChar: (Character) -> Bool = { ch in
                 ch.isLetter || ch.isNumber || ch == "_" || ch == "-" || ch == "." || ch == "/"
@@ -829,7 +861,7 @@ private final class TerminalGridNSView: NSView {
             case "v":
                 if let paste = NSPasteboard.general.string(forType: .string), !paste.isEmpty {
                     forceScrollToBottomOnNextSync = true
-                    if session.grid.bracketedPasteMode {
+                    if session.withGrid({ $0.bracketedPasteMode }) {
                         session.write("\u{1B}[200~\(paste)\u{1B}[201~")
                     } else {
                         session.write(paste)
@@ -844,12 +876,14 @@ private final class TerminalGridNSView: NSView {
                 return true
             case "c":
                 if let (start, end) = normalizedSelectionRange() {
-                    let selected = session.grid.extractText(
-                        startRow: start.row,
-                        startCol: start.col,
-                        endRow: end.row,
-                        endCol: end.col
-                    )
+                    let selected = session.withGrid {
+                        $0.extractText(
+                            startRow: start.row,
+                            startCol: start.col,
+                            endRow: end.row,
+                            endCol: end.col
+                        )
+                    }
                     if !selected.isEmpty {
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(selected, forType: .string)
@@ -909,7 +943,7 @@ private final class TerminalGridNSView: NSView {
             }
         }
 
-        let appCursor = session.grid.applicationCursorKeys
+        let appCursor = session.withGrid { $0.applicationCursorKeys }
         switch event.keyCode {
         case 36, 76: // Return / Keypad Enter
             session.writeBytes([0x0D])

@@ -527,6 +527,23 @@ final class AgentRuntime {
             } else {
                 trace.networkCalls.append(metrics)
             }
+
+        case .toolProgress(let toolName, let target, let statusLine):
+            let cleanLine = statusLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanLine.isEmpty else { return }
+            let targetIdx = trace.steps.lastIndex(where: {
+                $0.toolName == toolName && $0.status == .running && ($0.detail?.contains(target) == true)
+            }) ?? trace.steps.lastIndex(where: {
+                $0.toolName == toolName && $0.status == .running
+            })
+            if let idx = targetIdx {
+                trace.steps[idx].runningTitle = cleanLine
+                trace.upsertTool(trace.steps[idx])
+            }
+            trace.phaseLabel = cleanLine
+            if isGenerating {
+                activeStatusText = cleanLine
+            }
         }
         activeTrace = trace
         publishLiveTrace(trace)

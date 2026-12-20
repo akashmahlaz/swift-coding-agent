@@ -109,6 +109,8 @@ private nonisolated enum LoginShellEnvironment {
         } catch {
             return nil
         }
+        // Close parent's write end immediately so EOF fires cleanly on child exit.
+        try? outPipe.fileHandleForWriting.close()
 
         let deadline = Date().addingTimeInterval(5.0)
         var data = Data()
@@ -218,23 +220,15 @@ nonisolated enum WorkspaceContextLoader {
     }
 
     private static func runQuickGit(_ args: [String], in dirURL: URL) -> String? {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        proc.arguments = args
-        proc.currentDirectoryURL = dirURL
-        proc.standardInput = FileHandle.nullDevice
-        let pipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = FileHandle.nullDevice
-        do {
-            try proc.run()
-        } catch {
-            return nil
-        }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-        guard proc.terminationStatus == 0 else { return nil }
-        return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result = CodingWorkspaceEngine.runBoundedProcess(
+            executable: "/usr/bin/git",
+            arguments: args,
+            cwd: dirURL,
+            timeoutSeconds: 4.0,
+            maxBytes: 262_144
+        )
+        guard result.exitCode == 0 && !result.timedOut else { return nil }
+        return result.output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
 
@@ -368,11 +362,13 @@ nonisolated enum EditCheckpointStore {
                 }
                 if (try? orig.write(to: url, options: .atomic)) != nil {
                     HashlineSnapshotStore.shared.invalidate(path: url.path)
+                    HybridPPRContextOracle.invalidate(path: url.path)
                     restored += 1
                 }
             } else {
                 if fm.fileExists(atPath: url.path), (try? fm.removeItem(at: url)) != nil {
                     HashlineSnapshotStore.shared.invalidate(path: url.path)
+                    HybridPPRContextOracle.invalidate(path: url.path)
                     removed += 1
                 }
             }
@@ -452,6 +448,7 @@ nonisolated enum EditCheckpointStore {
         do {
             try data.write(to: url, options: .atomic)
             HashlineSnapshotStore.shared.invalidate(path: url.path)
+            HybridPPRContextOracle.invalidate(path: url.path)
             return "Reverted \(url.lastPathComponent) to pre-edit checkpoint."
         } catch {
             return "Revert failed: \(error.localizedDescription)"
@@ -514,11 +511,13 @@ nonisolated enum EditCheckpointStore {
             if let orig = entry.originalData {
                 if (try? orig.write(to: entry.url, options: .atomic)) != nil {
                     HashlineSnapshotStore.shared.invalidate(path: entry.url.path)
+                    HybridPPRContextOracle.invalidate(path: entry.url.path)
                     restored += 1
                 }
             } else {
                 if (try? fm.removeItem(at: entry.url)) != nil {
                     HashlineSnapshotStore.shared.invalidate(path: entry.url.path)
+                    HybridPPRContextOracle.invalidate(path: entry.url.path)
                     restored += 1
                 }
             }
@@ -591,6 +590,8 @@ private nonisolated enum PostEditDiagnostics {
         } catch {
             return nil
         }
+        // Close parent's write end immediately so EOF fires cleanly on child exit.
+        try? errPipe.fileHandleForWriting.close()
 
         // Drain stderr via non-blocking poll() with 2.5s deadline (zero Thread.sleep, zero >64KB pipe deadlock)
         let readFD = errPipe.fileHandleForReading.fileDescriptor
@@ -669,6 +670,123 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                 continuation.resume(returning: work())
             }
         }
+    }
+
+    static func runOffCooperativePool<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            ioQueue.async {
+                do {
+                    continuation.resume(returning: try work())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    struct BoundedProcessResult: Sendable {
+        let output: String
+        let exitCode: Int
+        let timedOut: Bool
+    }
+
+    /// Executes a short-lived subprocess with strict pipe-EOF closure, non-blocking `poll()`,
+    /// byte-cap OOM protection, and `SIGTERM` -> `SIGKILL` process-group teardown on timeout.
+    static func runBoundedProcess(
+        executable: String,
+        arguments: [String],
+        cwd: URL? = nil,
+        env: [String: String]? = nil,
+        mergeStderr: Bool = false,
+        timeoutSeconds: TimeInterval = 15.0,
+        maxBytes: Int = 2_097_152
+    ) -> BoundedProcessResult {
+        guard FileManager.default.isExecutableFile(atPath: executable) else {
+            return BoundedProcessResult(output: "", exitCode: 127, timedOut: false)
+        }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = arguments
+        if let cwd, FileManager.default.fileExists(atPath: cwd.path) {
+            proc.currentDirectoryURL = cwd
+        }
+        if let env {
+            proc.environment = env
+        }
+        proc.standardInput = FileHandle.nullDevice
+
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = mergeStderr ? outPipe : FileHandle.nullDevice
+
+        do {
+            try proc.run()
+        } catch {
+            return BoundedProcessResult(output: "", exitCode: 1, timedOut: false)
+        }
+        // Close parent's write end immediately so EOF triggers cleanly when child exits.
+        try? outPipe.fileHandleForWriting.close()
+
+        let pid = proc.processIdentifier
+        if pid > 0 { _ = setpgid(pid, pid) }
+
+        let readFD = outPipe.fileHandleForReading.fileDescriptor
+        let deadline = Date().addingTimeInterval(max(0.5, timeoutSeconds))
+        let cap = max(4096, maxBytes)
+        var buffer = Data()
+        var chunk = [UInt8](repeating: 0, count: 16_384)
+        var timedOut = false
+
+        while true {
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                timedOut = true
+                break
+            }
+            var pfd = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
+            let pollMs = Int32(min(100, max(10, remaining * 1000)))
+            let ready = poll(&pfd, 1, pollMs)
+            if ready > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
+                let n = read(readFD, &chunk, chunk.count)
+                if n > 0 {
+                    if buffer.count < cap {
+                        let room = cap - buffer.count
+                        buffer.append(contentsOf: chunk[0..<min(n, room)])
+                    }
+                } else {
+                    break
+                }
+            } else if ready > 0 && (pfd.revents & Int16(POLLHUP | POLLERR)) != 0 {
+                while true {
+                    let n = read(readFD, &chunk, chunk.count)
+                    if n <= 0 { break }
+                    if buffer.count < cap {
+                        let room = cap - buffer.count
+                        buffer.append(contentsOf: chunk[0..<min(n, room)])
+                    }
+                }
+                break
+            } else if ready == 0 && !proc.isRunning {
+                break
+            }
+        }
+
+        if timedOut {
+            if pid > 0 { _ = kill(-pid, SIGTERM) }
+            if proc.isRunning { proc.terminate() }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
+                if proc.isRunning {
+                    if pid > 0 { _ = kill(-pid, SIGKILL) }
+                }
+            }
+        } else {
+            proc.waitUntilExit()
+        }
+        try? outPipe.fileHandleForReading.close()
+
+        let text = String(data: buffer, encoding: .utf8) ?? String(decoding: buffer, as: UTF8.self)
+        let code = timedOut ? 124 : Int(proc.terminationStatus)
+        return BoundedProcessResult(output: text, exitCode: code, timedOut: timedOut)
     }
 
     private static let ignoredDirectoryNames: Set<String> = [
@@ -852,25 +970,14 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
     }
 
     private func runRipgrepFiles(rgPath: String, glob: String, rootURL: URL, limit: Int) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: rgPath)
-        process.arguments = ["--files", "--iglob", glob, rootURL.path]
-        process.standardInput = FileHandle.nullDevice
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
-
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-
-        let text = String(data: data, encoding: .utf8) ?? ""
+        let result = Self.runBoundedProcess(
+            executable: rgPath,
+            arguments: ["--files", "--iglob", glob, rootURL.path],
+            timeoutSeconds: 15.0,
+            maxBytes: 2_097_152
+        )
+        if result.timedOut { return nil }
+        let text = result.output
         let rawLines = text.components(separatedBy: .newlines).filter { !$0.isEmpty }
         if rawLines.isEmpty {
             return "No files matched \"\(glob)\" in \(rootURL.path)."
@@ -1072,8 +1179,6 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
         fileGlob: String?,
         limit: Int
     ) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: rgPath)
         var args = [
             "--line-number",
             "--no-heading",
@@ -1086,23 +1191,14 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
             args.append(contentsOf: ["--glob", glob])
         }
         args.append(contentsOf: ["--", query, rootURL.path])
-        process.arguments = args
-        process.standardInput = FileHandle.nullDevice
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-
-        do {
-            try process.run()
-        } catch {
-            return nil
-        }
-
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-
-        let text = String(data: data, encoding: .utf8) ?? ""
+        let result = Self.runBoundedProcess(
+            executable: rgPath,
+            arguments: args,
+            timeoutSeconds: 15.0,
+            maxBytes: 2_097_152
+        )
+        if result.timedOut { return nil }
+        let text = result.output
         let rawLines = text.components(separatedBy: .newlines).filter { !$0.isEmpty }
         if rawLines.isEmpty {
             return "No matches for \"\(query)\" in \(rootURL.path)."
@@ -1232,6 +1328,8 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                     return "Error: failed to UTF-8 encode content."
                 }
                 try data.write(to: url, options: .atomic)
+                HashlineSnapshotStore.shared.invalidate(path: url.path)
+                HybridPPRContextOracle.invalidate(path: url.path)
                 let lineCount = newText.isEmpty ? 0 : newText.components(separatedBy: .newlines).count
                 return existed
                     ? "Wrote \(url.path) (\(lineCount) lines, atomic)."
@@ -1358,6 +1456,8 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                 return "Error: failed to encode updated file."
             }
             try outData.write(to: url, options: .atomic)
+            HashlineSnapshotStore.shared.invalidate(path: url.path)
+            HybridPPRContextOracle.invalidate(path: url.path)
             let diff = buildCompactUnifiedDiff(original: originalText, updated: updatedText, maxLines: 45)
             var response = "Edit applied successfully to \(url.path)\(matchNote) (atomic).\n\(diff)"
             if let diag = PostEditDiagnostics.check(url: url) {
@@ -1604,6 +1704,7 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                     }
                     try Data(content.utf8).write(to: url, options: .atomic)
                     HashlineSnapshotStore.shared.invalidate(path: url.path)
+                    HybridPPRContextOracle.invalidate(path: url.path)
                     appliedBackups.append((url, prev))
                     summaries.append("+ Added \(url.path)")
                     if let d = PostEditDiagnostics.check(url: url) { diagnostics.append(d) }
@@ -1613,6 +1714,7 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                     if saveCheckpoints, let prev { EditCheckpointStore.savePreEditBackup(of: url, originalData: prev) }
                     try fm.removeItem(at: url)
                     HashlineSnapshotStore.shared.invalidate(path: url.path)
+                    HybridPPRContextOracle.invalidate(path: url.path)
                     appliedBackups.append((url, prev))
                     summaries.append("- Deleted \(url.path)")
 
@@ -1625,6 +1727,7 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                     }
                     try Data(updatedText.utf8).write(to: targetURL, options: .atomic)
                     HashlineSnapshotStore.shared.invalidate(path: targetURL.path)
+                    HybridPPRContextOracle.invalidate(path: targetURL.path)
                     appliedBackups.append((targetURL, targetURL == url ? origData : (try? Data(contentsOf: targetURL))))
                     if let moveTo, moveTo.path != url.path {
                         if saveCheckpoints {
@@ -1632,6 +1735,7 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                         }
                         try fm.removeItem(at: url)
                         HashlineSnapshotStore.shared.invalidate(path: url.path)
+                        HybridPPRContextOracle.invalidate(path: url.path)
                         appliedBackups.append((url, origData))
                     }
                     let diff = buildCompactUnifiedDiff(original: origText, updated: updatedText, maxLines: 25)
@@ -1915,6 +2019,7 @@ private nonisolated final class IsolatedZshInvocation: @unchecked Sendable {
                 var chunk = [UInt8](repeating: 0, count: 16_384)
                 var timedOut = false
                 var cancelled = false
+                var lastProgressEmit = Date.distantPast
 
                 while true {
                     if stateLock.withLock({ $0.cancelled }) {
@@ -1941,6 +2046,22 @@ private nonisolated final class IsolatedZshInvocation: @unchecked Sendable {
                                 if bytesRead > room { overflowTruncated = true }
                             } else {
                                 overflowTruncated = true
+                            }
+                            let now = Date()
+                            if now.timeIntervalSince(lastProgressEmit) >= 0.25 {
+                                lastProgressEmit = now
+                                let tailSlice = String(decoding: chunk[0..<bytesRead], as: UTF8.self)
+                                if let lastLine = tailSlice.components(separatedBy: .newlines)
+                                    .reversed()
+                                    .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                                    .first(where: { !$0.isEmpty }) {
+                                    let clean = lastLine.count > 96 ? String(lastLine.prefix(96)) + "…" : lastLine
+                                    ExecutionTraceBus.shared.emit(.toolProgress(
+                                        toolName: "run_shell",
+                                        target: command,
+                                        statusLine: clean
+                                    ))
+                                }
                             }
                         } else {
                             break // Clean EOF
@@ -1994,5 +2115,430 @@ private nonisolated final class IsolatedZshInvocation: @unchecked Sendable {
                 ))
             }
         }
+    }
+}
+
+// MARK: - Managed Background Process Manager (Dev Servers, Watchers, Test Runners)
+
+/// Supervises long-running background processes (`start_process`, `read_process_output`, `stop_process`)
+/// with per-process 256 KB lock-protected ring buffers, non-blocking kqueue `DispatchSourceRead`,
+/// and guaranteed `setpgid` process-group `SIGTERM` -> `SIGKILL` teardown.
+nonisolated final class ManagedBackgroundProcessManager: Sendable {
+    static let shared = ManagedBackgroundProcessManager()
+
+    private static let maxRingBytes = 256 * 1024
+    private static let maxConcurrentProcesses = 12
+
+    private final class ManagedProcess: @unchecked Sendable {
+        let id: String
+        let command: String
+        let cwd: String
+        let startedAt: Date
+        let process: Process
+        let pid: pid_t
+        let outPipe: Pipe
+        var readSource: (any DispatchSourceRead)?
+        var ringBuffer = Data()
+        var totalBytesSeen: Int = 0
+        var isRunning: Bool = true
+        var exitCode: Int32? = nil
+
+        init(id: String, command: String, cwd: String, process: Process, pid: pid_t, outPipe: Pipe) {
+            self.id = id
+            self.command = command
+            self.cwd = cwd
+            self.startedAt = Date()
+            self.process = process
+            self.pid = pid
+            self.outPipe = outPipe
+        }
+    }
+
+    private let ioQueue = DispatchQueue(label: "akash.agent.bgproc.io", qos: .userInitiated)
+    private let lock = OSAllocatedUnfairLock<[String: ManagedProcess]>(uncheckedState: [:])
+
+    private init() {}
+
+    func startProcess(command: String, workingDirectory: String? = nil) -> String {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Error: command cannot be empty." }
+
+        let activeCount = lock.withLockUnchecked { $0.values.filter(\.isRunning).count }
+        if activeCount >= Self.maxConcurrentProcesses {
+            return "Error: maximum concurrent background processes (\(Self.maxConcurrentProcesses)) reached. Stop an existing process first."
+        }
+
+        let cwdURL = WorkspaceContextBridge.shared.resolveURL(for: workingDirectory)
+        let effectiveCwd = FileManager.default.fileExists(atPath: cwdURL.path)
+            ? cwdURL
+            : URL(fileURLWithPath: NSHomeDirectory())
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        proc.arguments = ["-f", "-c", trimmed]
+        proc.currentDirectoryURL = effectiveCwd
+        proc.environment = LoginShellEnvironment.resolvedEnvironment()
+        proc.standardInput = FileHandle.nullDevice
+
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = outPipe
+
+        do {
+            try proc.run()
+        } catch {
+            return "Error starting background process: \(error.localizedDescription)"
+        }
+
+        // Close parent write end immediately so EOF fires cleanly on exit.
+        try? outPipe.fileHandleForWriting.close()
+
+        let pid = proc.processIdentifier
+        if pid > 0 { _ = setpgid(pid, pid) }
+
+        let readFD = outPipe.fileHandleForReading.fileDescriptor
+        let flags = fcntl(readFD, F_GETFL)
+        if flags >= 0 { _ = fcntl(readFD, F_SETFL, flags | O_NONBLOCK) }
+
+        let id = "proc_" + String(UUID().uuidString.prefix(8).lowercased())
+        let entry = ManagedProcess(
+            id: id,
+            command: trimmed,
+            cwd: effectiveCwd.path,
+            process: proc,
+            pid: pid,
+            outPipe: outPipe
+        )
+
+        let source = DispatchSource.makeReadSource(fileDescriptor: readFD, queue: ioQueue)
+        source.setEventHandler { [weak self] in
+            self?.drainFD(id: id, fd: readFD)
+        }
+        source.setCancelHandler {
+            try? outPipe.fileHandleForReading.close()
+        }
+        entry.readSource = source
+
+        proc.terminationHandler = { [weak self] finished in
+            guard let self else { return }
+            self.lock.withLockUnchecked { map in
+                guard let item = map[id] else { return }
+                item.isRunning = false
+                item.exitCode = finished.terminationStatus
+            }
+        }
+
+        lock.withLockUnchecked { map in
+            map[id] = entry
+        }
+        source.resume()
+
+        return "Started background process \(id) (pid \(pid)) in \(effectiveCwd.path)\nCommand: \(trimmed)\nUse read_process_output(process_id: \"\(id)\") to inspect logs and stop_process(process_id: \"\(id)\") when done."
+    }
+
+    private func drainFD(id: String, fd: Int32) {
+        var collected = Data()
+        var chunk = [UInt8](repeating: 0, count: 8192)
+        var reachedEOF = false
+
+        while true {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n > 0 {
+                collected.append(contentsOf: chunk[0..<n])
+                if collected.count >= 65_536 { break }
+            } else if n == 0 {
+                reachedEOF = true
+                break
+            } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                reachedEOF = true
+                break
+            }
+        }
+
+        let cancelSource: (any DispatchSourceRead)? = lock.withLockUnchecked { map in
+            guard let item = map[id] else { return nil }
+            if !collected.isEmpty {
+                item.totalBytesSeen += collected.count
+                item.ringBuffer.append(collected)
+                if item.ringBuffer.count > Self.maxRingBytes {
+                    item.ringBuffer.removeFirst(item.ringBuffer.count - Self.maxRingBytes)
+                }
+            }
+            if reachedEOF {
+                let src = item.readSource
+                item.readSource = nil
+                return src
+            }
+            return nil
+        }
+        cancelSource?.cancel()
+    }
+
+    func readOutput(processID: String, tailLines: Int = 80) -> String {
+        let key = processID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return "Error: process_id is required." }
+
+        let snapshot: (command: String, cwd: String, running: Bool, exitCode: Int32?, uptime: TimeInterval, totalBytes: Int, data: Data)? = lock.withLockUnchecked { map in
+            guard let item = map[key] else { return nil }
+            return (item.command, item.cwd, item.isRunning, item.exitCode, Date().timeIntervalSince(item.startedAt), item.totalBytesSeen, item.ringBuffer)
+        }
+
+        guard let snapshot else {
+            let active = lock.withLockUnchecked { Array($0.keys).sorted() }
+            let hint = active.isEmpty ? "No active background processes." : "Known IDs: \(active.joined(separator: ", "))"
+            return "Error: unknown process_id \"\(key)\". \(hint)"
+        }
+
+        let status = snapshot.running
+            ? "running (uptime \(String(format: "%.1fs", snapshot.uptime)))"
+            : "exited (code \(snapshot.exitCode ?? 0))"
+        let text = String(decoding: snapshot.data, as: UTF8.self)
+        let clamped = max(5, min(tailLines, 200))
+        let lines = text.components(separatedBy: .newlines)
+        let slice = lines.suffix(clamped).joined(separator: "\n").trimmingCharacters(in: .newlines)
+        let capped = slice.count > 16_000 ? String(slice.suffix(16_000)) : slice
+        let body = capped.isEmpty ? "(no output yet)" : capped
+        return "Process \(key) [\(status)] | cwd: \(snapshot.cwd) | bytes: \(snapshot.totalBytes)\nCommand: \(snapshot.command)\n---\n\(body)"
+    }
+
+    func stopProcess(processID: String) -> String {
+        let key = processID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return "Error: process_id is required." }
+
+        let removed: ManagedProcess? = lock.withLockUnchecked { map in
+            map.removeValue(forKey: key)
+        }
+        guard let entry = removed else {
+            return "Error: process \"\(key)\" is not running or already stopped."
+        }
+
+        let src = entry.readSource
+        entry.readSource = nil
+        src?.cancel()
+
+        let pid = entry.pid
+        let proc = entry.process
+        if pid > 0 {
+            _ = kill(-pid, SIGTERM)
+        }
+        if proc.isRunning {
+            proc.terminate()
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) {
+                if proc.isRunning {
+                    if pid > 0 { _ = kill(-pid, SIGKILL) }
+                }
+            }
+        }
+
+        let tail = String(decoding: entry.ringBuffer, as: UTF8.self)
+            .components(separatedBy: .newlines)
+            .suffix(15)
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .newlines)
+        let suffix = tail.isEmpty ? "" : "\nLast output:\n\(tail)"
+        return "Stopped background process \(key) (pid \(pid), process group terminated).\(suffix)"
+    }
+
+    func stopAll() {
+        let allIDs = lock.withLockUnchecked { Array($0.keys) }
+        for id in allIDs {
+            _ = stopProcess(processID: id)
+        }
+    }
+}
+
+// MARK: - One-Shot Project Diagnostics Engine (Auto-Detects Toolchain & Anchors Errors)
+
+/// Auto-detects the workspace toolchain (SwiftPM, Xcode, TypeScript, Cargo, Go, Python, Gradle)
+/// and runs a fast non-destructive typecheck/build returning structured `file:line:col` diagnostics
+/// with anchored source context.
+nonisolated enum ProjectDiagnosticsEngine {
+    private struct DetectedToolchain {
+        let label: String
+        let command: String
+    }
+
+    static func run(path: String? = nil, timeoutSeconds: Int = 90) -> String {
+        let rootURL = WorkspaceContextBridge.shared.resolveURL(for: path)
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: rootURL.path, isDirectory: &isDir) else {
+            return "Error: path does not exist: \(rootURL.path)"
+        }
+        let dirURL = isDir.boolValue ? rootURL : rootURL.deletingLastPathComponent()
+        let clampedTimeout = TimeInterval(max(10, min(timeoutSeconds, 300)))
+
+        guard let toolchain = detectToolchain(in: dirURL) else {
+            return "No supported project manifest detected in \(dirURL.path) (checked Package.swift, *.xcodeproj, tsconfig.json, Cargo.toml, go.mod, pyproject.toml, build.gradle). Use run_shell with your build command."
+        }
+
+        let result = CodingWorkspaceEngine.runBoundedProcess(
+            executable: "/bin/zsh",
+            arguments: ["-f", "-c", toolchain.command],
+            cwd: dirURL,
+            env: LoginShellEnvironment.resolvedEnvironment(),
+            mergeStderr: true,
+            timeoutSeconds: clampedTimeout,
+            maxBytes: 2_097_152
+        )
+
+        if result.timedOut {
+            return "Project diagnostics (\(toolchain.label)) timed out after \(Int(clampedTimeout))s.\nCommand: \(toolchain.command)"
+        }
+
+        let raw = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.exitCode == 0 {
+            let warningLines = extractDiagnosticLines(from: raw, warningsOnly: true)
+            if warningLines.isEmpty {
+                return "Project diagnostics (\(toolchain.label)): 0 errors, 0 warnings.\nCommand: \(toolchain.command)"
+            }
+            let preview = warningLines.prefix(20).joined(separator: "\n")
+            return "Project diagnostics (\(toolchain.label)): 0 errors, \(warningLines.count) warning(s).\nCommand: \(toolchain.command)\n\(preview)"
+        }
+
+        let diagLines = extractDiagnosticLines(from: raw, warningsOnly: false)
+        let body: String
+        if !diagLines.isEmpty {
+            body = diagLines.prefix(40).joined(separator: "\n")
+        } else {
+            body = raw.count > 8_000 ? String(raw.suffix(8_000)) : raw
+        }
+
+        var response = "Project diagnostics (\(toolchain.label)) failed [exit \(result.exitCode)]:\nCommand: \(toolchain.command)\n\(body)"
+        if let anchored = CompilerDiagnosticAnchorer.annotateIfNeeded(output: raw, workspaceRoot: dirURL) {
+            response += "\n\n\(anchored)"
+        }
+        return response
+    }
+
+    private static func detectToolchain(in dirURL: URL) -> DetectedToolchain? {
+        let fm = FileManager.default
+        let exists: (String) -> Bool = { fm.fileExists(atPath: dirURL.appendingPathComponent($0).path) }
+
+        if exists("Package.swift") {
+            return DetectedToolchain(label: "SwiftPM", command: "swift build")
+        }
+        if let items = try? fm.contentsOfDirectory(atPath: dirURL.path),
+           let xcodeproj = items.first(where: { $0.hasSuffix(".xcodeproj") }) {
+            let escaped = xcodeproj.replacingOccurrences(of: "'", with: "'\\''")
+            let scheme = String(xcodeproj.dropLast(".xcodeproj".count)).replacingOccurrences(of: "'", with: "'\\''")
+            return DetectedToolchain(
+                label: "Xcode (\(xcodeproj))",
+                command: "xcodebuild -project '\(escaped)' -scheme '\(scheme)' CODE_SIGNING_ALLOWED=NO build"
+            )
+        }
+        if exists("tsconfig.json") {
+            return DetectedToolchain(label: "TypeScript", command: "npx --no-install tsc --noEmit 2>&1 || tsc --noEmit")
+        }
+        if exists("Cargo.toml") {
+            return DetectedToolchain(label: "Rust / Cargo", command: "cargo check --message-format=short")
+        }
+        if exists("go.mod") {
+            return DetectedToolchain(label: "Go", command: "go vet ./...")
+        }
+        if exists("pyproject.toml") || exists("setup.py") || exists("requirements.txt") {
+            for pyright in ["/opt/homebrew/bin/pyright", "/usr/local/bin/pyright"] where fm.isExecutableFile(atPath: pyright) {
+                return DetectedToolchain(label: "Python (Pyright)", command: "\(pyright)")
+            }
+            return DetectedToolchain(label: "Python (compileall)", command: "python3 -m compileall -q .")
+        }
+        if exists("build.gradle") || exists("build.gradle.kts") {
+            let runner = exists("gradlew") ? "./gradlew" : "gradle"
+            return DetectedToolchain(label: "Gradle", command: "\(runner) testClasses --console=plain")
+        }
+        return nil
+    }
+
+    private static func extractDiagnosticLines(from output: String, warningsOnly: Bool) -> [String] {
+        var hits: [String] = []
+        for rawLine in output.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            let lower = line.lowercased()
+            if warningsOnly {
+                if lower.contains("warning:") { hits.append(line) }
+            } else {
+                if lower.contains("error:") || lower.contains("warning:") || lower.contains("error ts") || lower.contains("fatal error:") {
+                    hits.append(line)
+                }
+            }
+        }
+        return hits
+    }
+}
+
+// MARK: - Structured Git Inspection Engine (`status`, `diff`, `log`, `blame`)
+
+/// Timeout-bounded, token-capped native git inspection engine (`git_inspect`).
+nonisolated enum GitInspectEngine {
+    private static let maxOutputChars = 24_000
+
+    static func inspect(operation: String, path: String? = nil, target: String? = nil, limit: Int = 20) -> String {
+        let op = operation.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rootURL = WorkspaceContextBridge.shared.resolveURL(for: path)
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: rootURL.path, isDirectory: &isDir) else {
+            return "Error: path does not exist: \(rootURL.path)"
+        }
+        let cwd = isDir.boolValue ? rootURL : rootURL.deletingLastPathComponent()
+        let cleanTarget = target?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var args: [String]
+        switch op {
+        case "status":
+            args = ["status", "--short", "--branch"]
+        case "diff":
+            if let t = cleanTarget, !t.isEmpty {
+                if t == "staged" || t == "--staged" || t == "--cached" {
+                    args = ["diff", "--cached"]
+                } else {
+                    args = ["diff", t]
+                }
+            } else {
+                args = ["diff"]
+            }
+        case "log":
+            let n = max(1, min(limit, 80))
+            args = ["log", "-n", "\(n)", "--oneline", "--decorate", "--stat"]
+            if let t = cleanTarget, !t.isEmpty {
+                args.append(contentsOf: ["--", t])
+            }
+        case "blame":
+            guard let t = cleanTarget, !t.isEmpty else {
+                return "Error: git_inspect(operation: 'blame') requires 'target' (relative or absolute file path)."
+            }
+            let n = max(1, min(limit, 250))
+            args = ["blame", "-L", "1,\(n)", "--", t]
+        default:
+            return "Error: unsupported git_inspect operation '\(op)'. Use 'status', 'diff', 'log', or 'blame'."
+        }
+
+        let result = CodingWorkspaceEngine.runBoundedProcess(
+            executable: "/usr/bin/git",
+            arguments: args,
+            cwd: cwd,
+            mergeStderr: true,
+            timeoutSeconds: 15.0,
+            maxBytes: 262_144
+        )
+        if result.timedOut {
+            return "Error: git \(op) timed out after 15s."
+        }
+        let trimmed = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if result.exitCode != 0 {
+            return "git \(op) failed [exit \(result.exitCode)]:\n\(trimmed)"
+        }
+        if trimmed.isEmpty {
+            return "git \(op): (clean / no output)"
+        }
+        if trimmed.count > maxOutputChars {
+            return String(trimmed.prefix(maxOutputChars)) + "\n… [Truncated at \(maxOutputChars) chars; narrow target or limit]"
+        }
+        return trimmed
     }
 }

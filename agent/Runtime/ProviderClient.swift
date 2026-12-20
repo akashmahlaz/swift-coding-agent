@@ -87,6 +87,81 @@ nonisolated enum ProviderClientError: LocalizedError {
     }
 }
 
+// MARK: - Gemini 3/4 Thought-Signature Round-Trip Store & HTTP Retry-After Hint Store
+
+/// Preserves opaque `thoughtSignature` tokens emitted alongside Gemini `functionCall` parts
+/// across `ExternalLanguageModelExecutor.sanitizeChatTurns` call-ID remapping so multi-turn
+/// Gemini 3/4 function calling never fails with HTTP 400.
+nonisolated final class GeminiThoughtSignatureStore: Sendable {
+    static let shared = GeminiThoughtSignatureStore()
+
+    private struct State {
+        var signatures: [String: String] = [:]
+        var order: [String] = []
+    }
+
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+    private static let maxEntries = 512
+
+    private init() {}
+
+    func store(signature: String, for callID: String) {
+        guard !signature.isEmpty, !callID.isEmpty else { return }
+        lock.withLock { state in
+            if state.signatures[callID] == nil {
+                state.order.append(callID)
+            }
+            state.signatures[callID] = signature
+            if state.order.count > Self.maxEntries {
+                let overflow = state.order.count - Self.maxEntries
+                for stale in state.order.prefix(overflow) {
+                    state.signatures.removeValue(forKey: stale)
+                }
+                state.order.removeFirst(overflow)
+            }
+        }
+    }
+
+    func alias(from rawID: String, to safeID: String) {
+        guard rawID != safeID, !rawID.isEmpty, !safeID.isEmpty else { return }
+        lock.withLock { state in
+            guard let sig = state.signatures[rawID] else { return }
+            if state.signatures[safeID] == nil {
+                state.order.append(safeID)
+            }
+            state.signatures[safeID] = sig
+        }
+    }
+
+    func signature(for callID: String) -> String? {
+        lock.withLock { $0.signatures[callID] }
+    }
+}
+
+/// Stores the latest HTTP `Retry-After` delay (in seconds) returned by a rate-limited provider
+/// so `ExternalLanguageModelExecutor` backs off cleanly before retrying.
+nonisolated final class ProviderRetryHintStore: Sendable {
+    static let shared = ProviderRetryHintStore()
+
+    private let lock = OSAllocatedUnfairLock<Double?>(initialState: nil)
+
+    private init() {}
+
+    func recordRetryAfter(seconds: Double?) {
+        guard let seconds, seconds.isFinite, seconds > 0 else { return }
+        let clamped = min(30.0, max(0.25, seconds))
+        lock.withLock { $0 = clamped }
+    }
+
+    func consumeRetryAfter() -> Double? {
+        lock.withLock { val in
+            let out = val
+            val = nil
+            return out
+        }
+    }
+}
+
 // MARK: - Official Apple URLSessionTaskDelegate for Real Millisecond Network Telemetry
 
 private nonisolated final class ProviderTaskMetricsDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
@@ -467,7 +542,7 @@ nonisolated enum ProviderClient {
 
         var body: [String: Any] = [
             "model": modelID,
-            "max_tokens": 8192,
+            "max_tokens": Self.anthropicMaxTokens(for: modelID),
             "stream": true,
             "messages": cachedMessagesPayload,
         ]
@@ -646,12 +721,16 @@ nonisolated enum ProviderClient {
                     let argsObj = (try? JSONSerialization.jsonObject(
                         with: Data(call.argumentsJSON.utf8)
                     ) as? [String: Any]) ?? [:]
-                    return [
+                    var part: [String: Any] = [
                         "functionCall": [
                             "name": call.name,
                             "args": argsObj,
                         ]
                     ]
+                    if let sig = GeminiThoughtSignatureStore.shared.signature(for: call.id) {
+                        part["thoughtSignature"] = sig
+                    }
+                    return part
                 }
                 contents.append(["role": "model", "parts": parts])
                 continue
@@ -756,10 +835,14 @@ nonisolated enum ProviderClient {
                     }
                 } else if let fnCall = part["functionCall"] as? [String: Any],
                           let name = fnCall["name"] as? String {
+                    let callID = UUID().uuidString
+                    if let sig = part["thoughtSignature"] as? String, !sig.isEmpty {
+                        GeminiThoughtSignatureStore.shared.store(signature: sig, for: callID)
+                    }
                     let argsObj = fnCall["args"] as? [String: Any] ?? [:]
                     let argsData = (try? JSONSerialization.data(withJSONObject: argsObj)) ?? Data("{}".utf8)
                     let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
-                    continuation.yield(.toolCall(id: UUID().uuidString, name: name, argumentsDelta: argsStr))
+                    continuation.yield(.toolCall(id: callID, name: name, argumentsDelta: argsStr))
                 }
             }
         }
@@ -1207,9 +1290,25 @@ nonisolated enum ProviderClient {
         }
     }
 
+    /// Returns an appropriate `max_tokens` ceiling for Anthropic Claude models (8,192 for legacy
+    /// Claude 3.0/3.5 models; 16,384 for Claude 3.7/4/4.5/4.6 so large diffs never truncate).
+    static func anthropicMaxTokens(for modelID: String) -> Int {
+        let lower = modelID.lowercased()
+        if lower.contains("claude-3-5") || lower.contains("claude-3.5")
+            || lower.contains("claude-3-opus") || lower.contains("claude-3-sonnet")
+            || lower.contains("claude-3-haiku") || lower.contains("claude-2") {
+            return 8192
+        }
+        return 16384
+    }
+
     private static func validateStreamHTTP(response: URLResponse, bytes: URLSession.AsyncBytes) async throws {
         guard let http = response as? HTTPURLResponse else { return }
         guard (200...299).contains(http.statusCode) else {
+            if let retryHeader = http.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines),
+               let seconds = Double(retryHeader) {
+                ProviderRetryHintStore.shared.recordRetryAfter(seconds: seconds)
+            }
             var collected = ""
             for try await line in bytes.lines {
                 collected += line

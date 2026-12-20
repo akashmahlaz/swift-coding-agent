@@ -430,6 +430,7 @@ nonisolated enum ExecutionTraceBusEvent: Sendable {
     case networkCallStarted(id: UUID, host: String, path: String)
     case networkConnected(NetworkCallMetrics)
     case networkMetricsCompleted(NetworkCallMetrics)
+    case toolProgress(toolName: String, target: String, statusLine: String)
 }
 
 /// Thread-safe bridge forwarding real `URLSessionTaskMetrics` events from `ExternalLanguageModelExecutor`

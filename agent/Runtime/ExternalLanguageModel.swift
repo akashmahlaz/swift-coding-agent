@@ -112,6 +112,8 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         var activeHistory = history
         var didRetry401 = false
         var didRetry400Clean = false
+        var transientAttempt = 0
+        let maxTransientRetries = 3
 
         while true {
             var emittedAnyOutput = false
@@ -199,8 +201,41 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                     continue
                 }
                 throw ProviderClientError.httpError(code, detail)
+            } catch let ProviderClientError.httpError(code, _) where Self.isTransientHTTPStatus(code) && !emittedAnyOutput && transientAttempt < maxTransientRetries {
+                transientAttempt += 1
+                let retryAfter = ProviderRetryHintStore.shared.consumeRetryAfter()
+                let delay = Self.transientBackoffSeconds(attempt: transientAttempt, retryAfter: retryAfter)
+                try await Task.sleep(for: .seconds(delay))
+                continue
+            } catch let urlError as URLError where Self.isTransientURLError(urlError) && !emittedAnyOutput && transientAttempt < maxTransientRetries {
+                transientAttempt += 1
+                let delay = Self.transientBackoffSeconds(attempt: transientAttempt, retryAfter: nil)
+                try await Task.sleep(for: .seconds(delay))
+                continue
             }
         }
+    }
+
+    static func isTransientHTTPStatus(_ code: Int) -> Bool {
+        code == 429 || code == 500 || code == 502 || code == 503 || code == 529
+    }
+
+    static func isTransientURLError(_ error: URLError) -> Bool {
+        switch error.code {
+        case .networkConnectionLost, .timedOut, .cannotConnectToHost, .dnsLookupFailed, .notConnectedToInternet:
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func transientBackoffSeconds(attempt: Int, retryAfter: Double?) -> Double {
+        if let retryAfter, retryAfter.isFinite, retryAfter > 0 {
+            return min(30.0, max(0.25, retryAfter))
+        }
+        let base = pow(2.0, Double(max(0, attempt - 1))) * 0.75
+        let jitter = Double.random(in: 0.0...0.35)
+        return min(12.0, base + jitter)
     }
 
     struct CompactionStats: Sendable {
@@ -418,6 +453,7 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                     }
                     callSeq += 1
                     let safeID = makeProviderSafeCallID(rawID: call.id, sequence: callSeq)
+                    GeminiThoughtSignatureStore.shared.alias(from: call.id, to: safeID)
                     let safeArgs = normalizeJSONObjectString(call.argumentsJSON)
                     validCalls.append(ChatToolCall(id: safeID, name: call.name, argumentsJSON: safeArgs))
                     let outContent = matchedOut.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

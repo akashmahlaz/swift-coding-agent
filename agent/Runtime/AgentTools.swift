@@ -90,11 +90,14 @@ nonisolated enum AgentToolRegistry {
             FetchWebpageTool(),
             FindFilesTool(),
             GetCurrentDateTimeTool(),
+            GitInspectTool(),
             LSPQueryTool(),
             OpenURLTool(),
+            ProjectDiagnosticsTool(),
             RaceInShadowTool(),
             RankContextTool(),
             ReadFileTool(),
+            ReadProcessOutputTool(),
             ReadSkeletonTool(),
             ReadTerminalBufferTool(),
             RelatedFilesTool(),
@@ -104,6 +107,8 @@ nonisolated enum AgentToolRegistry {
             SearchConversationsTool(),
             SearchWebTool(),
             SpawnSubagentTool(),
+            StartProcessTool(),
+            StopProcessTool(),
             VerifyInShadowTool(),
         ]
         let mcpTools = NativeMCPRegistry.shared.activeDynamicTools()
@@ -119,7 +124,9 @@ nonisolated enum AgentToolRegistry {
             FetchWebpageTool(),
             FindFilesTool(),
             GetCurrentDateTimeTool(),
+            GitInspectTool(),
             LSPQueryTool(),
+            ProjectDiagnosticsTool(),
             RankContextTool(),
             ReadFileTool(),
             ReadSkeletonTool(),
@@ -140,6 +147,11 @@ nonisolated enum AgentToolRegistry {
         case "related_files": return "point.3.connected.trianglepath.dotted"
         case "dataflow_slice": return "arrow.triangle.branch"
         case "lsp_query": return "curlybraces.square"
+        case "git_inspect": return "arrow.triangle.branch"
+        case "project_diagnostics": return "stethoscope"
+        case "start_process": return "play.circle"
+        case "read_process_output": return "text.alignleft"
+        case "stop_process": return "stop.circle"
         case "search_code": return "magnifyingglass"
         case "edit_file": return "pencil.and.outline"
         case "apply_patch": return "doc.badge.plus"
@@ -223,6 +235,28 @@ nonisolated enum AgentToolRegistry {
                 return "Raced patches via \(truncated(cmd, max: 36))"
             }
             return "Raced candidate patches in APFS shadows"
+        case "git_inspect":
+            if let op = stringArg(args, keys: ["operation"]) {
+                return "Inspected git \(op)"
+            }
+            return "Inspected git repository"
+        case "project_diagnostics":
+            return "Ran project diagnostics"
+        case "start_process":
+            if let cmd = stringArg(args, keys: ["command"]) {
+                return "Started \(truncated(cmd, max: 38))"
+            }
+            return "Started background process"
+        case "read_process_output":
+            if let id = stringArg(args, keys: ["process_id"]) {
+                return "Read output of \(id)"
+            }
+            return "Read background process output"
+        case "stop_process":
+            if let id = stringArg(args, keys: ["process_id"]) {
+                return "Stopped \(id)"
+            }
+            return "Stopped background process"
         case "read_terminal_buffer":
             return "Read live ⌘J terminal output"
         case "spawn_subagent":
@@ -332,6 +366,28 @@ nonisolated enum AgentToolRegistry {
                 return "Racing APFS shadows via \(truncated(cmd, max: 32))"
             }
             return "Racing candidate patches in parallel shadows"
+        case "git_inspect":
+            if let op = stringArg(args, keys: ["operation"]) {
+                return "Running git \(op)"
+            }
+            return "Inspecting git repository"
+        case "project_diagnostics":
+            return "Running project diagnostics"
+        case "start_process":
+            if let cmd = stringArg(args, keys: ["command"]) {
+                return "Starting \(truncated(cmd, max: 38))"
+            }
+            return "Starting background process"
+        case "read_process_output":
+            if let id = stringArg(args, keys: ["process_id"]) {
+                return "Reading output of \(id)"
+            }
+            return "Reading background process output"
+        case "stop_process":
+            if let id = stringArg(args, keys: ["process_id"]) {
+                return "Stopping \(id)"
+            }
+            return "Stopping background process"
         case "read_terminal_buffer":
             return "Reading ⌘J terminal buffer"
         case "spawn_subagent":
@@ -1772,6 +1828,191 @@ nonisolated struct ReadTerminalBufferTool: FoundationModels.Tool {
     func call(arguments: GeneratedContent) async throws -> String {
         let maxLines = (try? arguments.value(Int.self, forProperty: "max_lines")) ?? 80
         return TerminalBufferBridge.shared.readTail(maxLines: maxLines)
+    }
+}
+
+// MARK: - Managed Background Processes, Project Diagnostics & Structured Git Inspection
+
+nonisolated struct StartProcessTool: FoundationModels.Tool {
+    let name = "start_process"
+    let description = "Starts a long-running background process (dev server, file watcher, daemon) with a 256 KB ring buffer and returns its process_id."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "StartProcessArguments",
+            description: "Background process launch parameters.",
+            properties: [
+                .init(
+                    name: "command",
+                    description: "Shell command to run in the background via /bin/zsh.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "working_directory",
+                    description: "Optional working directory override (defaults to active workspace).",
+                    schema: DynamicGenerationSchema(type: String.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let command = (try? arguments.value(String.self, forProperty: "command")) ?? ""
+        let cwd = try? arguments.value(String.self, forProperty: "working_directory")
+        return await CodingWorkspaceEngine.runOffCooperativePool {
+            ManagedBackgroundProcessManager.shared.startProcess(command: command, workingDirectory: cwd)
+        }
+    }
+}
+
+nonisolated struct ReadProcessOutputTool: FoundationModels.Tool {
+    let name = "read_process_output"
+    let description = "Reads recent output lines and live status from a managed background process started via start_process."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "ReadProcessOutputArguments",
+            description: "Background process log read parameters.",
+            properties: [
+                .init(
+                    name: "process_id",
+                    description: "Process identifier returned by start_process (e.g. 'proc_a1b2c3d4').",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "tail_lines",
+                    description: "Optional number of trailing lines to return (default 80, max 200).",
+                    schema: DynamicGenerationSchema(type: Int.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let id = (try? arguments.value(String.self, forProperty: "process_id")) ?? ""
+        let tail = (try? arguments.value(Int.self, forProperty: "tail_lines")) ?? 80
+        return await CodingWorkspaceEngine.runOffCooperativePool {
+            ManagedBackgroundProcessManager.shared.readOutput(processID: id, tailLines: tail)
+        }
+    }
+}
+
+nonisolated struct StopProcessTool: FoundationModels.Tool {
+    let name = "stop_process"
+    let description = "Cleanly terminates a managed background process and its entire process group (SIGTERM -> SIGKILL)."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "StopProcessArguments",
+            description: "Background process stop parameters.",
+            properties: [
+                .init(
+                    name: "process_id",
+                    description: "Process identifier returned by start_process.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let id = (try? arguments.value(String.self, forProperty: "process_id")) ?? ""
+        return await CodingWorkspaceEngine.runOffCooperativePool {
+            ManagedBackgroundProcessManager.shared.stopProcess(processID: id)
+        }
+    }
+}
+
+nonisolated struct ProjectDiagnosticsTool: FoundationModels.Tool {
+    let name = "project_diagnostics"
+    let description = "Auto-detects project toolchain (SwiftPM, Xcode, TypeScript, Cargo, Go, Python, Gradle) and returns structured compiler/typecheck diagnostics."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "ProjectDiagnosticsArguments",
+            description: "Project diagnostics parameters.",
+            properties: [
+                .init(
+                    name: "path",
+                    description: "Optional project directory path (defaults to active workspace).",
+                    schema: DynamicGenerationSchema(type: String.self),
+                    isOptional: true
+                ),
+                .init(
+                    name: "timeout_seconds",
+                    description: "Optional timeout in seconds (default 90, max 300).",
+                    schema: DynamicGenerationSchema(type: Int.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let path = try? arguments.value(String.self, forProperty: "path")
+        let timeout = (try? arguments.value(Int.self, forProperty: "timeout_seconds")) ?? 90
+        return await CodingWorkspaceEngine.runOffCooperativePool {
+            ProjectDiagnosticsEngine.run(path: path, timeoutSeconds: timeout)
+        }
+    }
+}
+
+nonisolated struct GitInspectTool: FoundationModels.Tool {
+    let name = "git_inspect"
+    let description = "Structured, bounded git inspection: status, diff (including 'staged'), log, or blame."
+
+    var parameters: GenerationSchema {
+        let root = DynamicGenerationSchema(
+            name: "GitInspectArguments",
+            description: "Git inspection parameters.",
+            properties: [
+                .init(
+                    name: "operation",
+                    description: "Git operation: 'status', 'diff', 'log', or 'blame'.",
+                    schema: DynamicGenerationSchema(type: String.self)
+                ),
+                .init(
+                    name: "path",
+                    description: "Optional repository directory path (defaults to active workspace).",
+                    schema: DynamicGenerationSchema(type: String.self),
+                    isOptional: true
+                ),
+                .init(
+                    name: "target",
+                    description: "Optional target file path, branch/ref, or 'staged' (for diff). Required for 'blame'.",
+                    schema: DynamicGenerationSchema(type: String.self),
+                    isOptional: true
+                ),
+                .init(
+                    name: "limit",
+                    description: "Optional commit count for 'log' (default 20, max 80) or max lines for 'blame' (max 250).",
+                    schema: DynamicGenerationSchema(type: Int.self),
+                    isOptional: true
+                ),
+            ]
+        )
+        return try! GenerationSchema(root: root, dependencies: [])
+    }
+
+    @concurrent
+    func call(arguments: GeneratedContent) async throws -> String {
+        let op = (try? arguments.value(String.self, forProperty: "operation")) ?? "status"
+        let path = try? arguments.value(String.self, forProperty: "path")
+        let target = try? arguments.value(String.self, forProperty: "target")
+        let limit = (try? arguments.value(Int.self, forProperty: "limit")) ?? 20
+        return await CodingWorkspaceEngine.runOffCooperativePool {
+            GitInspectEngine.inspect(operation: op, path: path, target: target, limit: limit)
+        }
     }
 }
 
