@@ -10,6 +10,7 @@ import SwiftData
 import SwiftUI
 
 struct ContentView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.modelContext) private var modelContext
     @Environment(\.openWindow) private var openWindow
     @Environment(AgentRuntime.self) private var runtime
@@ -141,16 +142,34 @@ struct ContentView: View {
                 onDeleteThread: deleteThread,
                 onExportThread: beginMarkdownExport
             )
+            .navigationSplitViewColumnWidth(min: 232, ideal: 260, max: 320)
             .toolbar(removing: .sidebarToggle)
         } detail: {
             ZStack {
-                // Native macOS 27 semantic canvas (underPageBackgroundColor gives real optical
-                // contrast behind Liquid Glass in both Light & Dark mode, with zero custom hex).
-                Color(nsColor: .underPageBackgroundColor)
+                // Deep Obsidian Dark Mode (#0C0D10) & Clean Porcelain Light Mode (#FFFFFF)
+                (colorScheme == .dark
+                    ? Color(red: 0.047, green: 0.051, blue: 0.063)
+                    : Color(nsColor: .windowBackgroundColor))
                     .ignoresSafeArea()
 
                 if let thread = activeThread {
                     let isEmpty = thread.messages.isEmpty
+
+                    // Subtle ambient radial glow on the empty hero canvas in Dark Mode
+                    if isEmpty && !isTerminalOpen && colorScheme == .dark {
+                        RadialGradient(
+                            colors: [
+                                Color(red: 0.14, green: 0.19, blue: 0.42).opacity(0.32),
+                                Color(red: 0.08, green: 0.11, blue: 0.25).opacity(0.14),
+                                Color.clear
+                            ],
+                            center: UnitPoint(x: 0.5, y: 0.52),
+                            startRadius: 20,
+                            endRadius: 460
+                        )
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                    }
 
                     let isTerminalFull = isTerminalOpen && terminalStore.isMaximized
 
@@ -159,13 +178,36 @@ struct ContentView: View {
                     ConversationCanvasView(
                         thread: thread,
                         runtime: runtime,
-                        bottomInset: max(112, dockHeight + 12) + (isTerminalOpen ? terminalHeight : 0),
+                        bottomInset: max(124, dockHeight + 22) + (isTerminalOpen ? terminalHeight : 0),
                         onForkThread: { forked in
                             selectedThread = forked
                         }
                     )
                     .opacity((isEmpty || isTerminalFull) ? 0 : 1)
                     .allowsHitTesting(!isEmpty && !isTerminalFull)
+
+                    // Soft bottom gradient scrim so scrolling prose melts cleanly behind the floating composer
+                    if !isEmpty && !isTerminalFull {
+                        VStack {
+                            Spacer()
+                            LinearGradient(
+                                colors: [
+                                    Color.clear,
+                                    (colorScheme == .dark
+                                        ? Color(red: 0.047, green: 0.051, blue: 0.063)
+                                        : Color(nsColor: .windowBackgroundColor)).opacity(0.88),
+                                    (colorScheme == .dark
+                                        ? Color(red: 0.047, green: 0.051, blue: 0.063)
+                                        : Color(nsColor: .windowBackgroundColor))
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .frame(height: max(120, dockHeight + 34))
+                        }
+                        .ignoresSafeArea(edges: .bottom)
+                        .allowsHitTesting(false)
+                    }
 
                     // Single persistent FloatingCommandDock across empty and active states:
                     // NEVER destroy or cross-fade GlassEffectContainer / _NSGlassEffectWindow
@@ -186,6 +228,7 @@ struct ContentView: View {
 
                         if !isTerminalFull {
                             FloatingCommandDock(
+                                threadID: thread.id,
                                 draftText: $draftText,
                                 attachments: $draftAttachments,
                                 selectedModelID: modelBinding(for: thread),
@@ -235,7 +278,6 @@ struct ContentView: View {
                         .allowsHitTesting(isTerminalOpen)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .animation(.spring(response: 0.36, dampingFraction: 0.90), value: isEmpty)
                 }
             }
             .onGeometryChange(for: CGFloat.self) { proxy in
@@ -310,7 +352,7 @@ struct ContentView: View {
             QuickAskPanelController.shared.configure(
                 modelContainer: modelContext.container,
                 runtime: runtime,
-                onOpenMainWindow: { openWindow(id: "main-agent-window") }
+                onOpenMainWindow: { openWindow(id: "main-silicon-window") }
             )
             GlobalHotKeyService.shared.configure {
                 QuickAskPanelController.shared.toggle()
@@ -409,18 +451,14 @@ struct ContentView: View {
 
     private func openThread(withID threadID: UUID) {
         if let match = threads.first(where: { $0.id == threadID }) {
-            withAnimation(.snappy) {
-                selectedThread = match
-            }
+            selectedThread = match
         } else {
             var descriptor = FetchDescriptor<AgentThread>(
                 predicate: #Predicate<AgentThread> { $0.id == threadID }
             )
             descriptor.fetchLimit = 1
             if let match = (try? modelContext.fetch(descriptor))?.first {
-                withAnimation(.snappy) {
-                    selectedThread = match
-                }
+                selectedThread = match
             }
         }
         NSApp.activate()
@@ -478,33 +516,29 @@ struct ContentView: View {
 
     private func createNewThread() {
         newChatBounceCount += 1
-        withAnimation(.snappy) {
-            let newThread = AgentThread()
-            newThread.selectedModelID = defaultModelID
-            newThread.profile = (defaultModelID == "apple.private_cloud") ? .privateCloud : .onDevice
-            modelContext.insert(newThread)
-            selectedThread = newThread
-        }
+        let newThread = AgentThread()
+        newThread.selectedModelID = defaultModelID
+        newThread.profile = (defaultModelID == "apple.private_cloud") ? .privateCloud : .onDevice
+        modelContext.insert(newThread)
+        selectedThread = newThread
     }
 
     private func deleteThread(_ thread: AgentThread) {
-        withAnimation(.snappy) {
-            let deletedID = thread.id
-            runtime.resetSession(for: deletedID)
-            SpotlightIndexService.shared.remove(threadID: deletedID)
-            let remaining = threads.filter { $0.id != deletedID }
-            modelContext.delete(thread)
-            if remaining.isEmpty {
-                let fresh = AgentThread()
-                fresh.selectedModelID = defaultModelID
-                fresh.profile = (defaultModelID == "apple.private_cloud") ? .privateCloud : .onDevice
-                modelContext.insert(fresh)
-                selectedThread = fresh
-            } else if selectedThread?.id == deletedID {
-                selectedThread = remaining.first
-            }
-            try? modelContext.save()
+        let deletedID = thread.id
+        runtime.resetSession(for: deletedID)
+        SpotlightIndexService.shared.remove(threadID: deletedID)
+        let remaining = threads.filter { $0.id != deletedID }
+        modelContext.delete(thread)
+        if remaining.isEmpty {
+            let fresh = AgentThread()
+            fresh.selectedModelID = defaultModelID
+            fresh.profile = (defaultModelID == "apple.private_cloud") ? .privateCloud : .onDevice
+            modelContext.insert(fresh)
+            selectedThread = fresh
+        } else if selectedThread?.id == deletedID {
+            selectedThread = remaining.first
         }
+        try? modelContext.save()
     }
 }
 

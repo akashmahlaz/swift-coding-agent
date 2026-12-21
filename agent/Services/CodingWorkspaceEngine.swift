@@ -393,10 +393,10 @@ nonisolated enum EditCheckpointStore {
         let wsHash = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
 
         let primaryDir = appSupport
-            .appendingPathComponent("akash.agent/checkpoints", isDirectory: true)
+            .appendingPathComponent("akash.silicon/checkpoints", isDirectory: true)
             .appendingPathComponent(wsHash, isDirectory: true)
         let fallbackDir = fm.temporaryDirectory
-            .appendingPathComponent("akash.agent/checkpoints", isDirectory: true)
+            .appendingPathComponent("akash.silicon/checkpoints", isDirectory: true)
             .appendingPathComponent(wsHash, isDirectory: true)
 
         let dir: URL = {
@@ -883,7 +883,7 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
     /// Dedicated concurrent GCD queue for all blocking filesystem, subprocess, and indexing work
     /// so Swift Concurrency's limited cooperative thread pool stays 100% responsive for UI & streams.
     static let ioQueue = DispatchQueue(
-        label: "akash.agent.tools.io",
+        label: "akash.silicon.tools.io",
         qos: .userInitiated,
         attributes: .concurrent
     )
@@ -2378,7 +2378,7 @@ nonisolated final class ManagedBackgroundProcessManager: Sendable {
         }
     }
 
-    private let ioQueue = DispatchQueue(label: "akash.agent.bgproc.io", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "akash.silicon.bgproc.io", qos: .userInitiated)
     private let lock = OSAllocatedUnfairLock<[String: ManagedProcess]>(uncheckedState: [:])
 
     private init() {}

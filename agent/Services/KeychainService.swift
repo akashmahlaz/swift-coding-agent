@@ -17,7 +17,7 @@ import Security
 ///    legacy file-based `login` keychain that triggers repeated password prompts on every rebuild.
 /// 3. Keeps a thread-safe in-memory cache so SwiftUI views and model requests never stall on IPC.
 nonisolated enum KeychainService {
-    private static let service = "akash.agent.providers"
+    private static let service = "akash.silicon.providers"
 
     private struct CacheState: Sendable {
         var loadedVault: Bool = false
@@ -100,7 +100,7 @@ nonisolated enum KeychainService {
                     return vaultValue
                 }
                 state.withLock { s in
-                    s.missingAccounts.insert(account)
+                    _ = s.missingAccounts.insert(account)
                 }
                 return nil
             }
@@ -119,7 +119,7 @@ nonisolated enum KeychainService {
         }
 
         state.withLock { s in
-            s.missingAccounts.insert(account)
+            _ = s.missingAccounts.insert(account)
         }
         return nil
     }
@@ -189,7 +189,7 @@ nonisolated enum KeychainService {
         guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             return nil
         }
-        let dir = appSupport.appendingPathComponent("akash.agent", isDirectory: true)
+        let dir = appSupport.appendingPathComponent("akash.silicon", isDirectory: true)
         if !FileManager.default.fileExists(atPath: dir.path) {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         }

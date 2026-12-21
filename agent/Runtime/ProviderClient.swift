@@ -29,6 +29,12 @@ nonisolated enum ProviderToolCallingMode: Sendable, Equatable {
     case disallowed
 }
 
+nonisolated enum ProviderReasoningEffort: String, Sendable, Equatable {
+    case low
+    case medium
+    case high
+}
+
 nonisolated enum ProviderStreamEvent: Sendable {
     case networkCallStarted(id: UUID, host: String, path: String)
     case networkConnected(NetworkCallMetrics)
@@ -220,8 +226,26 @@ private nonisolated final class ProviderTaskMetricsDelegate: NSObject, URLSessio
 // MARK: - Lightweight <think>...</think> Inline Reasoning Splitter (DeepSeek / Qwen / Ollama)
 
 private nonisolated struct InlineThinkTagParser {
+    private static let openTag = "<think>"
+    private static let closeTag = "</think>"
+
     private var insideThink = false
     private var buffer = ""
+
+    /// Returns the length of the longest trailing suffix of `text` that is a proper prefix of `tag`.
+    /// Only holds back partial `<think>` / `</think>` prefixes so normal prose streams immediately
+    /// with zero held-back characters and zero mid-word splits before tool calls.
+    private static func trailingTagPrefixLength(in text: String, tag: String) -> Int {
+        guard !text.isEmpty else { return 0 }
+        let maxLen = min(text.count, tag.count - 1)
+        guard maxLen > 0 else { return 0 }
+        for len in stride(from: maxLen, through: 1, by: -1) {
+            if text.hasSuffix(tag.prefix(len)) {
+                return len
+            }
+        }
+        return 0
+    }
 
     mutating func push(_ chunk: String) -> (reasoning: String, text: String) {
         buffer += chunk
@@ -230,12 +254,13 @@ private nonisolated struct InlineThinkTagParser {
 
         while !buffer.isEmpty {
             if insideThink {
-                if let closeRange = buffer.range(of: "</think>") {
+                if let closeRange = buffer.range(of: Self.closeTag) {
                     reasoningOut += buffer[..<closeRange.lowerBound]
                     buffer.removeSubrange(..<closeRange.upperBound)
                     insideThink = false
                 } else {
-                    let safeCount = max(0, buffer.count - 8)
+                    let holdCount = Self.trailingTagPrefixLength(in: buffer, tag: Self.closeTag)
+                    let safeCount = buffer.count - holdCount
                     if safeCount > 0 {
                         let splitIdx = buffer.index(buffer.startIndex, offsetBy: safeCount)
                         reasoningOut += buffer[..<splitIdx]
@@ -244,12 +269,13 @@ private nonisolated struct InlineThinkTagParser {
                     break
                 }
             } else {
-                if let openRange = buffer.range(of: "<think>") {
+                if let openRange = buffer.range(of: Self.openTag) {
                     textOut += buffer[..<openRange.lowerBound]
                     buffer.removeSubrange(..<openRange.upperBound)
                     insideThink = true
                 } else {
-                    let safeCount = max(0, buffer.count - 7)
+                    let holdCount = Self.trailingTagPrefixLength(in: buffer, tag: Self.openTag)
+                    let safeCount = buffer.count - holdCount
                     if safeCount > 0 {
                         let splitIdx = buffer.index(buffer.startIndex, offsetBy: safeCount)
                         textOut += buffer[..<splitIdx]
@@ -286,7 +312,7 @@ nonisolated enum AgentHTTPClient {
 }
 
 nonisolated enum ProviderClient {
-    private static let logger = Logger(subsystem: "akash.agent", category: "ProviderClient")
+    private static let logger = Logger(subsystem: "akash.silicon", category: "ProviderClient")
 
     /// Dedicated pooled URLSession for long-running SSE reasoning streams (avoids URLSession.shared's
     /// 60s request timeout on slow thinking models while preserving HTTP/2 connection reuse).
@@ -354,6 +380,7 @@ nonisolated enum ProviderClient {
                 guard let url = URL(string: "\(cleanBase)/models") else { throw ProviderClientError.invalidURL }
                 var req = URLRequest(url: url)
                 req.httpMethod = "GET"
+                req.setValue("application/json", forHTTPHeaderField: "Accept")
                 if !trimmedKey.isEmpty {
                     req.setValue("Bearer \(trimmedKey)", forHTTPHeaderField: "Authorization")
                 }
@@ -384,7 +411,8 @@ nonisolated enum ProviderClient {
         apiKey: String?,
         history: [ChatTurn],
         tools: [ProviderToolDefinition] = [],
-        toolCallingMode: ProviderToolCallingMode = .allowed
+        toolCallingMode: ProviderToolCallingMode = .allowed,
+        reasoningEffort: ProviderReasoningEffort? = nil
     ) -> AsyncThrowingStream<ProviderStreamEvent, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
@@ -405,6 +433,7 @@ nonisolated enum ProviderClient {
                             history: history,
                             tools: tools,
                             toolCallingMode: toolCallingMode,
+                            reasoningEffort: reasoningEffort,
                             continuation: continuation
                         )
                     case .googleGemini:
@@ -415,6 +444,7 @@ nonisolated enum ProviderClient {
                             history: history,
                             tools: tools,
                             toolCallingMode: toolCallingMode,
+                            reasoningEffort: reasoningEffort,
                             continuation: continuation
                         )
                     case .openAI where providerName == ChatGPTAuthService.chatGPTProviderName:
@@ -425,6 +455,7 @@ nonisolated enum ProviderClient {
                             history: history,
                             tools: tools,
                             toolCallingMode: toolCallingMode,
+                            reasoningEffort: reasoningEffort,
                             continuation: continuation
                         )
                     case .openAI, .custom:
@@ -435,6 +466,7 @@ nonisolated enum ProviderClient {
                             history: history,
                             tools: tools,
                             toolCallingMode: toolCallingMode,
+                            reasoningEffort: reasoningEffort,
                             continuation: continuation
                         )
                     case .appleOnDevice, .applePrivateCloud, .coreAI:
@@ -461,6 +493,7 @@ nonisolated enum ProviderClient {
         history: [ChatTurn],
         tools: [ProviderToolDefinition],
         toolCallingMode: ProviderToolCallingMode,
+        reasoningEffort: ProviderReasoningEffort?,
         continuation: AsyncThrowingStream<ProviderStreamEvent, Error>.Continuation
     ) async throws {
         guard let url = URL(string: "\(baseURL)/messages") else { throw ProviderClientError.invalidURL }
@@ -469,6 +502,7 @@ nonisolated enum ProviderClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
         req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
 
@@ -556,12 +590,25 @@ nonisolated enum ProviderClient {
             cachedMessagesPayload[lastIndex] = lastMsg
         }
 
+        let maxTokens = Self.anthropicMaxTokens(for: modelID)
         var body: [String: Any] = [
             "model": modelID,
-            "max_tokens": Self.anthropicMaxTokens(for: modelID),
+            "max_tokens": maxTokens,
             "stream": true,
             "messages": cachedMessagesPayload,
         ]
+        if let effort = reasoningEffort, Self.supportsAnthropicThinking(modelID: modelID) {
+            let budget: Int = {
+                switch effort {
+                case .low: return 2048
+                case .medium: return 4096
+                case .high: return 8192
+                }
+            }()
+            if maxTokens > budget {
+                body["thinking"] = ["type": "enabled", "budget_tokens": budget]
+            }
+        }
         if !tools.isEmpty && toolCallingMode != .disallowed {
             let sortedTools = tools.sorted { $0.name < $1.name }
             var mappedTools: [[String: Any]] = sortedTools.map { tool in
@@ -689,6 +736,7 @@ nonisolated enum ProviderClient {
         history: [ChatTurn],
         tools: [ProviderToolDefinition],
         toolCallingMode: ProviderToolCallingMode,
+        reasoningEffort: ProviderReasoningEffort?,
         continuation: AsyncThrowingStream<ProviderStreamEvent, Error>.Continuation
     ) async throws {
         let normalizedModel = modelID.hasPrefix("models/") ? String(modelID.dropFirst(7)) : modelID
@@ -706,6 +754,7 @@ nonisolated enum ProviderClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
         var contents: [[String: Any]] = []
         for turn in history {
@@ -770,6 +819,13 @@ nonisolated enum ProviderClient {
         }
 
         var body: [String: Any] = ["contents": contents]
+        if reasoningEffort != nil, Self.supportsGeminiThinking(modelID: normalizedModel) {
+            body["generationConfig"] = [
+                "thinkingConfig": [
+                    "includeThoughts": true
+                ]
+            ]
+        }
         if !tools.isEmpty && toolCallingMode != .disallowed {
             let sortedTools = tools.sorted { $0.name < $1.name }
             let declarations: [[String: Any]] = sortedTools.map { tool in
@@ -873,6 +929,7 @@ nonisolated enum ProviderClient {
         history: [ChatTurn],
         tools: [ProviderToolDefinition],
         toolCallingMode: ProviderToolCallingMode,
+        reasoningEffort: ProviderReasoningEffort?,
         continuation: AsyncThrowingStream<ProviderStreamEvent, Error>.Continuation
     ) async throws {
         guard let url = URL(string: "\(baseURL)/chat/completions") else { throw ProviderClientError.invalidURL }
@@ -881,6 +938,7 @@ nonisolated enum ProviderClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if !apiKey.isEmpty {
             req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
@@ -932,6 +990,11 @@ nonisolated enum ProviderClient {
             "stream_options": ["include_usage": true],
             "messages": messagesPayload,
         ]
+        let lowerBase = baseURL.lowercased()
+        if let effort = reasoningEffort, (lowerBase.contains("openrouter.ai") || lowerBase.contains("kilo.ai")) {
+            body["include_reasoning"] = true
+            body["reasoning"] = ["effort": effort.rawValue]
+        }
         if !tools.isEmpty && toolCallingMode != .disallowed {
             let sortedTools = tools.sorted { $0.name < $1.name }
             body["tools"] = sortedTools.map { tool in
@@ -1007,9 +1070,16 @@ nonisolated enum ProviderClient {
 
             guard let delta = chunk.choices?.first?.delta else { continue }
 
-            // Native reasoning_content / reasoning fields (DeepSeek, OpenRouter, Ollama, Qwen, xAI)
+            // Native reasoning_content / reasoning / reasoning_details fields (DeepSeek, OpenRouter, Kilo, Ollama, Qwen, xAI)
             if let reasoning = delta.reasoning_content ?? delta.reasoning, !reasoning.isEmpty {
                 continuation.yield(.reasoning(reasoning))
+            } else if let details = delta.reasoning_details, !details.isEmpty {
+                for item in details {
+                    let chunkText = item.text ?? item.summary ?? ""
+                    if !chunkText.isEmpty {
+                        continuation.yield(.reasoning(chunkText))
+                    }
+                }
             }
 
             if let content = delta.content, !content.isEmpty {
@@ -1023,6 +1093,15 @@ nonisolated enum ProviderClient {
             }
 
             if let toolCallDeltas = delta.tool_calls {
+                // Flush any buffered prose/reasoning BEFORE emitting tool calls so text is never
+                // split across a tool-call boundary or emitted after `.toolCalls` in the transcript.
+                let preToolFlush = thinkParser.flush()
+                if !preToolFlush.reasoning.isEmpty {
+                    continuation.yield(.reasoning(preToolFlush.reasoning))
+                }
+                if !preToolFlush.text.isEmpty {
+                    continuation.yield(.text(preToolFlush.text))
+                }
                 for tc in toolCallDeltas {
                     let index = tc.index ?? 0
                     var current = activeToolByIndex[index] ?? (id: UUID().uuidString, name: "")
@@ -1046,19 +1125,27 @@ nonisolated enum ProviderClient {
             }
         }
 
-        // Ensure zero-argument tool calls (e.g. get_current_datetime where arguments == "") are still emitted
-        for (_, tool) in activeToolByIndex.sorted(by: { $0.key < $1.key }) {
-            if !tool.name.isEmpty && !emittedArgsForToolID.contains(tool.id) {
-                continuation.yield(.toolCall(id: tool.id, name: tool.name, argumentsDelta: "{}"))
+        // Flush any remaining buffered text BEFORE emitting zero-arg fallback tool calls
+        // so trailing prose never lands after `.toolCalls`.
+        if activeToolByIndex.isEmpty {
+            let flushed = thinkParser.flush()
+            if !flushed.reasoning.isEmpty {
+                continuation.yield(.reasoning(flushed.reasoning))
             }
-        }
-
-        let flushed = thinkParser.flush()
-        if !flushed.reasoning.isEmpty {
-            continuation.yield(.reasoning(flushed.reasoning))
-        }
-        if !flushed.text.isEmpty {
-            continuation.yield(.text(flushed.text))
+            if !flushed.text.isEmpty {
+                continuation.yield(.text(flushed.text))
+            }
+        } else {
+            let flushed = thinkParser.flush()
+            if !flushed.reasoning.isEmpty {
+                continuation.yield(.reasoning(flushed.reasoning))
+            }
+            // Ensure zero-argument tool calls (e.g. get_current_datetime where arguments == "") are still emitted
+            for (_, tool) in activeToolByIndex.sorted(by: { $0.key < $1.key }) {
+                if !tool.name.isEmpty && !emittedArgsForToolID.contains(tool.id) {
+                    continuation.yield(.toolCall(id: tool.id, name: tool.name, argumentsDelta: "{}"))
+                }
+            }
         }
     }
 
@@ -1071,6 +1158,7 @@ nonisolated enum ProviderClient {
         history: [ChatTurn],
         tools: [ProviderToolDefinition],
         toolCallingMode: ProviderToolCallingMode,
+        reasoningEffort: ProviderReasoningEffort?,
         continuation: AsyncThrowingStream<ProviderStreamEvent, Error>.Continuation
     ) async throws {
         guard let url = URL(string: "\(baseURL)/responses") else { throw ProviderClientError.invalidURL }
@@ -1079,6 +1167,7 @@ nonisolated enum ProviderClient {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if !apiKey.isEmpty {
             req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
@@ -1155,12 +1244,19 @@ nonisolated enum ProviderClient {
         }
 
         // Official OpenAI SIWC contract: store MUST be false and stream MUST be true.
+        // Request `reasoning.summary = "auto"` so Responses API emits live `response.reasoning_summary_text.delta`.
         var body: [String: Any] = [
             "model": modelID,
             "store": false,
             "stream": true,
             "input": inputItems,
         ]
+        if let effort = reasoningEffort {
+            body["reasoning"] = [
+                "effort": effort.rawValue,
+                "summary": "auto",
+            ]
+        }
         if !tools.isEmpty && toolCallingMode != .disallowed {
             let sortedTools = tools.sorted { $0.name < $1.name }
             body["tools"] = sortedTools.map { tool in
@@ -1228,7 +1324,7 @@ nonisolated enum ProviderClient {
                     receivedAnyOutput = true
                     continuation.yield(.text(delta))
                 }
-            case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+            case "response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.reasoning.delta":
                 if let delta = event.delta, !delta.isEmpty {
                     continuation.yield(.reasoning(delta))
                 }
@@ -1318,6 +1414,18 @@ nonisolated enum ProviderClient {
         return 16384
     }
 
+    private static func supportsAnthropicThinking(modelID: String) -> Bool {
+        let lower = modelID.lowercased()
+        return lower.contains("claude-3-7") || lower.contains("claude-3.7")
+            || lower.contains("claude-sonnet-4") || lower.contains("claude-opus-4")
+            || lower.contains("claude-haiku-4") || lower.contains("claude-4")
+    }
+
+    private static func supportsGeminiThinking(modelID: String) -> Bool {
+        let lower = modelID.lowercased()
+        return lower.contains("gemini-2.5") || lower.contains("gemini-3") || lower.contains("gemini-4") || lower.contains("thinking")
+    }
+
     private static func validateStreamHTTP(response: URLResponse, bytes: URLSession.AsyncBytes) async throws {
         guard let http = response as? HTTPURLResponse else { return }
         guard (200...299).contains(http.statusCode) else {
@@ -1342,12 +1450,32 @@ nonisolated enum ProviderClient {
         if let siwc = try? JSONDecoder().decode(SIWCModelListResponseDTO.self, from: data), !siwc.models.isEmpty {
             let listed = siwc.models
                 .filter { ($0.visibility ?? "list") == "list" }
-                .map(\.slug)
+                .compactMap(\.resolvedID)
             if !listed.isEmpty { return listed }
-            return siwc.models.map(\.slug)
+            let all = siwc.models.compactMap(\.resolvedID)
+            if !all.isEmpty { return all }
         }
-        guard let response = try? JSONDecoder().decode(ModelListResponseDTO.self, from: data) else { return [] }
-        return response.data.map(\.id).sorted()
+        if let response = try? JSONDecoder().decode(ModelListResponseDTO.self, from: data), !response.data.isEmpty {
+            return response.data.map(\.id).sorted()
+        }
+        // Fallback JSON extraction in case a provider includes non-standard fields in `models` or `data`.
+        if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let models = root["models"] as? [[String: Any]] {
+                let listed = models.compactMap { item -> String? in
+                    let vis = (item["visibility"] as? String) ?? "list"
+                    guard vis == "list" else { return nil }
+                    return (item["slug"] as? String) ?? (item["id"] as? String)
+                }
+                if !listed.isEmpty { return listed }
+                let all = models.compactMap { ($0["slug"] as? String) ?? ($0["id"] as? String) }
+                if !all.isEmpty { return all }
+            }
+            if let items = root["data"] as? [[String: Any]] {
+                let ids = items.compactMap { ($0["id"] as? String) ?? ($0["slug"] as? String) }.sorted()
+                if !ids.isEmpty { return ids }
+            }
+        }
+        return []
     }
 
     private static func parseGeminiModels(from data: Data) -> [String] {
@@ -1364,8 +1492,15 @@ nonisolated enum ProviderClient {
 
 private nonisolated struct SIWCModelListResponseDTO: Decodable {
     struct Item: Decodable {
-        let slug: String
+        let slug: String?
+        let id: String?
         let visibility: String?
+
+        var resolvedID: String? {
+            if let slug, !slug.isEmpty { return slug }
+            if let id, !id.isEmpty { return id }
+            return nil
+        }
     }
     let models: [Item]
 }
@@ -1467,9 +1602,15 @@ private nonisolated struct OpenAISSEChunkDTO: Decodable {
                 let id: String?
                 let function: Function?
             }
+            struct ReasoningDetail: Decodable {
+                let type: String?
+                let text: String?
+                let summary: String?
+            }
             let content: String?
             let reasoning: String?
             let reasoning_content: String?
+            let reasoning_details: [ReasoningDetail]?
             let tool_calls: [ToolCall]?
         }
         let delta: Delta?

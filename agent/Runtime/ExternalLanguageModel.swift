@@ -114,14 +114,37 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
             activeToolSchemaCount: tools.count
         )
 
+        let initialReasoningEffort: ProviderReasoningEffort? = {
+            switch request.contextOptions.reasoningLevel {
+            case .light: return .low
+            case .moderate: return .medium
+            case .deep: return .high
+            case .custom(let raw):
+                return ProviderReasoningEffort(rawValue: raw.lowercased()) ?? .medium
+            case .none:
+                return nil
+            @unknown default:
+                return .medium
+            }
+        }()
+
         var activeHistory = history
+        var activeReasoningEffort = initialReasoningEffort
         var didRetry401 = false
+        var didRetryWithoutReasoning = false
         var didRetry400Clean = false
         var transientAttempt = 0
         let maxTransientRetries = 3
 
         while true {
             var emittedAnyOutput = false
+            var emittedResponseText = false
+            var emittedToolCalls = false
+            var emittedReasoning = false
+            var currentCallID = UUID()
+            let responseEntryID = "resp-\(UUID().uuidString)"
+            var latestUsage: (input: Int, cachedInput: Int, output: Int, reasoning: Int)? = nil
+
             let stream = ProviderClient.stream(
                 kind: config.kind,
                 providerName: config.providerName,
@@ -130,7 +153,8 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                 apiKey: apiKey,
                 history: activeHistory,
                 tools: tools,
-                toolCallingMode: toolCallingMode
+                toolCallingMode: toolCallingMode,
+                reasoningEffort: activeReasoningEffort
             )
 
             do {
@@ -138,6 +162,7 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                     try Task.checkCancellation()
                     switch event {
                     case .networkCallStarted(let id, let host, let path):
+                        currentCallID = id
                         ExecutionTraceBus.shared.emit(.networkCallStarted(id: id, host: host, path: path))
 
                     case .networkConnected(let metrics):
@@ -149,21 +174,36 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                     case .reasoning(let delta):
                         guard !delta.isEmpty else { continue }
                         emittedAnyOutput = true
+                        emittedReasoning = true
+                        ExecutionTraceBus.shared.emit(.reasoningDelta(callID: currentCallID, delta: delta))
                         let estimatedTokens = max(1, delta.count / 4)
+                        let reasoningEntryID = "\(ExecutionTrace.provisionalReasoningPrefix)\(currentCallID.uuidString)"
                         await channel.send(
-                            .reasoning(action: .appendText(delta, tokenCount: estimatedTokens))
+                            .reasoning(
+                                entryID: reasoningEntryID,
+                                action: .appendText(delta, tokenCount: estimatedTokens)
+                            )
                         )
 
                     case .text(let delta):
                         guard !delta.isEmpty else { continue }
+                        // Never emit a `.response` entry after `.toolCalls` in the same turn —
+                        // doing so places a Response entry between `.toolCalls` and `.toolOutput`
+                        // in Apple's Transcript and breaks tool-call/output pairing.
+                        guard !emittedToolCalls else { continue }
                         emittedAnyOutput = true
+                        emittedResponseText = true
                         let estimatedTokens = max(1, delta.count / 4)
                         await channel.send(
-                            .response(action: .appendText(delta, tokenCount: estimatedTokens))
+                            .response(
+                                entryID: responseEntryID,
+                                action: .appendText(delta, tokenCount: estimatedTokens)
+                            )
                         )
 
                     case .toolCall(let id, let name, let argsDelta):
                         emittedAnyOutput = true
+                        emittedToolCalls = true
                         let estimatedTokens = max(1, argsDelta.count / 4)
                         await channel.send(
                             .toolCalls(
@@ -176,12 +216,44 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                         )
 
                     case .usage(let input, let cachedInput, let output, let reasoning):
+                        // Defer `.updateUsage` until stream completion: Apple's `LanguageModelExecutorGenerationChannel`
+                        // is an unbuffered rendezvous channel, so mid-stream `.updateUsage` stalls/coalesces
+                        // `ResponseStream` snapshots and can materialize phantom empty Response entries on tool turns.
+                        latestUsage = (input, cachedInput, output, reasoning)
+                    }
+                }
+
+                if let u = latestUsage {
+                    let inputUsage = LanguageModelExecutorGenerationChannel.Usage.Input(
+                        totalTokenCount: u.input,
+                        cachedTokenCount: u.cachedInput
+                    )
+                    let outputUsage = LanguageModelExecutorGenerationChannel.Usage.Output(
+                        totalTokenCount: u.output,
+                        reasoningTokenCount: u.reasoning
+                    )
+                    // Check `emittedToolCalls` FIRST: if this turn invoked tools, `.toolCalls` is
+                    // the final entry of the turn. Sending `.response(.updateUsage)` after `.toolCalls`
+                    // would re-open a Response entry between `.toolCalls` and `.toolOutput`.
+                    if emittedToolCalls {
+                        await channel.send(
+                            .toolCalls(
+                                action: .updateUsage(input: inputUsage, output: outputUsage)
+                            )
+                        )
+                    } else if emittedResponseText {
                         await channel.send(
                             .response(
-                                action: .updateUsage(
-                                    input: .init(totalTokenCount: input, cachedTokenCount: cachedInput),
-                                    output: .init(totalTokenCount: output, reasoningTokenCount: reasoning)
-                                )
+                                entryID: responseEntryID,
+                                action: .updateUsage(input: inputUsage, output: outputUsage)
+                            )
+                        )
+                    } else if emittedReasoning {
+                        let reasoningEntryID = "\(ExecutionTrace.provisionalReasoningPrefix)\(currentCallID.uuidString)"
+                        await channel.send(
+                            .reasoning(
+                                entryID: reasoningEntryID,
+                                action: .updateUsage(input: inputUsage, output: outputUsage)
                             )
                         )
                     }
@@ -194,6 +266,21 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                     forceRefresh: true
                 ), !refreshed.isEmpty {
                     apiKey = refreshed
+                    continue
+                }
+                throw ProviderClientError.httpError(code, detail)
+            } catch let ProviderClientError.httpError(code, detail) where code == 400 && activeReasoningEffort != nil && !didRetryWithoutReasoning && !emittedAnyOutput {
+                let lower = detail.lowercased()
+                if lower.contains("reasoning") || lower.contains("thinking") || lower.contains("include_reasoning") || lower.contains("summary") || lower.contains("effort") || lower.contains("budget_tokens") {
+                    didRetryWithoutReasoning = true
+                    activeReasoningEffort = nil
+                    continue
+                }
+                let hadRichArtifacts = activeHistory.contains { !$0.toolCalls.isEmpty || $0.role == "tool" || !$0.images.isEmpty }
+                let flattened = Self.flattenToCleanTextHistory(activeHistory)
+                if !didRetry400Clean && hadRichArtifacts && !flattened.isEmpty {
+                    didRetry400Clean = true
+                    activeHistory = flattened
                     continue
                 }
                 throw ProviderClientError.httpError(code, detail)
@@ -503,15 +590,48 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
             }
 
             if turn.role == "assistant" && !turn.toolCalls.isEmpty {
-                // Collect immediately following contiguous `tool` turns.
+                // Collect matching `tool` turns even if a stray plain-text assistant entry
+                // appeared between `.toolCalls` and `.toolOutput` in the transcript.
                 var j = i + 1
                 var outputsByRawID: [String: ChatTurn] = [:]
-                while j < rawTurns.count && rawTurns[j].role == "tool" {
-                    let outTurn = rawTurns[j]
-                    if let rawID = outTurn.toolCallID, !rawID.isEmpty {
-                        outputsByRawID[rawID] = outTurn
+                var trailingAssistantParts: [String] = []
+                let expectedIDs = Set(turn.toolCalls.map(\.id))
+
+                while j < rawTurns.count {
+                    let candidate = rawTurns[j]
+                    if candidate.role == "tool" {
+                        if let rawID = candidate.toolCallID, !rawID.isEmpty {
+                            outputsByRawID[rawID] = candidate
+                        }
+                        j += 1
+                    } else if candidate.role == "assistant", candidate.toolCalls.isEmpty {
+                        // Only bridge across a plain assistant text turn if a matching tool output follows.
+                        let hasMatchingToolAhead = rawTurns[(j + 1)...].prefix(while: { $0.role != "user" && $0.toolCalls.isEmpty }).contains {
+                            $0.role == "tool" && ($0.toolCallID.map { expectedIDs.contains($0) } ?? false)
+                        }
+                        if hasMatchingToolAhead {
+                            let t = candidate.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !t.isEmpty { trailingAssistantParts.append(candidate.content) }
+                            j += 1
+                        } else {
+                            break
+                        }
+                    } else {
+                        break
                     }
-                    j += 1
+                }
+
+                // Merge immediately preceding plain assistant prose into this tool-calling turn
+                // so OpenAI-compatible / DeepSeek / Anthropic / Gemini endpoints receive a single
+                // canonical `assistant` message with both `content` and `tool_calls`.
+                var combinedContent = turn.content
+                if let prev = paired.last, prev.role == "assistant", prev.toolCalls.isEmpty, prev.images.isEmpty {
+                    paired.removeLast()
+                    combinedContent = combinedContent.isEmpty ? prev.content : prev.content + "\n\n" + combinedContent
+                }
+                if !trailingAssistantParts.isEmpty {
+                    let extra = trailingAssistantParts.joined(separator: "\n\n")
+                    combinedContent = combinedContent.isEmpty ? extra : combinedContent + extra
                 }
 
                 var validCalls: [ChatToolCall] = []
@@ -543,12 +663,12 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                 }
 
                 if !validCalls.isEmpty {
-                    paired.append(ChatTurn(role: "assistant", content: turn.content, toolCalls: validCalls))
+                    paired.append(ChatTurn(role: "assistant", content: combinedContent, toolCalls: validCalls))
                     paired.append(contentsOf: validOutputs)
                 } else {
-                    let trimmed = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmed = combinedContent.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !trimmed.isEmpty {
-                        paired.append(ChatTurn(role: "assistant", content: turn.content))
+                        paired.append(ChatTurn(role: "assistant", content: combinedContent))
                     }
                 }
                 i = j

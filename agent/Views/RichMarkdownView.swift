@@ -15,6 +15,7 @@ import SwiftUI
 struct RichMarkdownView: View {
     let text: String
     var isStreaming: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
     @AppStorage("responseTextScale") private var textScaleRaw: String = ResponseTextScale.standard.rawValue
     @AppStorage("appTypographyStyle") private var typographyRaw: String = AppTypographyStyle.studio.rawValue
 
@@ -43,16 +44,22 @@ struct RichMarkdownView: View {
 
     private var bodyTracking: CGFloat {
         switch typographyStyle {
-        case .studio, .rounded: return -0.14
+        case .studio, .rounded: return -0.12
         case .editorial: return 0.0
         }
     }
 
     private var bodyLineSpacing: CGFloat {
         switch typographyStyle {
-        case .studio, .rounded: return 6.0
-        case .editorial: return 6.6
+        case .studio, .rounded: return 6.8
+        case .editorial: return 7.4
         }
+    }
+
+    private var bodyInk: Color {
+        colorScheme == .dark
+            ? Color(red: 0.918, green: 0.925, blue: 0.945)
+            : Color.primary.opacity(0.90)
     }
 
     /// While streaming, auto-close any unclosed fenced code block so partial code renders cleanly
@@ -75,7 +82,7 @@ struct RichMarkdownView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 13) {
+        VStack(alignment: .leading, spacing: 15) {
             ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
                 switch block.kind {
                 case .heading(let level, let content):
@@ -84,12 +91,12 @@ struct RichMarkdownView: View {
                         baseSize: headingSize(for: level),
                         baseWeight: level <= 2 ? .semibold : .medium,
                         baseDesign: headingDesign,
-                        baseColor: .primary
+                        baseColor: colorScheme == .dark ? .white : .primary
                     )
                     .tracking(level == 1 ? -0.45 : -0.25)
-                    .lineSpacing(3.5)
-                    .padding(.top, index == 0 ? 0 : (level == 1 ? 14 : 10))
-                    .padding(.bottom, 1)
+                    .lineSpacing(4.0)
+                    .padding(.top, index == 0 ? 0 : (level == 1 ? 18 : 13))
+                    .padding(.bottom, 2)
 
                 case .paragraph(let content):
                     styledText(
@@ -97,13 +104,13 @@ struct RichMarkdownView: View {
                         baseSize: bodyFontSize,
                         baseWeight: .regular,
                         baseDesign: bodyDesign,
-                        baseColor: .primary.opacity(0.90)
+                        baseColor: bodyInk
                     )
                     .tracking(bodyTracking)
                     .lineSpacing(bodyLineSpacing)
 
                 case .listItem(let depth, let isOrdered, let ordinal, let taskState, let content):
-                    HStack(alignment: .top, spacing: 11) {
+                    HStack(alignment: .top, spacing: 12) {
                         listMarker(depth: depth, isOrdered: isOrdered, ordinal: ordinal, taskState: taskState)
 
                         styledText(
@@ -111,7 +118,7 @@ struct RichMarkdownView: View {
                             baseSize: bodyFontSize,
                             baseWeight: .regular,
                             baseDesign: bodyDesign,
-                            baseColor: taskState == true ? .secondary : .primary.opacity(0.90)
+                            baseColor: taskState == true ? .secondary : bodyInk
                         )
                         .strikethrough(taskState == true, color: .secondary)
                         .tracking(bodyTracking)
@@ -240,13 +247,16 @@ struct RichMarkdownView: View {
             guard let intent = run.inlinePresentationIntent else { continue }
             if intent.contains(.code) {
                 attributed[run.range].font = .system(
-                    size: max(11.5, baseSize - 0.75),
+                    size: max(12.0, baseSize - 1.0),
                     weight: baseWeight == .medium || baseWeight == .semibold ? .medium : .regular,
                     design: .monospaced
                 )
-                attributed[run.range].foregroundColor = baseWeight == .regular
-                    ? Color.primary.opacity(0.72)
-                    : Color.primary.opacity(0.90)
+                attributed[run.range].foregroundColor = colorScheme == .dark
+                    ? Color(red: 0.90, green: 0.93, blue: 0.98)
+                    : Color.primary.opacity(0.88)
+                attributed[run.range].backgroundColor = colorScheme == .dark
+                    ? Color.white.opacity(0.085)
+                    : Color.primary.opacity(0.065)
             } else if intent.contains(.stronglyEmphasized) && intent.contains(.emphasized) {
                 attributed[run.range].font = .system(size: baseSize, weight: .semibold, design: baseDesign).italic()
                 if run.link == nil { attributed[run.range].foregroundColor = .primary }
@@ -434,13 +444,14 @@ private struct MarkdownTableView: View {
 private struct CodeBlockCard: View {
     let language: String
     let code: String
+    @Environment(\.colorScheme) private var colorScheme
     @State private var copied: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text(language.isEmpty ? "code" : language.lowercased())
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .foregroundStyle(.secondary)
 
                 Spacer()
@@ -454,36 +465,47 @@ private struct CodeBlockCard: View {
                         withAnimation(.snappy) { copied = false }
                     }
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 11))
+                            .font(.system(size: 11.5, weight: .medium))
                             .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
                         Text(copied ? "Copied" : "Copy")
-                            .font(.system(size: 11.5, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                     }
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(copied ? Color.green : Color.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule()
+                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.07 : 0.05))
+                    )
                 }
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(Color.primary.opacity(0.032))
+            .padding(.vertical, 9)
+            .background(colorScheme == .dark ? Color.white.opacity(0.03) : Color.primary.opacity(0.03))
 
-            Divider().opacity(0.4)
+            Divider().opacity(colorScheme == .dark ? 0.35 : 0.4)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(code)
-                    .font(.system(size: 12.75, weight: .regular, design: .monospaced))
-                    .lineSpacing(4.5)
-                    .foregroundStyle(.primary.opacity(0.90))
-                    .padding(14)
+                    .font(.system(size: 13.5, weight: .regular, design: .monospaced))
+                    .lineSpacing(5.2)
+                    .foregroundStyle(colorScheme == .dark ? Color(red: 0.90, green: 0.92, blue: 0.96) : Color.primary.opacity(0.90))
+                    .padding(16)
                     .textSelection(.enabled)
             }
         }
-        .background(Color.primary.opacity(0.024), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(
+            colorScheme == .dark
+                ? Color(red: 0.078, green: 0.086, blue: 0.106)
+                : Color.primary.opacity(0.028),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.09), lineWidth: 0.75)
         )
     }
 }

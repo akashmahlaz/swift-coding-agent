@@ -560,7 +560,7 @@ nonisolated enum APFSShadowWorkspace {
                 : candidate.deletingLastPathComponent().path
             var candStat = stat()
             if hasWsStat && stat(probePath, &candStat) == 0 && wsStat.st_dev == candStat.st_dev {
-                let target = candidate.appendingPathComponent("akash.agent/shadows", isDirectory: true)
+                let target = candidate.appendingPathComponent("akash.silicon/shadows", isDirectory: true)
                 if (try? fm.createDirectory(at: target, withIntermediateDirectories: true)) != nil {
                     return target
                 }
@@ -568,7 +568,7 @@ nonisolated enum APFSShadowWorkspace {
         }
 
         // Cross-volume fallback (external SSD): use tempBase cleanly (copyfile falls back to recursive copy)
-        return tempBase.appendingPathComponent("akash.agent/shadows", isDirectory: true)
+        return tempBase.appendingPathComponent("akash.silicon/shadows", isDirectory: true)
     }
 
     private static func cloneWorkspaceTree(from src: URL, to dst: URL) throws {

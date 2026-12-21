@@ -1039,7 +1039,7 @@ final class NativeTerminalSession {
     private nonisolated let cwdBox = OSAllocatedUnfairLock<String>(initialState: "")
     private nonisolated let flushScheduledLock = OSAllocatedUnfairLock<Bool>(initialState: false)
 
-    private let ioQueue = DispatchQueue(label: "akash.agent.pty.io", qos: .userInteractive)
+    private let ioQueue = DispatchQueue(label: "akash.silicon.pty.io", qos: .userInteractive)
 
     private var masterFD: Int32 = -1
     private var childPID: pid_t = 0

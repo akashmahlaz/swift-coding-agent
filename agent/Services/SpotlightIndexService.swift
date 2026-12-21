@@ -55,7 +55,7 @@ private nonisolated enum SpotlightItemBuilder {
         attributes.contentDescription = makeSnippet(from: messages)
         attributes.textContent = makeTranscriptText(from: messages)
 
-        var keywords: [String] = ["Agent", "Conversation", "AI"]
+        var keywords: [String] = ["Silicon", "Conversation", "AI"]
         if thread.selectedModelID == "apple.on_device" {
             keywords.append("Apple On-Device")
         } else if thread.selectedModelID == "apple.private_cloud" {
@@ -136,9 +136,9 @@ private nonisolated enum SpotlightItemBuilder {
 final class SpotlightIndexService: NSObject {
     static let shared = SpotlightIndexService()
 
-    nonisolated static let indexName = "akash.agent.conversations"
-    nonisolated static let domainIdentifier = "akash.agent.threads"
-    nonisolated static let identifierPrefix = "akash.agent.thread."
+    nonisolated static let indexName = "akash.silicon.conversations"
+    nonisolated static let domainIdentifier = "akash.silicon.threads"
+    nonisolated static let identifierPrefix = "akash.silicon.thread."
     static let enabledStorageKey = "spotlightIndexingEnabled"
     private static let initialSyncDoneKey = "spotlightInitialSyncDone_v1"
 

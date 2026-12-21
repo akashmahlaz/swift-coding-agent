@@ -17,7 +17,7 @@ nonisolated final class WorkspaceFSEventsWatcher: @unchecked Sendable {
     static let shared = WorkspaceFSEventsWatcher()
 
     private let lock = OSAllocatedUnfairLock<State>(initialState: State())
-    private let queue = DispatchQueue(label: "akash.agent.fsevents", qos: .utility)
+    private let queue = DispatchQueue(label: "akash.silicon.fsevents", qos: .utility)
 
     private struct UncheckedStreamRef: @unchecked Sendable {
         let ref: FSEventStreamRef

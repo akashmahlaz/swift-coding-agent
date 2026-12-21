@@ -25,10 +25,8 @@ struct agentApp: App {
     @State private var runtime = AgentRuntime()
     @State private var authService = ChatGPTAuthService.shared
 
-    /// Permanent, app-owned SQLite store at `~/Library/Application Support/akash.agent/AgentStore.sqlite`.
-    /// Automatically migrates any legacy sandboxed (`~/Library/Containers/akash.agent/...`) or
-    /// default SwiftData store + credentials vault once on first launch so quitting, rebooting,
-    /// or rebuilding in Xcode NEVER loses conversations, providers, or API keys.
+    /// Permanent, app-owned SQLite store at `~/Library/Application Support/akash.silicon/SiliconStore.sqlite`.
+    /// Isolated from `akash.agent` so Silicon maintains its own threads, providers, and credentials.
     var sharedModelContainer: ModelContainer = {
         let schema = Schema([
             AgentThread.self,
@@ -38,10 +36,10 @@ struct agentApp: App {
             LocalCoreAIModel.self,
         ])
 
-        let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "akash.agent", category: "SwiftData")
+        let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "akash.silicon", category: "SwiftData")
         let storeURL = Self.resolvePersistentStoreURL(logger: logger)
         let modelConfiguration = ModelConfiguration(
-            "AgentStore",
+            "SiliconStore",
             schema: schema,
             url: storeURL,
             allowsSave: true,
@@ -76,55 +74,18 @@ struct agentApp: App {
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
-        let appDir = appSupport.appendingPathComponent("akash.agent", isDirectory: true)
+        let appDir = appSupport.appendingPathComponent("akash.silicon", isDirectory: true)
         if !fm.fileExists(atPath: appDir.path) {
             try? fm.createDirectory(at: appDir, withIntermediateDirectories: true)
         }
 
-        let targetStore = appDir.appendingPathComponent("AgentStore.sqlite")
-
-        // One-time migration from legacy sandbox container or default.store (preserves all threads & providers)
-        if !fm.fileExists(atPath: targetStore.path) {
-            let legacyContainerAppSupport = URL(fileURLWithPath: NSHomeDirectory())
-                .appendingPathComponent("Library/Containers/akash.agent/Data/Library/Application Support", isDirectory: true)
-
-            let candidateStores: [URL] = [
-                legacyContainerAppSupport.appendingPathComponent("default.store"),
-                appSupport.appendingPathComponent("default.store"),
-            ]
-
-            for legacy in candidateStores where fm.fileExists(atPath: legacy.path) {
-                var copiedMain = false
-                for suffix in ["", "-shm", "-wal"] {
-                    let src = URL(fileURLWithPath: legacy.path + suffix)
-                    let dst = URL(fileURLWithPath: targetStore.path + suffix)
-                    guard fm.fileExists(atPath: src.path), !fm.fileExists(atPath: dst.path) else { continue }
-                    if (try? fm.copyItem(at: src, to: dst)) != nil, suffix.isEmpty {
-                        copiedMain = true
-                    }
-                }
-                if copiedMain {
-                    logger.info("Migrated legacy SwiftData store from \(legacy.path, privacy: .public) to \(targetStore.path, privacy: .public)")
-                    break
-                }
-            }
-
-            // Also migrate legacy sandboxed credentials vault so saved provider API keys carry over
-            let legacyVaultDir = legacyContainerAppSupport.appendingPathComponent("akash.agent", isDirectory: true)
-            for filename in ["credentials.vault", ".vaultkey"] {
-                let src = legacyVaultDir.appendingPathComponent(filename)
-                let dst = appDir.appendingPathComponent(filename)
-                if fm.fileExists(atPath: src.path), !fm.fileExists(atPath: dst.path) {
-                    try? fm.copyItem(at: src, to: dst)
-                }
-            }
-        }
-
+        let targetStore = appDir.appendingPathComponent("SiliconStore.sqlite")
+        logger.debug("Using Silicon SwiftData store at \(targetStore.path, privacy: .public)")
         return targetStore
     }
 
     var body: some Scene {
-        Window("Agent", id: "main-agent-window") {
+        Window("Silicon", id: "main-silicon-window") {
             ContentView()
                 .environment(runtime)
                 .environment(authService)
@@ -178,7 +139,7 @@ struct agentApp: App {
                 .modelContainer(sharedModelContainer)
         }
 
-        MenuBarExtra("Agent", systemImage: "apple.logo") {
+        MenuBarExtra("Silicon", systemImage: "apple.logo") {
             MenuBarQuickAgentView()
                 .environment(runtime)
                 .environment(authService)

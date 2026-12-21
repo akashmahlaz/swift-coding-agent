@@ -69,8 +69,7 @@ struct ConversationEntity: IndexedEntity, Sendable {
         self.messageCount = messageCount
     }
 
-    @MainActor
-    init(thread: AgentThread) {
+    nonisolated init(thread: AgentThread) {
         let cleanTitle = thread.title.trimmingCharacters(in: .whitespacesAndNewlines)
         self.id = thread.id
         self.title = cleanTitle.isEmpty ? "Conversation" : cleanTitle

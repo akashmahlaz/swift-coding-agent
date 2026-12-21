@@ -116,6 +116,17 @@ nonisolated enum AgentToolRegistry {
         return (builtIn + mcpTools).sorted { $0.name < $1.name }
     }
 
+    /// Compact toolset strictly for Apple's 4,096-token On-Device `SystemLanguageModel.default`.
+    /// Serializing all 27 coding tools alone consumes ~4,050 tokens and immediately overflows
+    /// Apple's hard 4K context ceiling; cloud/external/PCC routes always receive full `defaultTools`.
+    static var onDeviceTools: [any FoundationModels.Tool] {
+        [
+            CalculateTool(),
+            GetCurrentDateTimeTool(),
+            SearchConversationsTool(),
+        ]
+    }
+
     /// Read-only isolated toolset for parallel subagents (strictly depth 1 — cannot spawn nested subagents).
     static var readOnlySubagentTools: [any FoundationModels.Tool] {
         [
@@ -1339,7 +1350,7 @@ private nonisolated struct IsolatedReadOnlySubagentProfile: LanguageModelSession
         let task = taskLabel
         switch route {
         case .onDevice:
-            Profile { tools }
+            Profile { AgentToolRegistry.onDeviceTools }
                 .model(SystemLanguageModel.default)
                 .toolCallingMode(.allowed)
                 .transcriptErrorHandlingPolicy(.preserveTranscript)

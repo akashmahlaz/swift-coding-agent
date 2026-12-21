@@ -16,7 +16,7 @@ import os
 // 4. `SessionContextTelemetry` compaction & active tool schema stats
 
 nonisolated enum AgentEvalHarness {
-    private static let logger = Logger(subsystem: "akash.agent", category: "AgentEvalHarness")
+    private static let logger = Logger(subsystem: "akash.silicon", category: "AgentEvalHarness")
 
     struct EvalTask: Sendable {
         let id: String

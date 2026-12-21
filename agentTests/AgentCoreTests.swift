@@ -141,4 +141,46 @@ struct AgentCoreTests {
         #expect(allClosedCalled)
         store.stopAllTabs()
     }
+
+    @Test("Live reasoning streams immediately before response text and reconciles in-place without duplication")
+    func liveReasoningStreamingAndReconciliation() {
+        let callID = UUID()
+        let provisionalID = "\(ExecutionTrace.provisionalReasoningPrefix)\(callID.uuidString)"
+        var trace = ExecutionTrace(modelLabel: "claude-sonnet-4-6", phaseLabel: "Connecting to api.anthropic.com…")
+
+        // 1. Live reasoning chunks arrive before any response text
+        trace.upsertReasoning(id: provisionalID, text: "Inspecting AgentRuntime", durationMs: 120)
+        trace.upsertReasoning(id: provisionalID, text: "Inspecting AgentRuntime and ExternalLanguageModel.", durationMs: 480)
+
+        let liveGroups = trace.buildRenderGroups(fallbackContent: "")
+        #expect(liveGroups.count == 1)
+        if case .thinkingRun(_, let segments) = liveGroups[0] {
+            #expect(segments.count == 1)
+            if case .reasoning(_, let text, let ms) = segments[0] {
+                #expect(text == "Inspecting AgentRuntime and ExternalLanguageModel.")
+                #expect(ms == 480)
+            } else {
+                Issue.record("Expected reasoning segment")
+            }
+        } else {
+            Issue.record("Expected thinkingRun group before first text token")
+        }
+
+        // 2. Tool step executes, then SDK flushes authoritative reasoning + response text
+        let toolStep = TraceStep(id: "call_1", kind: .tool, toolName: "read_file", title: "Read AgentRuntime.swift", durationMs: 15, status: .completed)
+        trace.upsertTool(toolStep)
+        trace.reconcileReasoning(id: "sdk-reasoning-1", text: "Inspecting AgentRuntime and ExternalLanguageModel.", durationMs: 5)
+        trace.upsertText(id: "sdk-resp-1", text: "Found the root cause.")
+
+        #expect(trace.orderedParts.count == 3)
+        if case .reasoning(let adoptedID, _, let keptMs) = trace.orderedParts[0] {
+            #expect(adoptedID == "sdk-reasoning-1")
+            #expect(keptMs == 480)
+        } else {
+            Issue.record("Expected adopted reasoning to stay at index 0")
+        }
+
+        let finalGroups = trace.buildRenderGroups(fallbackContent: "Found the root cause.")
+        #expect(finalGroups.count == 2)
+    }
 }

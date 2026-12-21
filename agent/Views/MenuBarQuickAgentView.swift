@@ -83,7 +83,7 @@ struct MenuBarQuickAgentView: View {
 
             HStack {
                 Button("Open Main Window") {
-                    openWindow(id: "main-agent-window")
+                    openWindow(id: "main-silicon-window")
                     NSApp.activate()
                 }
                 .buttonStyle(.glass)
@@ -120,7 +120,7 @@ struct MenuBarQuickAgentView: View {
         quickPrompt = ""
         runtime.requestOpenThread(id: targetThread.id)
         runtime.send(prompt: trimmed, in: targetThread, modelContext: modelContext)
-        openWindow(id: "main-agent-window")
+        openWindow(id: "main-silicon-window")
         NSApp.activate()
     }
 }

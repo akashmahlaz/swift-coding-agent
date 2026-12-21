@@ -15,6 +15,7 @@ struct ThreadSidebarView: View {
     let onDeleteThread: (AgentThread) -> Void
     let onExportThread: (AgentThread) -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.modelContext) private var modelContext
     @Environment(\.openSettings) private var openSettings
     @Environment(AgentRuntime.self) private var runtime
@@ -73,6 +74,7 @@ struct ThreadSidebarView: View {
         }
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
+        .background(colorScheme == .dark ? Color(red: 0.078, green: 0.082, blue: 0.098) : Color.clear)
         .scrollEdgeEffectStyle(.soft, for: .vertical)
         .searchable(text: $searchText, placement: .sidebar, prompt: "Search")
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -81,7 +83,8 @@ struct ThreadSidebarView: View {
         .sheet(isPresented: $isAccountSheetPresented) {
             AccountSignInView()
         }
-        .navigationSplitViewColumnWidth(min: 224, ideal: 256, max: 320)
+        .frame(minWidth: 232)
+        .navigationSplitViewColumnWidth(min: 232, ideal: 260, max: 320)
     }
 
     private func sidebarRow(for thread: AgentThread) -> some View {

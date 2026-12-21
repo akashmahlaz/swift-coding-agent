@@ -114,7 +114,7 @@ nonisolated final class ThreadProfileState: Sendable {
 /// toggles. We ALWAYS expose the full, constant, alphabetically sorted `AgentToolRegistry.defaultTools`
 /// (plus any connected MCP tools) while maintaining 0 system prompt tokens.
 nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
-    static let onDeviceHistoryWindowLimit = 12
+    static let onDeviceHistoryWindowLimit = 8
 
     let state: ThreadProfileState
     let onEvent: @Sendable (SessionLifecycleEvent) -> Void
@@ -123,18 +123,22 @@ nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
         let activeTools: [any FoundationModels.Tool] = state.toolsEnabled
             ? AgentToolRegistry.defaultTools
             : []
+        let onDeviceActiveTools: [any FoundationModels.Tool] = state.toolsEnabled
+            ? AgentToolRegistry.onDeviceTools
+            : []
 
         let toolMode: GenerationOptions.ToolCallingMode = activeTools.isEmpty ? .disallowed : .allowed
+        let onDeviceToolMode: GenerationOptions.ToolCallingMode = onDeviceActiveTools.isEmpty ? .disallowed : .allowed
 
         switch state.currentRoute {
         case .onDevice:
             Profile {
-                if !activeTools.isEmpty {
-                    activeTools
+                if !onDeviceActiveTools.isEmpty {
+                    onDeviceActiveTools
                 }
             }
             .model(SystemLanguageModel.default)
-            .toolCallingMode(toolMode)
+            .toolCallingMode(onDeviceToolMode)
             .historyTransform { entries in
                 let limit = Self.onDeviceHistoryWindowLimit
                 if entries.count > limit {
@@ -153,12 +157,14 @@ nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
                 }
             }
             .model(PrivateCloudComputeLanguageModel())
+            .reasoningLevel(.moderate)
             .toolCallingMode(toolMode)
             .modifier(AgentLifecycleModifier(profileLabel: "Private Cloud", onEvent: onEvent))
 
         case .coreAI(let coreAIModel):
             Profile {}
                 .model(coreAIModel)
+                .reasoningLevel(coreAIModel.capabilities.contains(.reasoning) ? .moderate : nil)
                 .modifier(AgentLifecycleModifier(profileLabel: coreAIModel.modelName, onEvent: onEvent))
 
         case .external(let externalModel):
@@ -168,6 +174,7 @@ nonisolated struct AgentDynamicProfile: LanguageModelSession.DynamicProfile {
                 }
             }
             .model(externalModel)
+            .reasoningLevel(.moderate)
             .toolCallingMode(toolMode)
             .modifier(
                 AgentLifecycleModifier(

@@ -287,6 +287,8 @@ nonisolated struct ExecutionTrace: Codable, Hashable, Sendable {
 
     // MARK: - Ordered Part Upsert Helpers (Preserve Chronological Order)
 
+    static let provisionalReasoningPrefix = "live-reasoning-"
+
     mutating func upsertReasoning(id: String, text: String, durationMs: Int? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -300,6 +302,44 @@ nonisolated struct ExecutionTrace: Codable, Hashable, Sendable {
         } else {
             orderedParts.append(.reasoning(id: id, text: text, durationMs: durationMs))
         }
+    }
+
+    /// Adopts a provisional `"live-reasoning-..."` entry in-place when the authoritative
+    /// `FoundationModels` `Transcript.Entry.reasoning` arrives, preserving exact chronological
+    /// order and preventing duplicate thinking blocks across multi-step tool turns.
+    mutating func reconcileReasoning(id: String, text: String, durationMs: Int? = nil) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if let exactIdx = orderedParts.firstIndex(where: {
+            if case .reasoning(let existingID, _, _) = $0 { return existingID == id }
+            return false
+        }) {
+            if case .reasoning(_, _, let existingMs) = orderedParts[exactIdx] {
+                orderedParts[exactIdx] = .reasoning(id: id, text: text, durationMs: durationMs ?? existingMs)
+            }
+            return
+        }
+
+        let matchingProvisionalIdx = orderedParts.firstIndex(where: { part in
+            guard case .reasoning(let existingID, let existingText, _) = part,
+                  existingID.hasPrefix(Self.provisionalReasoningPrefix) else { return false }
+            return existingText.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
+        }) ?? orderedParts.firstIndex(where: { part in
+            guard case .reasoning(let existingID, let existingText, _) = part,
+                  existingID.hasPrefix(Self.provisionalReasoningPrefix) else { return false }
+            let existingTrimmed = existingText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !existingTrimmed.isEmpty && (trimmed.hasPrefix(existingTrimmed) || existingTrimmed.hasPrefix(trimmed))
+        })
+
+        if let provisionalIdx = matchingProvisionalIdx {
+            if case .reasoning(_, _, let existingMs) = orderedParts[provisionalIdx] {
+                orderedParts[provisionalIdx] = .reasoning(id: id, text: text, durationMs: existingMs ?? durationMs)
+            }
+            return
+        }
+
+        orderedParts.append(.reasoning(id: id, text: text, durationMs: durationMs))
     }
 
     mutating func upsertTool(_ step: TraceStep) {
@@ -430,6 +470,7 @@ nonisolated enum ExecutionTraceBusEvent: Sendable {
     case networkCallStarted(id: UUID, host: String, path: String)
     case networkConnected(NetworkCallMetrics)
     case networkMetricsCompleted(NetworkCallMetrics)
+    case reasoningDelta(callID: UUID, delta: String)
     case toolProgress(toolName: String, target: String, statusLine: String)
 }
 

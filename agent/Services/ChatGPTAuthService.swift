@@ -56,7 +56,7 @@ final class ChatGPTAuthService {
 
     var isSignedIn: Bool { profile != nil }
 
-    private static let logger = Logger(subsystem: "akash.agent", category: "ChatGPTAuth")
+    private static let logger = Logger(subsystem: "akash.silicon", category: "ChatGPTAuth")
     private static let authHost = "auth.openai.com"
     private static let apiHost = "api.openai.com"
     private static let loopbackHost = "127.0.0.1"
@@ -94,7 +94,7 @@ final class ChatGPTAuthService {
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
-        let dir = appSupport.appendingPathComponent("akash.agent", isDirectory: true)
+        let dir = appSupport.appendingPathComponent("akash.silicon", isDirectory: true)
         if !fm.fileExists(atPath: dir.path) {
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }
@@ -196,7 +196,7 @@ final class ChatGPTAuthService {
                     }
                 } else {
                     queryItems.append(URLQueryItem(name: "client_id", value: "dynamic_agent_client"))
-                    queryItems.append(URLQueryItem(name: "agent_name_hint", value: "Agent"))
+                    queryItems.append(URLQueryItem(name: "agent_name_hint", value: "Silicon"))
                 }
 
                 components.queryItems = queryItems
@@ -394,15 +394,32 @@ final class ChatGPTAuthService {
     func syncProviderIfConnected(in modelContainer: ModelContainer) async {
         guard let currentProfile = profile, currentProfile.hasPlanUsage else { return }
 
-        guard let accessToken = await ensureFreshAccessToken(forceRefresh: false), !accessToken.isEmpty else {
+        guard var accessToken = await ensureFreshAccessToken(forceRefresh: false), !accessToken.isEmpty else {
             return
         }
 
-        let probe = await ProviderClient.testAndFetchModels(
+        var probe = await ProviderClient.testAndFetchModels(
             kind: .openAI,
             baseURL: Self.resourceURI,
             apiKey: accessToken
         )
+
+        // If the first model catalog probe failed (e.g. stale token), force-refresh once and retry.
+        if probe.models.isEmpty,
+           let refreshedToken = await ensureFreshAccessToken(forceRefresh: true),
+           !refreshedToken.isEmpty,
+           refreshedToken != accessToken {
+            accessToken = refreshedToken
+            probe = await ProviderClient.testAndFetchModels(
+                kind: .openAI,
+                baseURL: Self.resourceURI,
+                apiKey: accessToken
+            )
+        }
+
+        if probe.models.isEmpty {
+            Self.logger.warning("ChatGPT Plan live model catalog returned empty (\(probe.message, privacy: .public)); using current SIWC fallback catalog.")
+        }
 
         let context = ModelContext(modelContainer)
         var descriptor = FetchDescriptor<CustomProvider>(
@@ -411,7 +428,8 @@ final class ChatGPTAuthService {
         descriptor.fetchLimit = 1
         let existing = (try? context.fetch(descriptor))?.first
 
-        let fallbackModels = ["gpt-5", "gpt-4.1", "o4-mini"]
+        // Current documented OpenAI SIWC / ChatGPT Plan models (gpt-5 & gpt-4.1 are rejected on ChatGPT accounts).
+        let fallbackModels = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6.1-terra"]
         let models = probe.models.isEmpty ? fallbackModels : probe.models
 
         if let provider = existing {
@@ -421,11 +439,11 @@ final class ChatGPTAuthService {
             let validEnabled = provider.enabledModels.filter { models.contains($0) }
             provider.enabledModels = validEnabled.isEmpty ? Array(models.prefix(8)) : validEnabled
             if provider.modelIdentifier.isEmpty || !models.contains(provider.modelIdentifier) {
-                provider.modelIdentifier = models.first ?? "gpt-5"
+                provider.modelIdentifier = models.first ?? "gpt-6.2-sol"
             }
             KeychainService.save(apiKey: accessToken, for: provider.keychainAccount)
         } else {
-            let defaultModel = models.first ?? "gpt-5"
+            let defaultModel = models.first ?? "gpt-6.2-sol"
             let provider = CustomProvider(
                 name: Self.chatGPTProviderName,
                 kind: .openAI,
@@ -571,7 +589,7 @@ private nonisolated struct OAuthCallbackResult: Sendable {
 
 private nonisolated final class LoopbackOAuthServer: @unchecked Sendable {
     private let listener: NWListener
-    private let queue = DispatchQueue(label: "akash.agent.oauth.loopback")
+    private let queue = DispatchQueue(label: "akash.silicon.oauth.loopback")
     private let lock = OSAllocatedUnfairLock<CheckedContinuation<OAuthCallbackResult, Error>?>(initialState: nil)
     private var bufferedResult: OAuthCallbackResult?
 
@@ -676,11 +694,11 @@ private nonisolated final class LoopbackOAuthServer: @unchecked Sendable {
                     ?? items.first(where: { $0.name == "error" })?.value
 
                 let html = """
-                <!doctype html><html><head><meta charset="utf-8"><title>Agent</title>
+                <!doctype html><html><head><meta charset="utf-8"><title>Silicon</title>
                 <style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#0e0e11;color:#f5f5f7}
                 .card{padding:32px 40px;border-radius:20px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);text-align:center}
                 h2{margin:0 0 8px;font-weight:600}p{margin:0;color:rgba(245,245,247,0.68);font-size:14px}</style></head>
-                <body><div class="card"><h2>Connected to Agent</h2><p>You can close this tab and return to Agent.</p></div></body></html>
+                <body><div class="card"><h2>Connected to Silicon</h2><p>You can close this tab and return to Silicon.</p></div></body></html>
                 """
                 let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(html.utf8.count)\r\nConnection: close\r\n\r\n\(html)"
                 connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in

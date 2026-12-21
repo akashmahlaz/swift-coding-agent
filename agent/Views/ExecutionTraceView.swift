@@ -96,18 +96,23 @@ struct ShimmerLabel: View {
 
 struct InlineWorkingLine: View {
     let label: String
+    @AppStorage("responseTextScale") private var textScaleRaw: String = ResponseTextScale.standard.rawValue
+
+    private var traceFontSize: CGFloat {
+        (ResponseTextScale(rawValue: textScaleRaw) ?? .standard).bodyFontSize - 0.5
+    }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             ActivePulseDot()
             ShimmerLabel(
                 text: label.isEmpty ? "Working…" : label,
                 isActive: true,
-                font: .system(size: 13, weight: .medium)
+                font: .system(size: traceFontSize, weight: .medium)
             )
             .lineLimit(1)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 4)
     }
 }
 
@@ -133,15 +138,21 @@ struct ThinkingRunView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(AgentRuntime.self) private var runtime: AgentRuntime?
+    @AppStorage("responseTextScale") private var textScaleRaw: String = ResponseTextScale.standard.rawValue
     @State private var isOpen: Bool = true
     @State private var expandedToolIDs: Set<String> = []
+    @State private var hoveredToolID: String? = nil
     @State private var revertedToolIDs: [String: String] = [:]
     @State private var inspectedDiffSnapshot: EditCheckpointStore.CheckpointDiffSnapshot? = nil
     @State private var inspectedDiffStepID: String? = nil
     @State private var isHovered: Bool = false
 
-    private let gutterWidth: CGFloat = 14
-    private let columnSpacing: CGFloat = 8
+    private var traceFontSize: CGFloat {
+        (ResponseTextScale(rawValue: textScaleRaw) ?? .standard).bodyFontSize - 0.5
+    }
+
+    private let gutterWidth: CGFloat = 16
+    private let columnSpacing: CGFloat = 10
 
     init(
         segments: [ThinkingRunSegment],
@@ -210,8 +221,8 @@ struct ThinkingRunView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            // 1-Line Flush Borderless Trigger (Starts strictly at x = 0, zero negative padding)
+        VStack(alignment: .leading, spacing: 10) {
+            // Full-scale flush disclosure trigger matching chat reading typography
             Button {
                 withAnimation(.snappy(duration: 0.22)) {
                     isOpen.toggle()
@@ -222,18 +233,18 @@ struct ThinkingRunView: View {
                         if isActive {
                             ActivePulseDot()
                         } else {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(isHovered ? Color.primary.opacity(0.8) : Color.secondary.opacity(0.8))
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(isHovered ? Color.primary.opacity(0.9) : Color.secondary.opacity(0.85))
                         }
                     }
-                    .frame(width: gutterWidth, height: 14)
+                    .frame(width: gutterWidth, height: 18)
 
                     Text(headerTitle.primary)
-                        .font(.system(size: 13, weight: isActive ? .medium : .regular))
+                        .font(.system(size: traceFontSize, weight: .medium))
                         .foregroundStyle(
                             isActive || isHovered
-                                ? AnyShapeStyle(.primary.opacity(0.88))
+                                ? AnyShapeStyle(.primary.opacity(0.94))
                                 : AnyShapeStyle(.secondary)
                         )
                         .lineLimit(1)
@@ -242,19 +253,19 @@ struct ThinkingRunView: View {
                         ShimmerLabel(
                             text: detail,
                             isActive: isActive,
-                            font: .system(size: 13, weight: .regular)
+                            font: .system(size: traceFontSize, weight: .regular)
                         )
                         .lineLimit(1)
                     }
 
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(isHovered ? .secondary : .tertiary)
                         .rotationEffect(.degrees(isOpen ? 90 : 0))
                         .animation(.snappy(duration: 0.18), value: isOpen)
                 }
-                .padding(.vertical, 2)
-                .padding(.trailing, 6)
+                .padding(.vertical, 3)
+                .padding(.trailing, 8)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -262,18 +273,17 @@ struct ThinkingRunView: View {
                 isHovered = hovering
             }
 
-            // Expanded 1pt Vertical Rail Timeline (100% inside x >= 0)
+            // Expanded 1.25pt Vertical Rail Timeline (100% inside x >= 0)
             if isOpen {
                 ZStack(alignment: .topLeading) {
-                    // Continuous 1pt rail centered inside the 14pt leading gutter (x = 7.0pt)
                     Rectangle()
                         .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.11))
-                        .frame(width: 1)
+                        .frame(width: 1.25)
                         .frame(maxHeight: .infinity)
-                        .padding(.leading, (gutterWidth - 1) / 2)
-                        .padding(.vertical, 6)
+                        .padding(.leading, (gutterWidth - 1.25) / 2)
+                        .padding(.vertical, 8)
 
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 12) {
                         ForEach(Array(segments.enumerated()), id: \.element.id) { index, segment in
                             switch segment {
                             case .reasoning(_, let text, _):
@@ -282,7 +292,7 @@ struct ThinkingRunView: View {
                                     isStreamingSegment: isActive && index == segments.count - 1
                                 )
                             case .tools(_, let steps):
-                                VStack(alignment: .leading, spacing: 4) {
+                                VStack(alignment: .leading, spacing: 8) {
                                     ForEach(steps) { step in
                                         toolRailRow(step)
                                     }
@@ -321,37 +331,38 @@ struct ThinkingRunView: View {
     // MARK: - Reasoning Row (6pt Dot Centered Inside the 14pt Gutter — Zero Negative Offsets)
 
     private func reasoningRailRow(text: String, isStreamingSegment: Bool) -> some View {
-        let shouldBoundLiveStream = isStreamingSegment && text.count > 420
+        let shouldBoundLiveStream = isStreamingSegment && text.count > 520
+        let reasoningInk = colorScheme == .dark
+            ? Color(red: 0.68, green: 0.71, blue: 0.77)
+            : Color.secondary
 
         return HStack(alignment: .top, spacing: columnSpacing) {
             ZStack {
                 Circle()
                     .fill(isStreamingSegment ? Color.accentColor : Color.secondary.opacity(0.55))
-                    .frame(width: 6, height: 6)
+                    .frame(width: 6.5, height: 6.5)
             }
-            .frame(width: gutterWidth, height: 18)
+            .frame(width: gutterWidth, height: 22)
 
             Group {
                 if shouldBoundLiveStream {
                     ScrollView(.vertical) {
-                        formattedReasoningText(text)
-                            .font(.system(size: 12.5, weight: .regular))
-                            .italic()
-                            .lineSpacing(3.5)
-                            .foregroundStyle(.secondary.opacity(0.92))
+                        formattedReasoningText(text, isStreaming: true)
+                            .font(.system(size: traceFontSize, weight: .regular))
+                            .lineSpacing(5.5)
+                            .foregroundStyle(reasoningInk)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .defaultScrollAnchor(.bottom, for: .sizeChanges)
                     .scrollEdgeEffectStyle(.soft, for: .vertical)
                     .scrollIndicators(.hidden)
-                    .frame(maxHeight: 168)
+                    .frame(maxHeight: 220)
                 } else {
-                    formattedReasoningText(text)
-                        .font(.system(size: 12.5, weight: .regular))
-                        .italic()
-                        .lineSpacing(3.5)
-                        .foregroundStyle(.secondary.opacity(0.92))
+                    formattedReasoningText(text, isStreaming: isStreamingSegment)
+                        .font(.system(size: traceFontSize, weight: .regular))
+                        .lineSpacing(5.5)
+                        .foregroundStyle(reasoningInk)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -359,39 +370,62 @@ struct ThinkingRunView: View {
         }
     }
 
-    /// Formats `**Heading**` markers inside reasoning traces cleanly without raw asterisks.
-    private func formattedReasoningText(_ raw: String) -> Text {
+    /// Formats `**Heading**` markers inside completed reasoning traces cleanly without raw asterisks.
+    /// While actively streaming, skips per-token Markdown reparsing so every character renders at 60 Hz with zero stutter.
+    private func formattedReasoningText(_ raw: String, isStreaming: Bool) -> Text {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let attributed = try? AttributedString(
-            markdown: trimmed,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
+        if !isStreaming,
+           let attributed = try? AttributedString(
+               markdown: trimmed,
+               options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+           ) {
             return Text(attributed)
         }
         return Text(trimmed)
     }
 
-    // MARK: - Tool Step Row (Aligned to the 14pt Rail Gutter + Nested JSON Rail)
+    // MARK: - Elevated Obsidian Tool Card (Aligned to Main Timeline Rail)
+
+    private func toolAccentColor(for step: TraceStep) -> Color {
+        if step.status == .running { return Color.accentColor }
+        if step.status == .denied { return Color.orange }
+        let name = step.toolName.lowercased()
+        if name.contains("search") || name.contains("fetch") || name.contains("web") {
+            return Color(red: 0.36, green: 0.68, blue: 1.0)
+        }
+        if name.contains("edit") || name.contains("patch") || name.contains("write") {
+            return Color(red: 0.32, green: 0.82, blue: 0.56)
+        }
+        if name.contains("shell") || name.contains("process") || name.contains("terminal") {
+            return Color(red: 0.72, green: 0.56, blue: 1.0)
+        }
+        return Color.secondary
+    }
 
     private func toolRailRow(_ step: TraceStep) -> some View {
         let isRunning = step.status == .running
         let isDenied = step.status == .denied
         let isDetailOpen = expandedToolIDs.contains(step.id)
+        let isStepHovered = hoveredToolID == step.id
         let hasInspectableData = (step.detail?.isEmpty == false && step.detail != "{}") || (step.outputPreview?.isEmpty == false)
+        let accent = toolAccentColor(for: step)
 
         return HStack(alignment: .top, spacing: columnSpacing) {
-            // Subtle dot on the main rail aligned with the tool row
             ZStack {
-                Circle()
-                    .fill(isRunning ? Color.accentColor : (isDenied ? Color.orange : Color.secondary.opacity(0.45)))
-                    .frame(width: 5, height: 5)
+                if isRunning {
+                    ActivePulseDot()
+                } else {
+                    Circle()
+                        .fill(isDenied ? Color.orange : accent.opacity(0.85))
+                        .frame(width: 6.5, height: 6.5)
+                }
             }
-            .frame(width: gutterWidth, height: 18)
+            .frame(width: gutterWidth, height: 28)
 
             VStack(alignment: .leading, spacing: 4) {
                 Button {
                     guard hasInspectableData else { return }
-                    withAnimation(.snappy(duration: 0.18)) {
+                    withAnimation(.snappy(duration: 0.2)) {
                         if isDetailOpen {
                             expandedToolIDs.remove(step.id)
                         } else {
@@ -399,69 +433,85 @@ struct ThinkingRunView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: isDenied ? "exclamationmark.circle" : AgentToolRegistry.symbolName(for: step.toolName))
-                            .font(.system(size: 11.5, weight: .medium))
-                            .symbolRenderingMode(.hierarchical)
-                            .foregroundStyle(isDenied ? Color.orange : Color.secondary.opacity(0.8))
-                            .frame(width: 14, alignment: .center)
+                    HStack(spacing: 10) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(accent.opacity(colorScheme == .dark ? 0.14 : 0.10))
+                                .frame(width: 24, height: 24)
+
+                            Image(systemName: isDenied ? "exclamationmark.triangle.fill" : AgentToolRegistry.symbolName(for: step.toolName))
+                                .font(.system(size: 12, weight: .medium))
+                                .symbolRenderingMode(.hierarchical)
+                                .foregroundStyle(accent)
+                        }
 
                         if isRunning {
-                            Text(step.runningTitle)
-                                .font(.system(size: 12.5, weight: .regular))
-                                .foregroundStyle(.primary.opacity(0.85))
-                                .lineLimit(1)
+                            ShimmerLabel(
+                                text: step.runningTitle,
+                                isActive: true,
+                                font: .system(size: traceFontSize, weight: .medium)
+                            )
+                            .lineLimit(1)
                         } else {
                             Text(step.title)
-                                .font(.system(size: 12.5, weight: .regular))
-                                .foregroundStyle(isDenied ? Color.orange : Color.secondary)
+                                .font(.system(size: traceFontSize, weight: .medium))
+                                .foregroundStyle(
+                                    isDenied
+                                        ? Color.orange
+                                        : (colorScheme == .dark
+                                            ? Color(red: 0.90, green: 0.91, blue: 0.94).opacity(isStepHovered ? 1.0 : 0.88)
+                                            : Color.primary.opacity(isStepHovered ? 0.96 : 0.86))
+                                )
                                 .lineLimit(1)
                         }
 
-                        if let ms = step.durationMs, !isRunning {
-                            Text(formatCompactDuration(ms: ms))
-                                .font(.system(size: 11, design: .monospaced).monospacedDigit())
-                                .foregroundStyle(.tertiary)
-                        }
-
-                        Spacer(minLength: 4)
+                        Spacer(minLength: 8)
 
                         if let shellCmd = extractShellCommand(from: step), let runtime {
                             Button {
                                 runtime.requestRunInTerminal(shellCmd)
                             } label: {
                                 Label("⌘J", systemImage: "terminal")
-                                    .font(.system(size: 10, weight: .medium))
+                                    .font(.system(size: 11.5, weight: .medium))
                                     .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 1.5)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
                                     .background(
                                         Capsule()
-                                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05))
+                                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06))
                                     )
                             }
                             .buttonStyle(.plain)
                             .help("Run this command in the integrated ⌘J terminal")
                         }
 
+                        if let ms = step.durationMs, !isRunning {
+                            Text(formatCompactDuration(ms: ms))
+                                .font(.system(size: 12, weight: .medium, design: .monospaced).monospacedDigit())
+                                .foregroundStyle(.tertiary)
+                        }
+
                         if hasInspectableData {
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(.quaternary)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(isStepHovered ? .secondary : .tertiary)
                                 .rotationEffect(.degrees(isDetailOpen ? 90 : 0))
                         }
                     }
-                    .padding(.vertical, 1)
+                    .padding(.vertical, 2)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .onHover { hovering in
+                    hoveredToolID = hovering ? step.id : nil
+                }
 
                 if isDetailOpen && hasInspectableData {
                     HStack(alignment: .top, spacing: 0) {
                         Rectangle()
-                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.10))
+                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10))
                             .frame(width: 1)
-                            .padding(.leading, 6.5)
+                            .padding(.leading, 11.5)
 
                         VStack(alignment: .leading, spacing: 6) {
                             if let detail = step.detail, !detail.isEmpty, detail != "{}" {
@@ -607,7 +657,7 @@ struct ThinkingRunView: View {
                             }
                         }
                         .padding(.leading, 12)
-                        .padding(.vertical, 2)
+                        .padding(.vertical, 4)
                     }
                     .transition(.opacity)
                 }

@@ -14,7 +14,7 @@ import os
 // 1. ZERO THIRD-PARTY DEPENDENCIES: Built strictly on Apple Foundation (`Process`, `Pipe`,
 //    `URLSession`, `OSAllocatedUnfairLock`, `os.Logger`, `FoundationModels`).
 // 2. ZERO REPO POLLUTION: Server configurations live exclusively in
-//    `~/Library/Application Support/akash.agent/mcp-servers.json` — never in user repositories.
+//    `~/Library/Application Support/akash.silicon/mcp-servers.json` — never in user repositories.
 // 3. ZERO SYSTEM PROMPT: Discovered MCP tools bridge dynamically into `FoundationModels.Tool`
 //    (`DynamicMCPTool`) with lossless JSON Schema passthrough in `AgentToolRegistry`.
 
@@ -132,7 +132,7 @@ nonisolated struct DynamicMCPTool: FoundationModels.Tool {
 
 actor NativeMCPConnection {
     private static let protocolVersion = "2025-03-26"
-    private static let logger = Logger(subsystem: "akash.agent", category: "NativeMCP")
+    private static let logger = Logger(subsystem: "akash.silicon", category: "NativeMCP")
     private nonisolated static let activeStdioPIDsLock = OSAllocatedUnfairLock<Set<pid_t>>(initialState: [])
 
     /// Synchronous process teardown for `applicationWillTerminate` so no orphan stdio MCP servers survive app quit.
@@ -407,7 +407,7 @@ actor NativeMCPConnection {
                 "protocolVersion": Self.protocolVersion,
                 "capabilities": [String: Any](),
                 "clientInfo": [
-                    "name": "akash.agent",
+                    "name": "akash.silicon",
                     "version": "1.0.0",
                 ],
             ],
@@ -682,7 +682,7 @@ actor NativeMCPConnection {
 nonisolated final class NativeMCPRegistry: Sendable {
     static let shared = NativeMCPRegistry()
 
-    private static let logger = Logger(subsystem: "akash.agent", category: "NativeMCPRegistry")
+    private static let logger = Logger(subsystem: "akash.silicon", category: "NativeMCPRegistry")
 
     private struct State: Sendable {
         var configs: [MCPServerConfig] = []
@@ -695,13 +695,13 @@ nonisolated final class NativeMCPRegistry: Sendable {
 
     private init() {}
 
-    /// Config path strictly inside `~/Library/Application Support/akash.agent/mcp-servers.json`.
+    /// Config path strictly inside `~/Library/Application Support/akash.silicon/mcp-servers.json`.
     static var configFileURL: URL {
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support", isDirectory: true)
         return appSupport
-            .appendingPathComponent("akash.agent", isDirectory: true)
+            .appendingPathComponent("akash.silicon", isDirectory: true)
             .appendingPathComponent("mcp-servers.json")
     }
 

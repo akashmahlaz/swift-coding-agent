@@ -72,15 +72,21 @@ final class AgentRuntime {
     private var activeToolStartDates: [String: Date] = [:]
     private var activeTrace: ExecutionTrace?
     private var activeTurnID: UUID?
-    private var activeThreadID: UUID?
+    private(set) var activeThreadID: UUID?
     private var activeTurnStartTime: Date?
     private var reasoningStartedAt: Date?
     private var reasoningStartDates: [String: Date] = [:]
+    private var liveReasoningByCallID: [UUID: String] = [:]
+    private var liveReasoningStartByCallID: [UUID: Date] = [:]
     private var finalizedReasoningIDs: Set<String> = []
     private var firstOutputTokenAt: Date?
     private var pendingLiveTraceFlushTask: Task<Void, Never>?
     private var lastLiveTracePublishUptime: UInt64 = 0
     private static let liveTraceMinIntervalNs: UInt64 = 16_000_000 // ~60 Hz UI stream coalescing
+
+    func isGenerating(in threadID: UUID) -> Bool {
+        isGenerating && activeThreadID == threadID
+    }
 
     func effectiveTrace(for message: AgentMessage) -> ExecutionTrace? {
         if message.id == streamingMessageID, let live = streamingTrace {
@@ -258,6 +264,8 @@ final class AgentRuntime {
         streamingDisplayText = ""
         reasoningStartedAt = nil
         reasoningStartDates = [:]
+        liveReasoningByCallID = [:]
+        liveReasoningStartByCallID = [:]
         finalizedReasoningIDs = []
         firstOutputTokenAt = nil
     }
@@ -543,10 +551,13 @@ final class AgentRuntime {
 
     private func handleTraceBusEvent(_ event: ExecutionTraceBusEvent) {
         guard var trace = activeTrace else { return }
+        var publishImmediately = true
         switch event {
         case .networkCallStarted(let id, let host, let path):
-            trace.phaseLabel = "Connecting to \(host)…"
-            activeStatusText = "Connecting to \(host)…"
+            if trace.orderedParts.isEmpty {
+                trace.phaseLabel = "Connecting to \(host)…"
+                activeStatusText = "Connecting to \(host)…"
+            }
             let pending = NetworkCallMetrics(id: id, host: host, path: path, isOnDevice: false)
             trace.networkCalls.append(pending)
 
@@ -556,9 +567,11 @@ final class AgentRuntime {
             } else {
                 trace.networkCalls.append(metrics)
             }
-            let ttfbLabel = metrics.ttfbMs.map { " · \($0) ms" } ?? ""
-            trace.phaseLabel = "Connected to \(metrics.host)\(ttfbLabel)"
-            activeStatusText = trace.phaseLabel
+            if liveReasoningByCallID.isEmpty && trace.orderedParts.isEmpty {
+                let ttfbLabel = metrics.ttfbMs.map { " · \($0) ms" } ?? ""
+                trace.phaseLabel = "Connected to \(metrics.host)\(ttfbLabel)"
+                activeStatusText = trace.phaseLabel
+            }
 
         case .networkMetricsCompleted(let metrics):
             if let idx = trace.networkCalls.firstIndex(where: { $0.id == metrics.id }) {
@@ -566,6 +579,39 @@ final class AgentRuntime {
             } else {
                 trace.networkCalls.append(metrics)
             }
+
+        case .reasoningDelta(let callID, let delta):
+            guard !delta.isEmpty else { return }
+            let now = Date()
+            let provisionalID = "\(ExecutionTrace.provisionalReasoningPrefix)\(callID.uuidString)"
+            let hadVisibleReasoning = trace.orderedParts.contains {
+                if case .reasoning(let existingID, _, _) = $0 { return existingID == provisionalID }
+                return false
+            }
+            let accumulated = (liveReasoningByCallID[callID] ?? "") + delta
+            liveReasoningByCallID[callID] = accumulated
+            if liveReasoningStartByCallID[callID] == nil {
+                liveReasoningStartByCallID[callID] = now
+            }
+            if reasoningStartedAt == nil {
+                reasoningStartedAt = now
+            }
+            let callStart = liveReasoningStartByCallID[callID] ?? now
+            let callElapsedMs = max(1, Int((now.timeIntervalSince(callStart) * 1000).rounded()))
+            trace.upsertReasoning(id: provisionalID, text: accumulated, durationMs: callElapsedMs)
+            let nowHasVisibleReasoning = trace.orderedParts.contains {
+                if case .reasoning(let existingID, _, _) = $0 { return existingID == provisionalID }
+                return false
+            }
+
+            let totalElapsedMs = max(1, Int((now.timeIntervalSince(reasoningStartedAt ?? now) * 1000).rounded()))
+            trace.reasoningText = accumulated
+            trace.reasoningDurationMs = totalElapsedMs
+            trace.phaseLabel = "Thinking… \(String(format: "%.1fs", Double(totalElapsedMs) / 1000.0))"
+            if isGenerating {
+                activeStatusText = trace.phaseLabel
+            }
+            publishImmediately = !hadVisibleReasoning && nowHasVisibleReasoning
 
         case .toolProgress(let toolName, let target, let statusLine):
             let cleanLine = statusLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -585,7 +631,7 @@ final class AgentRuntime {
             }
         }
         activeTrace = trace
-        publishLiveTrace(trace, immediate: true)
+        publishLiveTrace(trace, immediate: publishImmediately)
     }
 
     private func streamReply(
@@ -617,7 +663,11 @@ final class AgentRuntime {
         let startTime = Date()
         let activeWorkspacePath = thread.resolvedWorkspaceURL?.path
         // PERMANENT ARCHITECTURE RULE: Never prune tools based on workspace attachment.
-        let activeToolCount = toolsEnabled ? AgentToolRegistry.defaultTools.count : 0
+        let isOnDeviceRoute = selectedModelID == "apple.on_device"
+            || (!selectedModelID.hasPrefix("custom.") && !selectedModelID.hasPrefix("coreai.") && selectedModelID != "apple.private_cloud")
+        let activeToolCount = toolsEnabled
+            ? (isOnDeviceRoute ? AgentToolRegistry.onDeviceTools.count : AgentToolRegistry.defaultTools.count)
+            : 0
 
         let turnID = UUID()
         EditCheckpointStore.beginTurn(id: turnID)
@@ -631,6 +681,8 @@ final class AgentRuntime {
         activeTurnStartTime = startTime
         reasoningStartedAt = nil
         reasoningStartDates = [:]
+        liveReasoningByCallID = [:]
+        liveReasoningStartByCallID = [:]
         finalizedReasoningIDs = []
         firstOutputTokenAt = nil
 
@@ -659,13 +711,17 @@ final class AgentRuntime {
         streamingDisplayText = ""
 
         ExecutionTraceBus.shared.setObserver { [weak self] busEvent in
-            Task { @MainActor [weak self] in
-                self?.handleTraceBusEvent(busEvent)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.handleTraceBusEvent(busEvent)
+                }
             }
         }
         SubagentProgressBus.shared.setObserver { [weak self] subEvent in
-            Task { @MainActor [weak self] in
-                self?.handleSubagentProgressEvent(subEvent)
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    self?.handleSubagentProgressEvent(subEvent)
+                }
             }
         }
 
@@ -735,6 +791,8 @@ final class AgentRuntime {
                     self.streamingDisplayText = ""
                     self.reasoningStartedAt = nil
                     self.reasoningStartDates = [:]
+                    self.liveReasoningByCallID = [:]
+                    self.liveReasoningStartByCallID = [:]
                     self.finalizedReasoningIDs = []
                     self.firstOutputTokenAt = nil
                 }
@@ -983,7 +1041,7 @@ final class AgentRuntime {
                     self.reasoningStartedAt = now
                 }
                 if self.reasoningStartDates[reasoning.id] == nil {
-                    self.reasoningStartDates[reasoning.id] = now
+                    self.reasoningStartDates[reasoning.id] = self.reasoningStartedAt ?? now
                 }
                 let hasSubsequentEntry = index < entryList.count - 1
                 let durationMs: Int?
@@ -996,7 +1054,7 @@ final class AgentRuntime {
                         self.finalizedReasoningIDs.insert(reasoning.id)
                     }
                 }
-                trace.upsertReasoning(id: reasoning.id, text: text, durationMs: durationMs)
+                trace.reconcileReasoning(id: reasoning.id, text: text, durationMs: durationMs)
 
             case .toolCalls(let calls):
                 for call in calls {

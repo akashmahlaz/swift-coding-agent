@@ -23,7 +23,7 @@ struct ConversationCanvasView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 28) {
+                VStack(alignment: .leading, spacing: 28) {
                     ForEach(thread.sortedMessages) { message in
                         MessageRowView(
                             message: message,
@@ -61,15 +61,14 @@ struct ConversationCanvasView: View {
                         .id(message.id)
                     }
                 }
-                .frame(maxWidth: 680, alignment: .leading)
+                .frame(maxWidth: 720, alignment: .leading)
                 .padding(.horizontal, 36)
-                .padding(.top, 20)
-                .padding(.bottom, 24)
+                .padding(.top, 24)
+                .padding(.bottom, 28)
                 .frame(maxWidth: .infinity)
             }
             .safeAreaPadding(.bottom, bottomInset)
             .defaultScrollAnchor(.top, for: .alignment)
-            .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(.bottom, for: .sizeChanges)
             .scrollPosition($scrollPosition)
             .scrollEdgeEffectStyle(.soft, for: .vertical)
@@ -87,12 +86,12 @@ struct ConversationCanvasView: View {
             }
             .onChange(of: thread.id) { _, _ in
                 isNearBottom = true
-                scrollPosition.scrollTo(edge: .bottom)
+                if isScrollable {
+                    scrollPosition.scrollTo(edge: .bottom)
+                }
             }
             .onChange(of: thread.messages.count) { _, _ in
-                // .defaultScrollAnchor(.bottom, for: .sizeChanges) natively pins the viewport when
-                // already at the bottom; only scroll explicitly if the user had scrolled up.
-                if !isNearBottom {
+                if isScrollable && !isNearBottom {
                     isNearBottom = true
                     withAnimation(.easeOut(duration: 0.2)) {
                         scrollPosition.scrollTo(edge: .bottom)
@@ -278,15 +277,17 @@ private struct MessageRowView: View {
                                     .help(isExpanded ? "Collapse prompt" : "Expand prompt")
                                 }
                             }
-                            .padding(.horizontal, 18)
+                            .padding(.horizontal, 19)
                             .padding(.vertical, 13)
                             .background(
-                                Color.primary.opacity(colorScheme == .dark ? 0.085 : 0.048),
-                                in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+                                colorScheme == .dark
+                                    ? Color(red: 0.114, green: 0.122, blue: 0.145)
+                                    : Color.primary.opacity(0.048),
+                                in: RoundedRectangle(cornerRadius: 22, style: .continuous)
                             )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.04), lineWidth: 0.5)
+                                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.05), lineWidth: 0.65)
                             )
                         }
 

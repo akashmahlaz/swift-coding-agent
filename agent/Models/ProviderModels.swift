@@ -73,9 +73,9 @@ nonisolated enum ResponseTextScale: String, CaseIterable, Identifiable, Sendable
 
     var bodyFontSize: CGFloat {
         switch self {
-        case .compact: return 13.5
-        case .standard: return 14.5
-        case .comfortable: return 16
+        case .compact: return 14.0
+        case .standard: return 15.5
+        case .comfortable: return 17.0
         }
     }
 }

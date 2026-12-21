@@ -9,6 +9,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct FloatingCommandDock: View {
+    let threadID: UUID
     @Binding var draftText: String
     @Binding var attachments: [DraftAttachment]
     @Binding var selectedModelID: String
@@ -29,6 +30,10 @@ struct FloatingCommandDock: View {
     @State private var isFileImporterPresented: Bool = false
     @State private var activeImportTypes: [UTType] = DocumentAttachmentCodec.supportedContentTypes
 
+    private var isGeneratingThisThread: Bool {
+        runtime.isGenerating(in: threadID)
+    }
+
     private var hasContent: Bool {
         !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
     }
@@ -40,14 +45,14 @@ struct FloatingCommandDock: View {
     var body: some View {
         GlassEffectContainer(spacing: 10) {
             VStack(spacing: 10) {
-                if let approval = runtime.pendingApproval {
+                if isGeneratingThisThread, let approval = runtime.pendingApproval {
                     approvalBar(approval)
                 }
 
                 composerCard
             }
         }
-        .frame(maxWidth: isHeroCentered ? 680 : 720)
+        .frame(maxWidth: 720)
         .padding(.horizontal, 28)
         .padding(.top, isHeroCentered ? 0 : 8)
         .padding(.bottom, isHeroCentered ? 0 : 18)
@@ -75,8 +80,8 @@ struct FloatingCommandDock: View {
                 axis: .vertical
             )
             .textFieldStyle(.plain)
-            .font(.system(size: 15, weight: .regular))
-            .lineSpacing(3.5)
+            .font(.system(size: 15.5, weight: .regular))
+            .lineSpacing(4.0)
             .lineLimit(1...6)
             .focused($isComposerFocused)
             .onSubmit {
@@ -100,18 +105,7 @@ struct FloatingCommandDock: View {
                 }
 
                 Group {
-                    if runtime.isGenerating {
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.mini)
-
-                            Text(runtime.activeStatusText.isEmpty ? "Responding…" : runtime.activeStatusText)
-                                .font(.system(size: 12, weight: .regular))
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.leading, 2)
-                        .transition(.opacity)
-                    } else if case .recording = voiceInput?.state {
+                    if case .recording = voiceInput?.state {
                         HStack(spacing: 6) {
                             Circle()
                                 .fill(Color.red)
@@ -153,9 +147,6 @@ struct FloatingCommandDock: View {
                         .transition(.opacity)
                     }
                 }
-                .animation(.easeInOut(duration: 0.16), value: runtime.isGenerating)
-                .animation(.easeInOut(duration: 0.15), value: isDropTargeted)
-
                 Spacer(minLength: 8)
 
                 ModelSelectorButton(selectedModelID: $selectedModelID)
@@ -164,19 +155,28 @@ struct FloatingCommandDock: View {
 
                 actionButton
             }
+            .frame(height: 30)
         }
         .animation(.snappy(duration: 0.2), value: attachments.count)
-        .padding(.horizontal, 16)
-        .padding(.top, attachments.isEmpty ? 15 : 13)
-        .padding(.bottom, 12)
+        .padding(.horizontal, 18)
+        .padding(.top, attachments.isEmpty ? 16 : 14)
+        .padding(.bottom, 13)
+        .background(
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .fill(colorScheme == .dark ? Color(red: 0.082, green: 0.088, blue: 0.106).opacity(0.92) : Color.clear)
+        )
         .glassEffect(.clear.interactive(), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay {
-            if isDropTargeted {
-                RoundedRectangle(cornerRadius: 26, style: .continuous)
-                    .strokeBorder(Color.accentColor.opacity(0.85), lineWidth: 1.5)
-                    .allowsHitTesting(false)
-            }
+            RoundedRectangle(cornerRadius: 26, style: .continuous)
+                .strokeBorder(
+                    isDropTargeted
+                        ? Color.accentColor.opacity(0.85)
+                        : (colorScheme == .dark ? Color.white.opacity(0.11) : Color.primary.opacity(0.06)),
+                    lineWidth: isDropTargeted ? 1.5 : 0.75
+                )
+                .allowsHitTesting(false)
         }
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.42 : 0.06), radius: 22, y: 8)
         .onDrop(of: [.image, .fileURL], isTargeted: $isDropTargeted) { providers in
             handleDroppedProviders(providers)
         }
@@ -558,8 +558,8 @@ struct FloatingCommandDock: View {
             .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .disabled(runtime.isGenerating)
-        .opacity(runtime.isGenerating ? 0.45 : 1)
+        .disabled(isGeneratingThisThread)
+        .opacity(isGeneratingThisThread ? 0.45 : 1)
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.14)) {
                 isHoveringMic = hovering
@@ -572,7 +572,8 @@ struct FloatingCommandDock: View {
     // MARK: - Interactive Liquid Glass Send / Stop Orb (Single Persistent Glass Identity)
 
     private var actionButton: some View {
-        let isGenerating = runtime.isGenerating
+        let isGenerating = isGeneratingThisThread
+        let isAnotherThreadGenerating = runtime.isGenerating && !isGeneratingThisThread
         let isEnabled = isGenerating || canSend
 
         return Button {
@@ -586,27 +587,33 @@ struct FloatingCommandDock: View {
             }
         } label: {
             Image(systemName: isGenerating ? "stop.fill" : "arrow.up")
-                .font(.system(size: isGenerating ? 11 : 13.5, weight: .semibold))
+                .font(.system(size: isGenerating ? 11 : 14, weight: .semibold))
                 .foregroundStyle(
                     canSend
-                        ? Color.white
+                        ? (colorScheme == .dark ? Color.black : Color.white)
                         : (isGenerating ? Color.primary : Color.secondary.opacity(0.5))
                 )
                 .contentTransition(.symbolEffect(.replace.magic(fallback: .downUp.byLayer)))
-                .frame(width: 30, height: 30)
+                .frame(width: 31, height: 31)
+                .background(
+                    Circle()
+                        .fill(
+                            canSend
+                                ? (colorScheme == .dark ? Color.white : Color.accentColor)
+                                : Color.primary.opacity(colorScheme == .dark ? 0.13 : 0.08)
+                        )
+                )
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .glassEffect(
-            canSend
-                ? .regular.tint(Color.accentColor).interactive()
-                : .regular.interactive(),
-            in: .circle
-        )
         .disabled(!isEnabled)
         .keyboardShortcut(.return, modifiers: [.command])
         .accessibilityLabel(isGenerating ? "Stop generating" : "Send message")
-        .help(isGenerating ? "Stop generating" : "Send (⌘Return)")
+        .help(
+            isGenerating
+                ? "Stop generating"
+                : (isAnotherThreadGenerating ? "Another conversation is responding" : "Send (⌘Return)")
+        )
     }
 
     // MARK: - Approval Bar
