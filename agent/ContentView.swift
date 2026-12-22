@@ -14,6 +14,7 @@ struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.openWindow) private var openWindow
     @Environment(AgentRuntime.self) private var runtime
+    @Environment(WorkspaceEditorStore.self) private var editorStore
     @Query(sort: \AgentThread.updatedAt, order: .reverse) private var threads: [AgentThread]
 
     @AppStorage("appAppearanceMode") private var appearanceRaw: String = AppAppearanceMode.system.rawValue
@@ -33,6 +34,7 @@ struct ContentView: View {
     @State private var terminalStore = TerminalPanelStore()
     @State private var isTerminalOpen: Bool = false
     @State private var terminalHeight: CGFloat = 280
+    @State private var agentPanelWidth: CGFloat = 430
 
     // Native SwiftUI async Markdown export state (zero NSSavePanel.runModal)
     @State private var isExportingMarkdown: Bool = false
@@ -85,7 +87,6 @@ struct ContentView: View {
         return "Hi \(userFirstName), what’s on your mind?"
     }
 
-
     private func modelBinding(for thread: AgentThread) -> Binding<String> {
         Binding(
             get: { thread.selectedModelID },
@@ -106,16 +107,26 @@ struct ContentView: View {
 
     private func workspaceBinding(for thread: AgentThread) -> Binding<URL?> {
         Binding(
-            get: { thread.resolvedWorkspaceURL },
+            get: { thread.resolvedWorkspaceURL ?? editorStore.rootURL },
             set: { newURL in
                 thread.setWorkspace(url: newURL)
                 WorkspaceContextBridge.shared.setActiveWorkspacePath(newURL?.path)
+                if let newURL {
+                    editorStore.openWorkspace(url: newURL)
+                }
                 try? modelContext.save()
             }
         )
     }
 
     private func sendDraft(in thread: AgentThread) {
+        if let root = editorStore.rootURL {
+            if thread.resolvedWorkspaceURL?.path != root.path {
+                thread.setWorkspace(url: root)
+                try? modelContext.save()
+            }
+            WorkspaceContextBridge.shared.setActiveWorkspacePath(root.path)
+        }
         let text = draftText
         let attached = draftAttachments
         draftText = ""
@@ -142,7 +153,7 @@ struct ContentView: View {
                 onDeleteThread: deleteThread,
                 onExportThread: beginMarkdownExport
             )
-            .navigationSplitViewColumnWidth(min: 232, ideal: 260, max: 320)
+            .navigationSplitViewColumnWidth(min: 236, ideal: 268, max: 360)
             .toolbar(removing: .sidebarToggle)
         } detail: {
             ZStack {
@@ -152,133 +163,13 @@ struct ContentView: View {
                     : Color(nsColor: .windowBackgroundColor))
                     .ignoresSafeArea()
 
-                if let thread = activeThread {
-                    let isEmpty = thread.messages.isEmpty
-
-                    // Subtle ambient radial glow on the empty hero canvas in Dark Mode
-                    if isEmpty && !isTerminalOpen && colorScheme == .dark {
-                        RadialGradient(
-                            colors: [
-                                Color(red: 0.14, green: 0.19, blue: 0.42).opacity(0.32),
-                                Color(red: 0.08, green: 0.11, blue: 0.25).opacity(0.14),
-                                Color.clear
-                            ],
-                            center: UnitPoint(x: 0.5, y: 0.52),
-                            startRadius: 20,
-                            endRadius: 460
-                        )
-                        .ignoresSafeArea()
-                        .allowsHitTesting(false)
-                    }
-
-                    let isTerminalFull = isTerminalOpen && terminalStore.isMaximized
-
-                    // Keep ConversationCanvasView mounted continuously so sending the first
-                    // message never cold-mounts a ScrollView or tears down a safeAreaBar.
-                    ConversationCanvasView(
-                        thread: thread,
-                        runtime: runtime,
-                        bottomInset: max(124, dockHeight + 22) + (isTerminalOpen ? terminalHeight : 0),
-                        onForkThread: { forked in
-                            selectedThread = forked
-                        }
-                    )
-                    .opacity((isEmpty || isTerminalFull) ? 0 : 1)
-                    .allowsHitTesting(!isEmpty && !isTerminalFull)
-
-                    // Soft bottom gradient scrim so scrolling prose melts cleanly behind the floating composer
-                    if !isEmpty && !isTerminalFull {
-                        VStack {
-                            Spacer()
-                            LinearGradient(
-                                colors: [
-                                    Color.clear,
-                                    (colorScheme == .dark
-                                        ? Color(red: 0.047, green: 0.051, blue: 0.063)
-                                        : Color(nsColor: .windowBackgroundColor)).opacity(0.88),
-                                    (colorScheme == .dark
-                                        ? Color(red: 0.047, green: 0.051, blue: 0.063)
-                                        : Color(nsColor: .windowBackgroundColor))
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                            .frame(height: max(120, dockHeight + 34))
-                        }
-                        .ignoresSafeArea(edges: .bottom)
-                        .allowsHitTesting(false)
-                    }
-
-                    // Single persistent FloatingCommandDock across empty and active states:
-                    // NEVER destroy or cross-fade GlassEffectContainer / _NSGlassEffectWindow
-                    // when isEmpty flips true -> false, eliminating the 1-frame black flash
-                    // and AppKit pre-commit entanglement warnings.
-                    VStack(spacing: 0) {
-                        Spacer(minLength: 0)
-
-                        if isEmpty && !isTerminalOpen {
-                            Text(heroGreeting)
-                                .font(heroFont)
-                                .tracking(heroTracking)
-                                .foregroundStyle(.primary.opacity(0.92))
-                                .multilineTextAlignment(.center)
-                                .padding(.bottom, 26)
-                                .transition(.opacity)
-                        }
-
-                        if !isTerminalFull {
-                            FloatingCommandDock(
-                                threadID: thread.id,
-                                draftText: $draftText,
-                                attachments: $draftAttachments,
-                                selectedModelID: modelBinding(for: thread),
-                                workspaceURL: workspaceBinding(for: thread),
-                                runtime: runtime,
-                                isHeroCentered: isEmpty && !isTerminalOpen,
-                                onSend: { sendDraft(in: thread) },
-                                onStop: { runtime.stopGenerating() }
-                            )
-                            .onGeometryChange(for: CGFloat.self) { proxy in
-                                proxy.size.height
-                            } action: { newHeight in
-                                if newHeight > 0, abs(dockHeight - newHeight) > 0.5 {
-                                    Task { @MainActor in
-                                        dockHeight = newHeight
-                                    }
-                                }
-                            }
-                        }
-
-                        if isEmpty && !isTerminalOpen {
-                            Spacer(minLength: 0)
-                        }
-
-                        // Permanently mounted & prewarmed for VS Code-instant 1-frame ⌘J snap (<8ms)
-                        GlassTerminalDrawerView(
-                            store: terminalStore,
-                            workspaceURL: thread.resolvedWorkspaceURL,
-                            isVisible: isTerminalOpen,
-                            drawerHeight: $terminalHeight,
-                            availableHeight: max(220, detailCanvasHeight - 52),
-                            onSendToAgent: { output in
-                                withTransaction(Transaction(animation: nil)) {
-                                    terminalStore.isMaximized = false
-                                }
-                                draftText = "Diagnose and fix this terminal output:\n```\n\(output)\n```"
-                            },
-                            onClose: {
-                                withTransaction(Transaction(animation: nil)) {
-                                    isTerminalOpen = false
-                                }
-                            }
-                        )
-                        .frame(height: isTerminalOpen ? nil : 0, alignment: .top)
-                        .clipped()
-                        .opacity(isTerminalOpen ? 1 : 0)
-                        .allowsHitTesting(isTerminalOpen)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if editorStore.hasOpenEditorTabs {
+                    editorSplitContent
+                } else if let thread = activeThread {
+                    agentCanvas(for: thread, includeTerminalDrawer: true, isSidePanel: false)
                 }
+
+                quickOpenOverlay
             }
             .onGeometryChange(for: CGFloat.self) { proxy in
                 proxy.size.height
@@ -290,42 +181,7 @@ struct ContentView: View {
                 }
             }
             .overlay(alignment: .topLeading) {
-                // PERMANENT UI RULE (NEVER VIOLATE):
-                // Sidebar toggle + New Conversation live OUTSIDE the sidebar as floating native
-                // Liquid Glass controls with ZERO titlebar header band on either sidebar or chat.
-                GlassEffectContainer(spacing: 8) {
-                    HStack(spacing: 8) {
-                        Button {
-                            sidebarToggleCount += 1
-                            withAnimation(.snappy(duration: 0.25)) {
-                                columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
-                            }
-                        } label: {
-                            Image(systemName: "sidebar.left")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .symbolEffect(.bounce, value: sidebarToggleCount)
-                                .frame(width: 28, height: 28)
-                        }
-                        .buttonStyle(.glass)
-                        .buttonBorderShape(.circle)
-                        .help(columnVisibility == .detailOnly ? "Show Sidebar" : "Hide Sidebar")
-                        .accessibilityLabel(columnVisibility == .detailOnly ? "Show Sidebar" : "Hide Sidebar")
-
-                        Button(action: createNewThread) {
-                            Image(systemName: "square.and.pencil")
-                                .font(.system(size: 13.5, weight: .medium))
-                                .symbolEffect(.bounce, value: newChatBounceCount)
-                                .frame(width: 28, height: 28)
-                        }
-                        .buttonStyle(.glass)
-                        .buttonBorderShape(.circle)
-                        .help("New Conversation (⌘N)")
-                        .accessibilityLabel("New Conversation")
-                    }
-                }
-                .padding(.top, 12)
-                .padding(.leading, columnVisibility == .detailOnly ? 78 : 14)
-                .animation(.snappy(duration: 0.25), value: columnVisibility)
+                floatingTopLeftControls
             }
             .navigationTitle("")
             .toolbar(removing: .title)
@@ -342,10 +198,16 @@ struct ContentView: View {
             ensureInitialThread()
             consumePendingNavigationRequests()
             if let thread = activeThread {
+                if let root = editorStore.rootURL {
+                    thread.setWorkspace(url: root)
+                    WorkspaceContextBridge.shared.setActiveWorkspacePath(root.path)
+                } else if let existingWorkspace = thread.resolvedWorkspaceURL {
+                    editorStore.openWorkspace(url: existingWorkspace, persist: false)
+                }
                 runtime.prewarmSession(for: thread, modelContext: modelContext)
             }
             // Prewarm the integrated /bin/zsh PTY in the background so the first ⌘J is instant
-            let initialCwd = activeThread?.resolvedWorkspaceURL?.path
+            let initialCwd = editorStore.rootURL?.path ?? activeThread?.resolvedWorkspaceURL?.path
             Task { @MainActor in
                 terminalStore.ensureStarted(in: initialCwd)
             }
@@ -358,8 +220,24 @@ struct ContentView: View {
                 QuickAskPanelController.shared.toggle()
             }
         }
+        .onChange(of: editorStore.rootURL?.path) { _, newPath in
+            if let newURL = editorStore.rootURL {
+                if let thread = activeThread {
+                    thread.setWorkspace(url: newURL)
+                    try? modelContext.save()
+                }
+                withAnimation(.snappy(duration: 0.22)) {
+                    columnVisibility = .all
+                    editorStore.sidebarMode = .files
+                }
+            }
+            WorkspaceContextBridge.shared.setActiveWorkspacePath(newPath)
+        }
         .onChange(of: selectedThread?.id) { _, _ in
             if let thread = activeThread {
+                if let root = editorStore.rootURL, thread.resolvedWorkspaceURL == nil {
+                    thread.setWorkspace(url: root)
+                }
                 runtime.prewarmSession(for: thread, modelContext: modelContext)
             }
         }
@@ -409,7 +287,7 @@ struct ContentView: View {
         .onChange(of: runtime.pendingTerminalCommandCount) { _, _ in
             guard let cmd = runtime.pendingTerminalCommand, !cmd.isEmpty else { return }
             runtime.pendingTerminalCommand = nil
-            let cwd = activeThread?.resolvedWorkspaceURL?.path
+            let cwd = editorStore.rootURL?.path ?? activeThread?.resolvedWorkspaceURL?.path
             withTransaction(Transaction(animation: nil)) {
                 isTerminalOpen = true
             }
@@ -421,6 +299,285 @@ struct ContentView: View {
         }
         .onContinueUserActivity(CSQueryContinuationActionType) { userActivity in
             handleSpotlightQueryContinuation(userActivity)
+        }
+    }
+
+    // MARK: - Extracted Editor Split, Quick Open & Floating Controls
+
+    @ViewBuilder
+    private var editorSplitContent: some View {
+        HStack(spacing: 0) {
+            VStack(spacing: 0) {
+                WorkspaceEditorPaneView(
+                    store: editorStore,
+                    leadingTabInset: columnVisibility == .detailOnly ? 116 : 50
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if let thread = activeThread {
+                    GlassTerminalDrawerView(
+                        store: terminalStore,
+                        workspaceURL: editorStore.rootURL ?? thread.resolvedWorkspaceURL,
+                        isVisible: isTerminalOpen,
+                        drawerHeight: $terminalHeight,
+                        availableHeight: max(220, detailCanvasHeight - 80),
+                        onSendToAgent: { output in
+                            withTransaction(Transaction(animation: nil)) {
+                                terminalStore.isMaximized = false
+                            }
+                            editorStore.isAgentPanelOpen = true
+                            draftText = "Diagnose and fix this terminal output:\n```\n\(output)\n```"
+                        },
+                        onClose: {
+                            withTransaction(Transaction(animation: nil)) {
+                                isTerminalOpen = false
+                            }
+                        }
+                    )
+                    .frame(height: isTerminalOpen ? nil : 0, alignment: .top)
+                    .clipped()
+                    .opacity(isTerminalOpen ? 1 : 0)
+                    .allowsHitTesting(isTerminalOpen)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            if editorStore.isAgentPanelOpen, let thread = activeThread {
+                Rectangle()
+                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.10))
+                    .frame(width: 1)
+                    .overlay {
+                        Color.clear
+                            .frame(width: 9)
+                            .contentShape(Rectangle())
+                            .onHover { hovering in
+                                if hovering {
+                                    NSCursor.resizeLeftRight.push()
+                                } else {
+                                    NSCursor.pop()
+                                }
+                            }
+                            .gesture(
+                                DragGesture(minimumDistance: 1)
+                                    .onChanged { value in
+                                        let proposed = agentPanelWidth - value.translation.width
+                                        agentPanelWidth = min(max(proposed, 340), 680)
+                                    }
+                            )
+                    }
+
+                agentCanvas(for: thread, includeTerminalDrawer: false, isSidePanel: true)
+                    .frame(width: agentPanelWidth)
+                    .frame(maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var quickOpenOverlay: some View {
+        if editorStore.isQuickOpenPresented {
+            Color.black.opacity(colorScheme == .dark ? 0.42 : 0.18)
+                .ignoresSafeArea()
+                .onTapGesture {
+                    editorStore.isQuickOpenPresented = false
+                }
+
+            VStack {
+                QuickOpenPaletteView(store: editorStore)
+                    .padding(.top, 72)
+                Spacer()
+            }
+            .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+        }
+    }
+
+    private var floatingTopLeftControls: some View {
+        // PERMANENT UI RULE (NEVER VIOLATE):
+        // Sidebar toggle + New Conversation live OUTSIDE the sidebar as floating native
+        // Liquid Glass controls with ZERO titlebar header band on either sidebar or chat.
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    sidebarToggleCount += 1
+                    withAnimation(.snappy(duration: 0.25)) {
+                        columnVisibility = (columnVisibility == .detailOnly) ? .all : .detailOnly
+                    }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .symbolEffect(.bounce, value: sidebarToggleCount)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .help(columnVisibility == .detailOnly ? "Show Sidebar" : "Hide Sidebar")
+                .accessibilityLabel(columnVisibility == .detailOnly ? "Show Sidebar" : "Hide Sidebar")
+
+                if !editorStore.hasOpenEditorTabs {
+                    Button(action: createNewThread) {
+                        Image(systemName: "square.and.pencil")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .symbolEffect(.bounce, value: newChatBounceCount)
+                            .frame(width: 28, height: 28)
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.circle)
+                    .help("New Conversation (⌘N)")
+                    .accessibilityLabel("New Conversation")
+                }
+            }
+        }
+        .padding(.top, 5)
+        .padding(.leading, columnVisibility == .detailOnly ? 78 : 12)
+        .animation(.snappy(duration: 0.25), value: columnVisibility)
+    }
+
+    // MARK: - Reusable Agent Canvas (Full-Width or Right Split Panel)
+
+    @ViewBuilder
+    private func agentCanvas(for thread: AgentThread, includeTerminalDrawer: Bool, isSidePanel: Bool) -> some View {
+        let isEmpty = thread.messages.isEmpty
+        let showTerminalHere = includeTerminalDrawer && isTerminalOpen
+        let isTerminalFull = showTerminalHere && terminalStore.isMaximized
+
+        ZStack {
+            // Subtle ambient radial glow on the empty hero canvas in Dark Mode
+            if isEmpty && !showTerminalHere && !isSidePanel && colorScheme == .dark {
+                RadialGradient(
+                    colors: [
+                        Color(red: 0.14, green: 0.19, blue: 0.42).opacity(0.32),
+                        Color(red: 0.08, green: 0.11, blue: 0.25).opacity(0.14),
+                        Color.clear
+                    ],
+                    center: UnitPoint(x: 0.5, y: 0.52),
+                    startRadius: 20,
+                    endRadius: 460
+                )
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+            }
+
+            // Keep ConversationCanvasView mounted continuously so sending the first
+            // message never cold-mounts a ScrollView or tears down a safeAreaBar.
+            ConversationCanvasView(
+                thread: thread,
+                runtime: runtime,
+                bottomInset: max(124, dockHeight + 22) + (showTerminalHere ? terminalHeight : 0),
+                onForkThread: { forked in
+                    selectedThread = forked
+                }
+            )
+            .opacity((isEmpty || isTerminalFull) ? 0 : 1)
+            .allowsHitTesting(!isEmpty && !isTerminalFull)
+
+            // Soft bottom gradient scrim so scrolling prose melts cleanly behind the floating composer
+            if !isEmpty && !isTerminalFull {
+                VStack {
+                    Spacer()
+                    LinearGradient(
+                        colors: [
+                            Color.clear,
+                            (colorScheme == .dark
+                                ? Color(red: 0.047, green: 0.051, blue: 0.063)
+                                : Color(nsColor: .windowBackgroundColor)).opacity(0.88),
+                            (colorScheme == .dark
+                                ? Color(red: 0.047, green: 0.051, blue: 0.063)
+                                : Color(nsColor: .windowBackgroundColor))
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: max(120, dockHeight + 34))
+                }
+                .ignoresSafeArea(edges: .bottom)
+                .allowsHitTesting(false)
+            }
+
+            // Single persistent FloatingCommandDock across empty and active states
+            VStack(spacing: 0) {
+                Spacer(minLength: 0)
+
+                if isEmpty && !showTerminalHere {
+                    Text(isSidePanel ? "Ask Agent about this workspace" : heroGreeting)
+                        .font(isSidePanel ? .system(size: 19, weight: .medium) : heroFont)
+                        .tracking(isSidePanel ? -0.3 : heroTracking)
+                        .foregroundStyle(.primary.opacity(0.90))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, isSidePanel ? 18 : 26)
+                        .transition(.opacity)
+                }
+
+                if !isTerminalFull {
+                    FloatingCommandDock(
+                        threadID: thread.id,
+                        draftText: $draftText,
+                        attachments: $draftAttachments,
+                        selectedModelID: modelBinding(for: thread),
+                        workspaceURL: workspaceBinding(for: thread),
+                        runtime: runtime,
+                        isHeroCentered: isEmpty && !showTerminalHere && !isSidePanel,
+                        onSend: { sendDraft(in: thread) },
+                        onStop: { runtime.stopGenerating() }
+                    )
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.height
+                    } action: { newHeight in
+                        if newHeight > 0, abs(dockHeight - newHeight) > 0.5 {
+                            Task { @MainActor in
+                                dockHeight = newHeight
+                            }
+                        }
+                    }
+                }
+
+                if isEmpty && !showTerminalHere && !isSidePanel {
+                    Spacer(minLength: 0)
+                }
+
+                if includeTerminalDrawer {
+                    GlassTerminalDrawerView(
+                        store: terminalStore,
+                        workspaceURL: editorStore.rootURL ?? thread.resolvedWorkspaceURL,
+                        isVisible: isTerminalOpen,
+                        drawerHeight: $terminalHeight,
+                        availableHeight: max(220, detailCanvasHeight - 52),
+                        onSendToAgent: { output in
+                            withTransaction(Transaction(animation: nil)) {
+                                terminalStore.isMaximized = false
+                            }
+                            draftText = "Diagnose and fix this terminal output:\n```\n\(output)\n```"
+                        },
+                        onClose: {
+                            withTransaction(Transaction(animation: nil)) {
+                                isTerminalOpen = false
+                            }
+                        }
+                    )
+                    .frame(height: isTerminalOpen ? nil : 0, alignment: .top)
+                    .clipped()
+                    .opacity(isTerminalOpen ? 1 : 0)
+                    .allowsHitTesting(isTerminalOpen)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .overlay(alignment: .topTrailing) {
+            if isSidePanel {
+                Button(action: createNewThread) {
+                    Image(systemName: "square.and.pencil")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .symbolEffect(.bounce, value: newChatBounceCount)
+                        .frame(width: 28, height: 28)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .help("New Conversation (⌘N)")
+                .accessibilityLabel("New Conversation")
+                .padding(.top, 5)
+                .padding(.trailing, 12)
+            }
         }
     }
 
@@ -469,6 +626,7 @@ struct ContentView: View {
         guard !trimmed.isEmpty else { return }
         withAnimation(.snappy(duration: 0.22)) {
             columnVisibility = .all
+            editorStore.sidebarMode = .chats
             searchText = trimmed
         }
         NSApp.activate()
@@ -519,8 +677,12 @@ struct ContentView: View {
         let newThread = AgentThread()
         newThread.selectedModelID = defaultModelID
         newThread.profile = (defaultModelID == "apple.private_cloud") ? .privateCloud : .onDevice
+        if let root = editorStore.rootURL {
+            newThread.setWorkspace(url: root)
+        }
         modelContext.insert(newThread)
         selectedThread = newThread
+        editorStore.isAgentPanelOpen = true
     }
 
     private func deleteThread(_ thread: AgentThread) {
@@ -546,5 +708,6 @@ struct ContentView: View {
     ContentView()
         .environment(AgentRuntime())
         .environment(ChatGPTAuthService.shared)
+        .environment(WorkspaceEditorStore())
         .modelContainer(for: [AgentThread.self, AgentMessage.self, ToolExecutionEvent.self, CustomProvider.self, LocalCoreAIModel.self], inMemory: true)
 }

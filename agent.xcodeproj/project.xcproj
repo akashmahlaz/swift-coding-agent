@@ -45,8 +45,8 @@
         "ENABLE_RESOURCE_ACCESS_AUDIO_INPUT": "YES",
         "ENABLE_USER_SELECTED_FILES": "readwrite",
         "GENERATE_INFOPLIST_FILE": "YES",
-        "INFOPLIST_KEY_NSHumanReadableCopyright": "",
         "INFOPLIST_KEY_CFBundleDisplayName": "Silicon",
+        "INFOPLIST_KEY_NSHumanReadableCopyright": "",
         "INFOPLIST_KEY_NSMicrophoneUsageDescription": "Silicon uses the microphone for on-device voice dictation.",
         "INFOPLIST_KEY_NSSpeechRecognitionUsageDescription": "Silicon uses on-device Apple Speech recognition to transcribe your voice prompts.",
         "INFOPLIST_KEY_NSViewGestureRecognizerIsExclusive": "NO",
@@ -65,14 +65,13 @@
         "SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY": "YES",
         "SWIFT_VERSION": "5.0",
       },
-    },
-    {
+    }, {
       "name": "agentTests",
       "id": "18D0A73130D40DDC0042BBF8",
       "product": "Products/agentTests.xctest",
       "product-type": "unit-test-bundle",
       "dependencies": [
-        { "target": "agent" },
+        "agent",
       ],
       "build-phases": [
         "compile-sources",

@@ -332,7 +332,19 @@ struct GlassTerminalDrawerView: View {
         .frame(height: effectiveHeight)
         .background(bodyBG)
         .onAppear {
-            store.ensureStarted(in: workspaceURL?.path)
+            if isVisible {
+                store.ensureStarted(in: workspaceURL?.path)
+            }
+        }
+        .onChange(of: isVisible) { _, visible in
+            if visible {
+                store.ensureStarted(in: workspaceURL?.path)
+            }
+        }
+        .onChange(of: store.activeTab.id) { _, _ in
+            if isVisible {
+                store.ensureStarted(in: workspaceURL?.path)
+            }
         }
     }
 
@@ -406,6 +418,9 @@ private struct NativeTerminalGridView: NSViewRepresentable {
         _ = session.outputVersion
         let becameVisible = isVisible && !context.coordinator.wasVisible
         context.coordinator.wasVisible = isVisible
+        if becameVisible {
+            context.coordinator.gridView?.refreshDimensions()
+        }
         context.coordinator.syncGrid(force: becameVisible)
         if becameVisible {
             context.coordinator.focusImmediately()
@@ -529,6 +544,10 @@ private final class TerminalGridNSView: NSView {
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
+        updateTerminalDimensions()
+    }
+
+    func refreshDimensions() {
         updateTerminalDimensions()
     }
 

@@ -16,28 +16,57 @@ import os
 nonisolated final class WorkspaceContextBridge: Sendable {
     static let shared = WorkspaceContextBridge()
 
-    private let lock = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private struct State: Sendable {
+        var primaryPath: String? = nil
+        var additionalPaths: [String] = []
+    }
+
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
 
     private init() {}
 
     var activeWorkspacePath: String? {
-        lock.withLock { $0 }
+        lock.withLock { $0.primaryPath }
+    }
+
+    var additionalWorkspacePaths: [String] {
+        lock.withLock { $0.additionalPaths }
+    }
+
+    var activeWorkspacePaths: [String] {
+        lock.withLock { state in
+            var list: [String] = []
+            if let primary = state.primaryPath { list.append(primary) }
+            for extra in state.additionalPaths where !list.contains(extra) {
+                list.append(extra)
+            }
+            return list
+        }
     }
 
     func setActiveWorkspacePath(_ path: String?) {
         let cleaned = path?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalized = (cleaned?.isEmpty == true) ? nil : cleaned
-        lock.withLock { $0 = normalized }
+        lock.withLock { $0.primaryPath = normalized }
         WorkspaceFSEventsWatcher.shared.watch(workspacePath: normalized)
         if let normalized {
             APFSShadowWorkspace.cleanupStaleShadows(for: URL(fileURLWithPath: normalized))
         }
     }
 
+    func setAdditionalWorkspacePaths(_ paths: [String]) {
+        let cleaned = paths
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        lock.withLock { $0.additionalPaths = cleaned }
+    }
+
     /// Resolves a user/model path into a standardized file URL without restricting access.
+    /// Supports multi-root prefixes (`<folderName>/relative/path`) across all attached workspace folders.
     func resolveURL(for rawPath: String?) -> URL {
         let trimmed = rawPath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let defaultRoot = activeWorkspacePath ?? NSHomeDirectory()
+        let snapshot = lock.withLock { $0 }
+        let defaultRoot = snapshot.primaryPath ?? NSHomeDirectory()
 
         if trimmed.isEmpty || trimmed == "." {
             return URL(fileURLWithPath: defaultRoot).standardizedFileURL
@@ -49,8 +78,22 @@ nonisolated final class WorkspaceContextBridge: Sendable {
         if trimmed.hasPrefix("/") {
             return URL(fileURLWithPath: trimmed).standardizedFileURL
         }
+        // Check if path targets an attached secondary workspace folder by folder name prefix
+        let cleanRel = trimmed.hasPrefix("@") ? String(trimmed.dropFirst()) : trimmed
+        for extraPath in snapshot.additionalPaths {
+            let folderName = URL(fileURLWithPath: extraPath).lastPathComponent
+            if cleanRel == folderName {
+                return URL(fileURLWithPath: extraPath).standardizedFileURL
+            }
+            if cleanRel.hasPrefix(folderName + "/") {
+                let remainder = String(cleanRel.dropFirst(folderName.count + 1))
+                return URL(fileURLWithPath: extraPath)
+                    .appendingPathComponent(remainder)
+                    .standardizedFileURL
+            }
+        }
         return URL(fileURLWithPath: defaultRoot)
-            .appendingPathComponent(trimmed)
+            .appendingPathComponent(cleanRel)
             .standardizedFileURL
     }
 }
@@ -178,6 +221,15 @@ nonisolated enum WorkspaceContextLoader {
             "cwd: \(rootURL.path)",
             "os: macOS (Apple Silicon, native direct filesystem, APFS CoW shadow & zsh access)",
         ]
+
+        let extraRoots = WorkspaceContextBridge.shared.additionalWorkspacePaths.filter { $0 != rootURL.path }
+        if !extraRoots.isEmpty {
+            lines.append("additional_workspace_folders:")
+            for extra in extraRoots {
+                let name = URL(fileURLWithPath: extra).lastPathComponent
+                lines.append("  - \(name): \(extra)")
+            }
+        }
 
         if let gitInfo = captureGitSnapshot(at: rootURL) {
             if !gitInfo.branch.isEmpty {

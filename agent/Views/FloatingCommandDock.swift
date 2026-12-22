@@ -20,6 +20,7 @@ struct FloatingCommandDock: View {
     let onStop: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(WorkspaceEditorStore.self) private var editorStore
     @FocusState private var isComposerFocused: Bool
     @State private var isDropTargeted: Bool = false
     @State private var attachBounceCount: Int = 0
@@ -29,6 +30,12 @@ struct FloatingCommandDock: View {
     @State private var voiceInput: VoiceInputService? = nil
     @State private var isFileImporterPresented: Bool = false
     @State private var activeImportTypes: [UTType] = DocumentAttachmentCodec.supportedContentTypes
+
+    // @ Mentions & / Slash Commands Autocomplete State
+    @State private var cachedWorkspaceFiles: [URL] = []
+    @State private var lastIndexedRootSignature: String = ""
+    @State private var suggestionSelectionIndex: Int = 0
+    @State private var dismissedTriggerText: String? = nil
 
     private var isGeneratingThisThread: Bool {
         runtime.isGenerating(in: threadID)
@@ -47,6 +54,11 @@ struct FloatingCommandDock: View {
             VStack(spacing: 10) {
                 if isGeneratingThisThread, let approval = runtime.pendingApproval {
                     approvalBar(approval)
+                }
+
+                if !activeSuggestions.isEmpty {
+                    composerSuggestionPopover
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
                 composerCard
@@ -75,7 +87,7 @@ struct FloatingCommandDock: View {
             }
 
             TextField(
-                attachments.isEmpty ? "Ask anything…" : "Ask about these files…",
+                attachments.isEmpty ? "Ask anything… (@ to mention, / for commands)" : "Ask about these files…",
                 text: $draftText,
                 axis: .vertical
             )
@@ -84,7 +96,32 @@ struct FloatingCommandDock: View {
             .lineSpacing(4.0)
             .lineLimit(1...6)
             .focused($isComposerFocused)
+            .onKeyPress(.upArrow) {
+                guard !activeSuggestions.isEmpty else { return .ignored }
+                suggestionSelectionIndex = max(0, suggestionSelectionIndex - 1)
+                return .handled
+            }
+            .onKeyPress(.downArrow) {
+                guard !activeSuggestions.isEmpty else { return .ignored }
+                suggestionSelectionIndex = min(activeSuggestions.count - 1, suggestionSelectionIndex + 1)
+                return .handled
+            }
+            .onKeyPress(.tab) {
+                guard !activeSuggestions.isEmpty else { return .ignored }
+                applySuggestion(activeSuggestions[min(suggestionSelectionIndex, activeSuggestions.count - 1)])
+                return .handled
+            }
+            .onKeyPress(.escape) {
+                guard !activeSuggestions.isEmpty else { return .ignored }
+                dismissedTriggerText = draftText
+                return .handled
+            }
             .onSubmit {
+                if !activeSuggestions.isEmpty {
+                    let idx = min(suggestionSelectionIndex, activeSuggestions.count - 1)
+                    applySuggestion(activeSuggestions[idx])
+                    return
+                }
                 if canSend {
                     voiceInput?.stop()
                     // Defer state mutation out of AppKit's synchronous NSTextField commit phase
@@ -94,15 +131,20 @@ struct FloatingCommandDock: View {
                     }
                 }
             }
+            .onChange(of: draftText) { _, newValue in
+                if dismissedTriggerText != nil && dismissedTriggerText != newValue {
+                    dismissedTriggerText = nil
+                }
+                suggestionSelectionIndex = 0
+                if activeMentionQuery != nil {
+                    refreshMentionFileIndexIfNeeded()
+                }
+            }
             .padding(.horizontal, 4)
             .padding(.top, 2)
 
             HStack(alignment: .center, spacing: 8) {
                 attachMenuButton
-
-                if let folderURL = workspaceURL {
-                    workspaceFolderPill(folderURL)
-                }
 
                 Group {
                     if case .recording = voiceInput?.state {
@@ -268,56 +310,7 @@ struct FloatingCommandDock: View {
         }
     }
 
-    // MARK: - Attach Button (Native Open Panel + Clipboard Paste)
-
-    private func workspaceFolderPill(_ url: URL) -> some View {
-        let folderName = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
-        return HStack(spacing: 5) {
-            Button {
-                pickWorkspaceFolder()
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "folder.fill")
-                        .font(.system(size: 11, weight: .medium))
-                        .symbolRenderingMode(.hierarchical)
-                        .foregroundStyle(Color.accentColor)
-                    Text(folderName)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-            }
-            .buttonStyle(.plain)
-            .help("Active project folder: \(url.path) (Click to switch)")
-
-            Button {
-                withAnimation(.snappy(duration: 0.18)) {
-                    workspaceURL = nil
-                }
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 14, height: 14)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .help("Clear active project folder")
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4.5)
-        .frame(maxWidth: 180)
-        .background(
-            Capsule()
-                .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06))
-        )
-        .overlay(
-            Capsule()
-                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
-        )
-        .transition(.scale(scale: 0.9).combined(with: .opacity))
-    }
+    // MARK: - Attach Button (Native Open Panel + Multi-Folder + Clipboard Paste)
 
     private func pickWorkspaceFolder() {
         let panel = NSOpenPanel()
@@ -342,9 +335,39 @@ struct FloatingCommandDock: View {
         Menu {
             Button {
                 attachBounceCount += 1
+                editorStore.presentAddFolderPanel { addedURL in
+                    if workspaceURL == nil {
+                        workspaceURL = addedURL
+                    }
+                }
+            } label: {
+                Label("Add Folder to Workspace…", systemImage: "folder.badge.plus")
+            }
+
+            Button {
+                attachBounceCount += 1
                 pickWorkspaceFolder()
             } label: {
-                Label(workspaceURL == nil ? "Set Project Folder…" : "Switch Project Folder…", systemImage: "folder.badge.plus")
+                Label(workspaceURL == nil ? "Set Primary Folder…" : "Switch Primary Folder…", systemImage: "folder")
+            }
+
+            if !editorStore.allWorkspaceFolders.isEmpty {
+                Menu("Workspace Folders (\(editorStore.allWorkspaceFolders.count))") {
+                    ForEach(editorStore.allWorkspaceFolders, id: \.path) { folder in
+                        let isPrimary = folder.path == editorStore.rootURL?.path
+                        Button {
+                            if !isPrimary {
+                                editorStore.removeAdditionalFolder(url: folder)
+                            }
+                        } label: {
+                            Label(
+                                isPrimary ? "\(folder.lastPathComponent) (Primary)" : "Remove \(folder.lastPathComponent)",
+                                systemImage: isPrimary ? "folder.fill" : "minus.circle"
+                            )
+                        }
+                        .disabled(isPrimary)
+                    }
+                }
             }
 
             Divider()
@@ -652,5 +675,460 @@ struct FloatingCommandDock: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .glassEffect(.clear.interactive(), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    // MARK: - @ Mentions & / Slash Commands
+
+    private enum SlashCommandKind: String, CaseIterable {
+        case fix
+        case diff
+        case commit
+        case terminal
+        case new
+        case clear
+
+        var title: String { "/\(rawValue)" }
+
+        var subtitle: String {
+            switch self {
+            case .fix: return "Fix errors using active file & terminal"
+            case .diff: return "Review current git changes"
+            case .commit: return "Draft a commit message from git diff"
+            case .terminal: return "Toggle integrated terminal drawer (⌘J)"
+            case .new: return "Start a fresh chat session (⌘N)"
+            case .clear: return "Clear draft text and attachments"
+            }
+        }
+
+        var symbolName: String {
+            switch self {
+            case .fix: return "wrench.and.screwdriver"
+            case .diff: return "arrow.triangle.branch"
+            case .commit: return "checkmark.seal"
+            case .terminal: return "terminal"
+            case .new: return "square.and.pencil"
+            case .clear: return "eraser"
+            }
+        }
+
+        var tint: Color {
+            switch self {
+            case .fix: return .orange
+            case .diff: return .purple
+            case .commit: return .green
+            case .terminal: return .cyan
+            case .new: return .blue
+            case .clear: return .secondary
+            }
+        }
+    }
+
+    private enum MentionContextKind: String {
+        case terminal
+        case diff
+        case selection
+
+        var title: String { "@\(rawValue)" }
+
+        var subtitle: String {
+            switch self {
+            case .terminal: return "Attach last 60 lines of terminal output"
+            case .diff: return "Attach current git diff"
+            case .selection: return "Attach active open editor file"
+            }
+        }
+
+        var symbolName: String {
+            switch self {
+            case .terminal: return "terminal"
+            case .diff: return "arrow.triangle.branch"
+            case .selection: return "doc.text.magnifyingglass"
+            }
+        }
+
+        var tint: Color {
+            switch self {
+            case .terminal: return .cyan
+            case .diff: return .purple
+            case .selection: return .blue
+            }
+        }
+    }
+
+    private struct ComposerSuggestion: Identifiable {
+        enum Kind {
+            case slash(SlashCommandKind)
+            case context(MentionContextKind)
+            case folder(URL)
+            case file(URL)
+        }
+
+        let id: String
+        let title: String
+        let subtitle: String
+        let badge: String?
+        let symbolName: String
+        let tint: Color
+        let kind: Kind
+    }
+
+    private var activeSlashQuery: String? {
+        guard dismissedTriggerText != draftText else { return nil }
+        guard draftText.hasPrefix("/"), !draftText.contains(where: { $0.isWhitespace }) else {
+            return nil
+        }
+        return String(draftText.dropFirst()).lowercased()
+    }
+
+    private var activeMentionQuery: String? {
+        guard dismissedTriggerText != draftText else { return nil }
+        guard !draftText.isEmpty else { return nil }
+        let token: Substring
+        if let lastSpace = draftText.lastIndex(where: { $0.isWhitespace }) {
+            let nextIdx = draftText.index(after: lastSpace)
+            token = draftText[nextIdx...]
+        } else {
+            token = draftText[...]
+        }
+        guard token.hasPrefix("@") else { return nil }
+        return String(token.dropFirst()).lowercased()
+    }
+
+    private var activeSuggestions: [ComposerSuggestion] {
+        if let slashQuery = activeSlashQuery {
+            return SlashCommandKind.allCases
+                .filter { cmd in
+                    slashQuery.isEmpty
+                        || cmd.rawValue.contains(slashQuery)
+                        || cmd.subtitle.lowercased().contains(slashQuery)
+                }
+                .map { cmd in
+                    ComposerSuggestion(
+                        id: "slash-\(cmd.rawValue)",
+                        title: cmd.title,
+                        subtitle: cmd.subtitle,
+                        badge: nil,
+                        symbolName: cmd.symbolName,
+                        tint: cmd.tint,
+                        kind: .slash(cmd)
+                    )
+                }
+        }
+
+        if let mentionQuery = activeMentionQuery {
+            var results: [ComposerSuggestion] = []
+
+            let contextItems: [MentionContextKind] = editorStore.activeTab != nil
+                ? [.selection, .terminal, .diff]
+                : [.terminal, .diff]
+
+            for ctx in contextItems {
+                if mentionQuery.isEmpty
+                    || ctx.rawValue.contains(mentionQuery)
+                    || ctx.subtitle.lowercased().contains(mentionQuery) {
+                    let subtitle: String
+                    if ctx == .selection, let activeTab = editorStore.activeTab {
+                        subtitle = "Attach \(activeTab.name)"
+                    } else {
+                        subtitle = ctx.subtitle
+                    }
+                    results.append(
+                        ComposerSuggestion(
+                            id: "ctx-\(ctx.rawValue)",
+                            title: ctx.title,
+                            subtitle: subtitle,
+                            badge: "Context",
+                            symbolName: ctx.symbolName,
+                            tint: ctx.tint,
+                            kind: .context(ctx)
+                        )
+                    )
+                }
+            }
+
+            let folders = editorStore.allWorkspaceFolders
+            for folder in folders {
+                let name = folder.lastPathComponent
+                if mentionQuery.isEmpty || name.lowercased().contains(mentionQuery) {
+                    results.append(
+                        ComposerSuggestion(
+                            id: "folder-\(folder.path)",
+                            title: "@\(name)/",
+                            subtitle: folder.path,
+                            badge: editorStore.isMultiRoot ? "Folder" : "Workspace",
+                            symbolName: "folder.fill",
+                            tint: .blue,
+                            kind: .folder(folder)
+                        )
+                    )
+                }
+            }
+
+            let matchingFiles: [(url: URL, score: Int)] = cachedWorkspaceFiles.compactMap { url in
+                let nameLower = url.lastPathComponent.lowercased()
+                let relPath = editorStore.relativePath(for: url)
+                let relLower = relPath.lowercased()
+                if mentionQuery.isEmpty {
+                    return (url, 1)
+                } else if nameLower.hasPrefix(mentionQuery) {
+                    return (url, 100)
+                } else if nameLower.contains(mentionQuery) {
+                    return (url, 60)
+                } else if relLower.contains(mentionQuery) {
+                    return (url, 30)
+                }
+                return nil
+            }
+            .sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.url.lastPathComponent.localizedStandardCompare(rhs.url.lastPathComponent) == .orderedAscending
+            }
+
+            for item in matchingFiles.prefix(8) {
+                let relPath = editorStore.relativePath(for: item.url)
+                results.append(
+                    ComposerSuggestion(
+                        id: "file-\(item.url.path)",
+                        title: "@\(item.url.lastPathComponent)",
+                        subtitle: relPath,
+                        badge: editorStore.isMultiRoot ? editorStore.workspaceRootName(for: item.url) : nil,
+                        symbolName: "doc.text",
+                        tint: .secondary,
+                        kind: .file(item.url)
+                    )
+                )
+            }
+
+            return Array(results.prefix(8))
+        }
+
+        return []
+    }
+
+    private var composerSuggestionPopover: some View {
+        let items = activeSuggestions
+        let selectedIdx = min(max(0, suggestionSelectionIndex), max(0, items.count - 1))
+        let headerTitle = activeSlashQuery != nil ? "Commands" : "Mention Context"
+
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Text(headerTitle)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .textCase(.uppercase)
+                    .tracking(0.5)
+
+                Spacer()
+
+                Text("↑↓ · ↵ · Esc")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
+
+            Divider()
+                .opacity(0.35)
+
+            VStack(spacing: 2) {
+                ForEach(Array(items.enumerated()), id: \.element.id) { index, suggestion in
+                    let isSelected = index == selectedIdx
+                    Button {
+                        applySuggestion(suggestion)
+                    } label: {
+                        HStack(spacing: 9) {
+                            Image(systemName: suggestion.symbolName)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(suggestion.tint)
+                                .frame(width: 18)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(suggestion.title)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+
+                                Text(suggestion.subtitle)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+
+                            Spacer(minLength: 8)
+
+                            if let badge = suggestion.badge {
+                                Text(badge)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        Capsule()
+                                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06))
+                                    )
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .fill(
+                                    isSelected
+                                        ? Color.accentColor.opacity(colorScheme == .dark ? 0.22 : 0.14)
+                                        : Color.clear
+                                )
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(6)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(colorScheme == .dark ? Color(red: 0.09, green: 0.096, blue: 0.116).opacity(0.96) : Color.clear)
+        )
+        .glassEffect(.clear.interactive(), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(
+                    colorScheme == .dark ? Color.white.opacity(0.11) : Color.primary.opacity(0.08),
+                    lineWidth: 0.75
+                )
+                .allowsHitTesting(false)
+        )
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.10), radius: 18, y: 6)
+    }
+
+    private func refreshMentionFileIndexIfNeeded() {
+        let roots = editorStore.allWorkspaceFolders
+        let signature = roots.map(\.path).joined(separator: "|")
+        guard signature != lastIndexedRootSignature || cachedWorkspaceFiles.isEmpty else { return }
+        lastIndexedRootSignature = signature
+        guard !roots.isEmpty else {
+            cachedWorkspaceFiles = []
+            return
+        }
+
+        Task {
+            let files = await WorkspaceEditorStore.enumerateWorkspaceFiles(rootURLs: roots, limit: 1500)
+            if self.lastIndexedRootSignature == signature {
+                self.cachedWorkspaceFiles = files
+            }
+        }
+    }
+
+    private func replaceTrailingMentionToken(with replacement: String) {
+        if let lastSpace = draftText.lastIndex(where: { $0.isWhitespace }) {
+            let nextIdx = draftText.index(after: lastSpace)
+            draftText.replaceSubrange(nextIdx..<draftText.endIndex, with: replacement)
+        } else {
+            draftText = replacement
+        }
+    }
+
+    private func appendUniqueTextAttachment(filename: String, text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let draft = DraftAttachment(
+            kind: .document,
+            filename: filename,
+            mimeType: "text/plain",
+            extractedText: text,
+            byteCount: text.utf8.count
+        )
+        withAnimation(.snappy(duration: 0.2)) {
+            attachments.removeAll { $0.filename == filename }
+            attachments.append(draft)
+        }
+    }
+
+    private func attachGitDiffContext() {
+        Task {
+            let diff = await CodingWorkspaceEngine.runOffCooperativePool {
+                let rawDiff = GitInspectEngine.inspect(operation: "diff")
+                if rawDiff.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return GitInspectEngine.inspect(operation: "status")
+                }
+                return rawDiff
+            }
+            await MainActor.run {
+                appendUniqueTextAttachment(filename: "Git Diff.patch", text: diff)
+            }
+        }
+    }
+
+    private func applySuggestion(_ suggestion: ComposerSuggestion) {
+        suggestionSelectionIndex = 0
+        dismissedTriggerText = nil
+
+        switch suggestion.kind {
+        case .slash(let cmd):
+            switch cmd {
+            case .new:
+                draftText = ""
+                runtime.requestNewConversation()
+            case .terminal:
+                draftText = ""
+                runtime.requestToggleTerminal()
+            case .clear:
+                draftText = ""
+                withAnimation(.snappy(duration: 0.2)) {
+                    attachments.removeAll()
+                }
+            case .fix:
+                draftText = "Fix the errors in the attached context and explain the root cause."
+                if let tab = editorStore.activeTab {
+                    appendUniqueTextAttachment(filename: tab.name, text: tab.content)
+                }
+                let tail = TerminalBufferBridge.shared.readTail(maxLines: 60)
+                if !tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    appendUniqueTextAttachment(filename: "Terminal Output.txt", text: tail)
+                }
+            case .diff:
+                draftText = "Review my current git changes for bugs, regressions, and edge cases."
+                attachGitDiffContext()
+            case .commit:
+                draftText = "Write a clean, concise git commit message summarizing my current changes."
+                attachGitDiffContext()
+            }
+
+        case .context(let ctx):
+            switch ctx {
+            case .terminal:
+                replaceTrailingMentionToken(with: "@terminal ")
+                let tail = TerminalBufferBridge.shared.readTail(maxLines: 60)
+                appendUniqueTextAttachment(
+                    filename: "Terminal Output.txt",
+                    text: tail.isEmpty ? "(Terminal buffer is currently empty)" : tail
+                )
+            case .diff:
+                replaceTrailingMentionToken(with: "@diff ")
+                attachGitDiffContext()
+            case .selection:
+                if let tab = editorStore.activeTab {
+                    replaceTrailingMentionToken(with: "@\(tab.name) ")
+                    appendUniqueTextAttachment(filename: tab.name, text: tab.content)
+                } else {
+                    replaceTrailingMentionToken(with: "")
+                }
+            }
+
+        case .folder(let folderURL):
+            replaceTrailingMentionToken(with: "@\(folderURL.lastPathComponent)/ ")
+
+        case .file(let fileURL):
+            replaceTrailingMentionToken(with: "@\(fileURL.lastPathComponent) ")
+            if let draft = DocumentAttachmentCodec.makeDraftAttachment(from: fileURL) {
+                withAnimation(.snappy(duration: 0.2)) {
+                    if !attachments.contains(where: { $0.filename == draft.filename }) {
+                        attachments.append(draft)
+                    }
+                }
+            }
+        }
     }
 }

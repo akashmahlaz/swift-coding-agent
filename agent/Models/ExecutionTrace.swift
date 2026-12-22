@@ -479,16 +479,23 @@ nonisolated enum ExecutionTraceBusEvent: Sendable {
 nonisolated final class ExecutionTraceBus: Sendable {
     static let shared = ExecutionTraceBus()
 
-    private let lock = OSAllocatedUnfairLock<(@Sendable (ExecutionTraceBusEvent) -> Void)?>(initialState: nil)
+    // Wrap the closure in a nominal struct so OSAllocatedUnfairLock<State> never stores a bare
+    // function type as its generic parameter (avoids a Swift 6 / macOS 27 debug reabstraction
+    // thunk recursion crash in `lock.withLock { $0 }`).
+    private struct State: Sendable {
+        var observer: (@Sendable (ExecutionTraceBusEvent) -> Void)?
+    }
+
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
 
     private init() {}
 
     func setObserver(_ observer: (@Sendable (ExecutionTraceBusEvent) -> Void)?) {
-        lock.withLock { $0 = observer }
+        lock.withLock { $0.observer = observer }
     }
 
     func emit(_ event: ExecutionTraceBusEvent) {
-        let observer = lock.withLock { $0 }
+        let observer = lock.withLock { $0.observer }
         observer?(event)
     }
 }

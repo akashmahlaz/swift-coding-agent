@@ -1262,16 +1262,20 @@ nonisolated enum SubagentProgressEvent: Sendable {
 nonisolated final class SubagentProgressBus: Sendable {
     static let shared = SubagentProgressBus()
 
-    private let lock = OSAllocatedUnfairLock<(@Sendable (SubagentProgressEvent) -> Void)?>(initialState: nil)
+    private struct State: Sendable {
+        var observer: (@Sendable (SubagentProgressEvent) -> Void)?
+    }
+
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
 
     private init() {}
 
     func setObserver(_ observer: (@Sendable (SubagentProgressEvent) -> Void)?) {
-        lock.withLock { $0 = observer }
+        lock.withLock { $0.observer = observer }
     }
 
     func emit(_ event: SubagentProgressEvent) {
-        let observer = lock.withLock { $0 }
+        let observer = lock.withLock { $0.observer }
         observer?(event)
     }
 }

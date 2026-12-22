@@ -24,6 +24,7 @@ struct agentApp: App {
     @NSApplicationDelegateAdaptor(AgentAppDelegate.self) private var appDelegate
     @State private var runtime = AgentRuntime()
     @State private var authService = ChatGPTAuthService.shared
+    @State private var editorStore = WorkspaceEditorStore()
 
     /// Permanent, app-owned SQLite store at `~/Library/Application Support/akash.silicon/SiliconStore.sqlite`.
     /// Isolated from `akash.agent` so Silicon maintains its own threads, providers, and credentials.
@@ -89,6 +90,7 @@ struct agentApp: App {
             ContentView()
                 .environment(runtime)
                 .environment(authService)
+                .environment(editorStore)
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
                 .onAppear {
                     AgentAppBridge.shared.configure(
@@ -106,13 +108,46 @@ struct agentApp: App {
         .modelContainer(sharedModelContainer)
         // PERMANENT UI RULE: Keep hiddenTitleBar with zero window toolbar header on sidebar & chat.
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 1120, height: 760)
+        .defaultSize(width: 1280, height: 820)
         .commands {
             CommandGroup(replacing: .newItem) {
+                Button("Open Folder…") {
+                    editorStore.presentOpenFolderPanel()
+                }
+                .keyboardShortcut("o", modifiers: .command)
+
+                Button("Quick Open…") {
+                    editorStore.isQuickOpenPresented.toggle()
+                }
+                .keyboardShortcut("p", modifiers: .command)
+
                 Button("New Conversation") {
                     runtime.requestNewConversation()
                 }
                 .keyboardShortcut("n", modifiers: .command)
+
+                Divider()
+
+                Button("Save") {
+                    editorStore.saveActiveTab()
+                }
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(editorStore.activeTab == nil)
+
+                Button("Close Tab") {
+                    editorStore.closeActiveTab()
+                }
+                .keyboardShortcut("w", modifiers: .command)
+                .disabled(editorStore.activeTab == nil)
+
+                Divider()
+
+                Button("Toggle Agent Panel") {
+                    withAnimation(.snappy(duration: 0.22)) {
+                        editorStore.isAgentPanelOpen.toggle()
+                    }
+                }
+                .keyboardShortcut("l", modifiers: .command)
 
                 Button("Quick Ask (⌥Space)") {
                     QuickAskPanelController.shared.toggle()
