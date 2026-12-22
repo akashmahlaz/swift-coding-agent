@@ -112,6 +112,7 @@ struct GlassTerminalDrawerView: View {
 
     @State private var dragStartHeight: CGFloat? = nil
     @State private var hoveredAction: String? = nil
+    @State private var isHoveringResizeHandle: Bool = false
 
     private let minHeight: CGFloat = 150
 
@@ -174,9 +175,17 @@ struct GlassTerminalDrawerView: View {
                     }
             )
             .onHover { hovering in
-                if hovering {
+                if hovering && !isHoveringResizeHandle {
+                    isHoveringResizeHandle = true
                     NSCursor.resizeUpDown.push()
-                } else {
+                } else if !hovering && isHoveringResizeHandle {
+                    isHoveringResizeHandle = false
+                    NSCursor.pop()
+                }
+            }
+            .onDisappear {
+                if isHoveringResizeHandle {
+                    isHoveringResizeHandle = false
                     NSCursor.pop()
                 }
             }

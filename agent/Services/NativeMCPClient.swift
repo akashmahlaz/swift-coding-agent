@@ -540,6 +540,7 @@ actor NativeMCPConnection {
         let fd = stdoutFD
         let serverID = config.id
         let initialBuffer = stdoutBuffer
+        let maxBufferBytes = 16 * 1024 * 1024
 
         let (result, updatedBuffer): (Result<Data, Error>, Data) = await withCheckedContinuation { continuation in
             CodingWorkspaceEngine.ioQueue.async {
@@ -548,6 +549,15 @@ actor NativeMCPConnection {
                 var chunk = [UInt8](repeating: 0, count: 8192)
 
                 while Date() < deadline {
+                    if buf.count > maxBufferBytes {
+                        let overflowErr = NSError(
+                            domain: "NativeMCP",
+                            code: 413,
+                            userInfo: [NSLocalizedDescriptionKey: "MCP stdio buffer exceeded 16 MB limit for \(serverID)."]
+                        )
+                        continuation.resume(returning: (.failure(overflowErr), Data()))
+                        return
+                    }
                     while let nlIndex = buf.firstIndex(of: 0x0A) {
                         let lineData = buf[..<nlIndex]
                         buf.removeSubrange(...nlIndex)

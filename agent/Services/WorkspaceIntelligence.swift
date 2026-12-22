@@ -120,12 +120,10 @@ nonisolated final class WorkspaceFSEventsWatcher: @unchecked Sendable {
         }
 
         if mustInvalidateAll {
-            HashlineSnapshotStore.shared.invalidateAll()
             GitCoChangeEngine.shared.invalidate()
             HybridPPRContextOracle.invalidateAll()
         } else {
             for p in changedPaths {
-                HashlineSnapshotStore.shared.invalidate(path: p)
                 HybridPPRContextOracle.invalidate(path: p)
             }
         }
@@ -134,22 +132,14 @@ nonisolated final class WorkspaceFSEventsWatcher: @unchecked Sendable {
 
 // MARK: - 2. Hashline Line-Checksum Store (FNV-1a + 3-Tuple Neighbor Guard + Display-Prefix Strip)
 
-/// Stores lightweight per-file FNV-1a line hashes and 4-hex `[PATH#TAG]` version tags on `read_file`.
-/// Invalidated live by `WorkspaceFSEventsWatcher` and used to guard against stale overwrites and
-/// strip accidentally echoed `42:a9f | ` prefixes from model edit payloads.
-nonisolated final class HashlineSnapshotStore: Sendable {
-    static let shared = HashlineSnapshotStore()
+/// FNV-1a line hashes and 4-hex `[PATH#TAG]` version tags shown by `read_file`, plus stripping of
+/// accidentally echoed `42:a9f | ` prefixes from model edit payloads. Stateless.
+nonisolated enum HashlineSnapshotStore {
+    private static let hexDigits = Array("0123456789abcdef".utf8)
 
-    struct Snapshot: Sendable {
-        let fileTag: String
-        let lineHashes: [String]
-        let mtime: Date?
-        let inode: UInt64
+    private static func hex(_ value: UInt32, digits: Int) -> String {
+        String(decoding: (0..<digits).reversed().map { hexDigits[Int((value >> (4 * UInt32($0))) & 0xF)] }, as: UTF8.self)
     }
-
-    private let lock = OSAllocatedUnfairLock<[String: Snapshot]>(initialState: [:])
-
-    private init() {}
 
     /// Computes a compact 3-character base-16 FNV-1a hash over whitespace-trimmed line text.
     static func lineHash(_ line: String) -> String {
@@ -159,47 +149,19 @@ nonisolated final class HashlineSnapshotStore: Sendable {
             hash ^= UInt32(byte)
             hash = hash &* 16777619
         }
-        return String(format: "%03x", hash & 0xFFF)
+        return hex(hash & 0xFFF, digits: 3)
     }
 
     /// Computes a 4-hex snapshot version tag for the full file contents.
     static func fileTag(for data: Data) -> String {
         var hash: UInt32 = 2166136261
-        for byte in data {
-            hash ^= UInt32(byte)
-            hash = hash &* 16777619
-        }
-        return String(format: "%04x", hash & 0xFFFF)
-    }
-
-    func record(url: URL, data: Data, lines: [String]) -> Snapshot {
-        let tag = Self.fileTag(for: data)
-        let hashes = lines.map(Self.lineHash)
-        var st = stat()
-        let inode: UInt64 = stat(url.path, &st) == 0 ? st.st_ino : 0
-        let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
-        let snap = Snapshot(fileTag: tag, lineHashes: hashes, mtime: mtime, inode: inode)
-        let canonical = url.standardizedFileURL.path
-        lock.withLock { map in
-            if map.count > 256 {
-                map.removeAll(keepingCapacity: true)
+        data.withUnsafeBytes { raw in
+            for byte in raw {
+                hash ^= UInt32(byte)
+                hash = hash &* 16777619
             }
-            map[canonical] = snap
         }
-        return snap
-    }
-
-    func snapshot(for url: URL) -> Snapshot? {
-        lock.withLock { $0[url.standardizedFileURL.path] }
-    }
-
-    func invalidate(path: String) {
-        let canonical = URL(fileURLWithPath: path).standardizedFileURL.path
-        lock.withLock { _ = $0.removeValue(forKey: canonical) }
-    }
-
-    func invalidateAll() {
-        lock.withLock { $0.removeAll(keepingCapacity: true) }
+        return hex(hash & 0xFFFF, digits: 4)
     }
 
     /// Strips accidentally echoed `42:a9f | ` hashline display prefixes from model edit blocks
@@ -489,6 +451,10 @@ nonisolated final class GitCoChangeEngine: Sendable {
 
     func invalidate() {
         lock.withLock { $0.headSHA = "" }
+    }
+
+    func releaseMemory() {
+        lock.withLock { $0 = Cache() }
     }
 
     /// Returns the `HEAD`-SHA-cached co-change adjacency graph (`relPath -> [neighborRelPath: supportCount]`)
@@ -1429,6 +1395,7 @@ actor SerializedLSPActor {
 
         let fd = session.stdoutFD
         let initialBuffer = session.readBuffer
+        let maxBufferBytes = 16 * 1024 * 1024
         let (result, updatedBuffer): (Result<Data, Error>, Data) = await withCheckedContinuation { continuation in
             CodingWorkspaceEngine.ioQueue.async {
                 var buf = initialBuffer
@@ -1437,6 +1404,15 @@ actor SerializedLSPActor {
                 let sep = Data("\r\n\r\n".utf8)
 
                 while Date() < deadline {
+                    if buf.count > maxBufferBytes {
+                        let overflowErr = NSError(
+                            domain: "SerializedLSPActor",
+                            code: 413,
+                            userInfo: [NSLocalizedDescriptionKey: "LSP response buffer exceeded 16 MB limit for \(method)"]
+                        )
+                        continuation.resume(returning: (.failure(overflowErr), Data()))
+                        return
+                    }
                     if let sepRange = buf.range(of: sep) {
                         let headerText = String(data: buf[..<sepRange.lowerBound], encoding: .utf8) ?? ""
                         var contentLen = 0

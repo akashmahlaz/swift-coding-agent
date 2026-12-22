@@ -27,7 +27,8 @@ nonisolated enum HybridPPRContextOracle {
     private static let convergenceEpsilon: Double = 1e-6
     private static let maxIndexedFiles: Int = 600
     private static let maxFileBytes: Int = 512_000
-    private static let maxCachedWorkspaces: Int = 4
+    private static let maxCachedWorkspaces: Int = 2
+    private static let maxDirtyPathsPerWorkspace: Int = 500
 
     private static let ignoredDirs: Set<String> = [
         ".git", ".svn", ".hg", "node_modules", ".build", "DerivedData", "Pods",
@@ -109,12 +110,20 @@ nonisolated enum HybridPPRContextOracle {
     static func invalidate(path: String) {
         let canonical = URL(fileURLWithPath: path).standardizedFileURL.path
         cacheLock.withLock { store in
+            var keysToDrop: [String] = []
             for (rootPath, var entry) in store {
                 let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
                 if canonical.hasPrefix(prefix) || canonical == rootPath {
                     entry.dirtyPaths.insert(canonical)
-                    store[rootPath] = entry
+                    if entry.dirtyPaths.count > maxDirtyPathsPerWorkspace {
+                        keysToDrop.append(rootPath)
+                    } else {
+                        store[rootPath] = entry
+                    }
                 }
+            }
+            for key in keysToDrop {
+                store.removeValue(forKey: key)
             }
         }
     }
@@ -130,7 +139,7 @@ nonisolated enum HybridPPRContextOracle {
 
     /// Called by `WorkspaceFSEventsWatcher` on `MustScanSubDirs` / root rename.
     static func invalidateAll() {
-        cacheLock.withLock { $0.removeAll(keepingCapacity: true) }
+        cacheLock.withLock { $0.removeAll() }
     }
 
     static func cacheStats(for workspacePath: String) -> CacheStats {
@@ -1019,5 +1028,26 @@ nonisolated final class SessionContextTelemetry: Sendable {
             state.compactedTurns = compactedTurns
             state.activeToolSchemaCount = activeToolSchemaCount
         }
+    }
+}
+
+// MARK: - 5. Memory Pressure Relief
+
+/// Drops rebuildable caches when macOS reports memory pressure, before jetsam picks a victim.
+nonisolated enum MemoryPressureRelief {
+    private static let source: any DispatchSourceMemoryPressure = {
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .global(qos: .utility))
+        source.setEventHandler { releaseCaches() }
+        return source
+    }()
+
+    static func start() {
+        source.activate()
+    }
+
+    static func releaseCaches() {
+        HybridPPRContextOracle.invalidateAll()
+        GitCoChangeEngine.shared.releaseMemory()
+        malloc_zone_pressure_relief(nil, 0)
     }
 }

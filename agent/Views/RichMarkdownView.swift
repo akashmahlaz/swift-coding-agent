@@ -27,6 +27,79 @@ struct RichMarkdownView: View {
         AppTypographyStyle(rawValue: typographyRaw) ?? .studio
     }
 
+    /// While streaming, auto-close any unclosed fenced code block so partial code renders cleanly
+    /// without flickering into broken paragraphs (matching MUVX Copilot's StreamingText).
+    private var normalizedStreamingText: String {
+        guard isStreaming else { return text }
+        var fenceCount = 0
+        text.enumerateLines { line, _ in
+            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                fenceCount += 1
+            }
+        }
+        return fenceCount.isMultiple(of: 2) ? text : text + "\n```"
+    }
+
+    private var blocks: [MarkdownBlock] {
+        isStreaming
+            ? AppleMarkdownParser.parseStreaming(normalizedStreamingText)
+            : AppleMarkdownParser.parse(normalizedStreamingText, cacheResult: true)
+    }
+
+    /// Above this many blocks an answer is several screens tall; lay it out lazily so only the
+    /// visible part holds text layout and backing stores.
+    private static let lazyBlockThreshold = 40
+
+    var body: some View {
+        let blocks = self.blocks
+        Group {
+            if blocks.count > Self.lazyBlockThreshold {
+                LazyVStack(alignment: .leading, spacing: 15) { blockRows(blocks) }
+            } else {
+                VStack(alignment: .leading, spacing: 15) { blockRows(blocks) }
+            }
+        }
+        .textSelection(.enabled)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func blockRows(_ blocks: [MarkdownBlock]) -> some View {
+        ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
+            MarkdownBlockView(
+                block: block,
+                isFirst: index == 0,
+                bodyFontSize: bodyFontSize,
+                typographyStyle: typographyStyle,
+                colorScheme: colorScheme
+            )
+            .equatable()
+        }
+
+        if isStreaming {
+            StreamingCaretView()
+                .padding(.top, -8)
+        }
+    }
+}
+
+/// One rendered Markdown block. `Equatable` so a streaming update restyles and re-lays out only
+/// the block that changed instead of the whole answer.
+private struct MarkdownBlockView: View, Equatable {
+    let block: MarkdownBlock
+    let isFirst: Bool
+    let bodyFontSize: CGFloat
+    let typographyStyle: AppTypographyStyle
+    let colorScheme: ColorScheme
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.isFirst == rhs.isFirst
+            && lhs.bodyFontSize == rhs.bodyFontSize
+            && lhs.typographyStyle == rhs.typographyStyle
+            && lhs.colorScheme == rhs.colorScheme
+            && lhs.block == rhs.block
+    }
+
     private var bodyDesign: Font.Design {
         switch typographyStyle {
         case .studio, .rounded: return .default
@@ -62,129 +135,99 @@ struct RichMarkdownView: View {
             : Color.primary.opacity(0.90)
     }
 
-    /// While streaming, auto-close any unclosed fenced code block so partial code renders cleanly
-    /// without flickering into broken paragraphs (matching MUVX Copilot's StreamingText).
-    private var normalizedStreamingText: String {
-        guard isStreaming else { return text }
-        var fenceCount = 0
-        text.enumerateLines { line, _ in
-            if line.trimmingCharacters(in: .whitespaces).hasPrefix("```") {
-                fenceCount += 1
-            }
-        }
-        return fenceCount.isMultiple(of: 2) ? text : text + "\n```"
-    }
-
-    private var blocks: [MarkdownBlock] {
-        isStreaming
-            ? AppleMarkdownParser.parseStreaming(normalizedStreamingText)
-            : AppleMarkdownParser.parse(normalizedStreamingText, cacheResult: true)
-    }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 15) {
-            ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
-                switch block.kind {
-                case .heading(let level, let content):
-                    styledText(
-                        content,
-                        baseSize: headingSize(for: level),
-                        baseWeight: level <= 2 ? .semibold : .medium,
-                        baseDesign: headingDesign,
-                        baseColor: colorScheme == .dark ? .white : .primary
-                    )
-                    .tracking(level == 1 ? -0.45 : -0.25)
-                    .lineSpacing(4.0)
-                    .padding(.top, index == 0 ? 0 : (level == 1 ? 18 : 13))
-                    .padding(.bottom, 2)
+        switch block.kind {
+        case .heading(let level, let content):
+            styledText(
+                content,
+                baseSize: headingSize(for: level),
+                baseWeight: level <= 2 ? .semibold : .medium,
+                baseDesign: headingDesign,
+                baseColor: colorScheme == .dark ? .white : .primary
+            )
+            .tracking(level == 1 ? -0.45 : -0.25)
+            .lineSpacing(4.0)
+            .padding(.top, isFirst ? 0 : (level == 1 ? 18 : 13))
+            .padding(.bottom, 2)
 
-                case .paragraph(let content):
+        case .paragraph(let content):
+            styledText(
+                content,
+                baseSize: bodyFontSize,
+                baseWeight: .regular,
+                baseDesign: bodyDesign,
+                baseColor: bodyInk
+            )
+            .tracking(bodyTracking)
+            .lineSpacing(bodyLineSpacing)
+
+        case .listItem(let depth, let isOrdered, let ordinal, let taskState, let content):
+            HStack(alignment: .top, spacing: 12) {
+                listMarker(depth: depth, isOrdered: isOrdered, ordinal: ordinal, taskState: taskState)
+
+                styledText(
+                    content,
+                    baseSize: bodyFontSize,
+                    baseWeight: .regular,
+                    baseDesign: bodyDesign,
+                    baseColor: taskState == true ? .secondary : bodyInk
+                )
+                .strikethrough(taskState == true, color: .secondary)
+                .tracking(bodyTracking)
+                .lineSpacing(bodyLineSpacing)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.leading, CGFloat(min(depth, 4)) * 18 + (isOrdered ? 2 : 4))
+
+        case .blockquote(let content):
+            HStack(alignment: .top, spacing: 12) {
+                RoundedRectangle(cornerRadius: 1)
+                    .fill(Color.primary.opacity(0.22))
+                    .frame(width: 2)
+
+                styledText(
+                    content,
+                    baseSize: bodyFontSize,
+                    baseWeight: .regular,
+                    baseDesign: bodyDesign,
+                    baseColor: .secondary
+                )
+                .tracking(bodyTracking)
+                .lineSpacing(bodyLineSpacing)
+                .italic()
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.vertical, 2)
+            .padding(.leading, 4)
+
+        case .thematicBreak:
+            Divider()
+                .opacity(0.35)
+                .padding(.vertical, 4)
+
+        case .codeBlock(let language, let code):
+            CodeBlockCard(language: language, code: code)
+                .padding(.vertical, 2)
+
+        case .table(let alignments, let headers, let rows):
+            MarkdownTableView(
+                alignments: alignments,
+                headers: headers,
+                rows: rows,
+                bodyFontSize: bodyFontSize,
+                bodyDesign: bodyDesign,
+                styleBuilder: { attributed, isHeader in
                     styledText(
-                        content,
-                        baseSize: bodyFontSize,
-                        baseWeight: .regular,
+                        attributed,
+                        baseSize: max(12, bodyFontSize - 1.0),
+                        baseWeight: isHeader ? .semibold : .regular,
                         baseDesign: bodyDesign,
-                        baseColor: bodyInk
+                        baseColor: isHeader ? .primary : .primary.opacity(0.88)
                     )
-                    .tracking(bodyTracking)
-                    .lineSpacing(bodyLineSpacing)
-
-                case .listItem(let depth, let isOrdered, let ordinal, let taskState, let content):
-                    HStack(alignment: .top, spacing: 12) {
-                        listMarker(depth: depth, isOrdered: isOrdered, ordinal: ordinal, taskState: taskState)
-
-                        styledText(
-                            content,
-                            baseSize: bodyFontSize,
-                            baseWeight: .regular,
-                            baseDesign: bodyDesign,
-                            baseColor: taskState == true ? .secondary : bodyInk
-                        )
-                        .strikethrough(taskState == true, color: .secondary)
-                        .tracking(bodyTracking)
-                        .lineSpacing(bodyLineSpacing)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(.leading, CGFloat(min(depth, 4)) * 18 + (isOrdered ? 2 : 4))
-
-                case .blockquote(let content):
-                    HStack(alignment: .top, spacing: 12) {
-                        RoundedRectangle(cornerRadius: 1)
-                            .fill(Color.primary.opacity(0.22))
-                            .frame(width: 2)
-
-                        styledText(
-                            content,
-                            baseSize: bodyFontSize,
-                            baseWeight: .regular,
-                            baseDesign: bodyDesign,
-                            baseColor: .secondary
-                        )
-                        .tracking(bodyTracking)
-                        .lineSpacing(bodyLineSpacing)
-                        .italic()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .padding(.vertical, 2)
-                    .padding(.leading, 4)
-
-                case .thematicBreak:
-                    Divider()
-                        .opacity(0.35)
-                        .padding(.vertical, 4)
-
-                case .codeBlock(let language, let code):
-                    CodeBlockCard(language: language, code: code)
-                        .padding(.vertical, 2)
-
-                case .table(let alignments, let headers, let rows):
-                    MarkdownTableView(
-                        alignments: alignments,
-                        headers: headers,
-                        rows: rows,
-                        bodyFontSize: bodyFontSize,
-                        bodyDesign: bodyDesign,
-                        styleBuilder: { attributed, isHeader in
-                            styledText(
-                                attributed,
-                                baseSize: max(12, bodyFontSize - 1.0),
-                                baseWeight: isHeader ? .semibold : .regular,
-                                baseDesign: bodyDesign,
-                                baseColor: isHeader ? .primary : .primary.opacity(0.88)
-                            )
-                        }
-                    )
-                    .padding(.vertical, 3)
                 }
-            }
-
-            if isStreaming {
-                StreamingCaretView()
-                    .padding(.top, -8)
-            }
+            )
+            .padding(.vertical, 3)
         }
-        .textSelection(.enabled)
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     @ViewBuilder
@@ -512,11 +555,11 @@ private struct CodeBlockCard: View {
 
 // MARK: - Official Apple Foundation PresentationIntent AST Block Builder
 
-private struct MarkdownBlock: Identifiable {
+private nonisolated struct MarkdownBlock: Identifiable, Equatable {
     let id: String
     let kind: Kind
 
-    enum Kind {
+    enum Kind: Equatable {
         case heading(level: Int, content: AttributedString)
         case paragraph(AttributedString)
         case listItem(depth: Int, isOrdered: Bool, ordinal: Int, taskState: Bool?, content: AttributedString)

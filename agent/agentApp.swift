@@ -11,6 +11,10 @@ import SwiftData
 import SwiftUI
 
 final class AgentAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        MemoryPressureRelief.start()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         ManagedBackgroundProcessManager.shared.stopAll()
         NativeTerminalSession.stopAllActiveSessions()

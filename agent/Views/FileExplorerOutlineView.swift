@@ -59,7 +59,7 @@ struct FileExplorerOutlineView: NSViewRepresentable {
         context.coordinator.outlineView = outlineView
         context.coordinator.lastRootSignature = store.allWorkspaceFolders.map(\.path).joined(separator: "|")
         context.coordinator.lastRevision = revision
-        outlineView.reloadData()
+        context.coordinator.reloadAll(in: outlineView)
         if store.isMultiRoot, let first = store.rootNodes.first {
             outlineView.expandItem(first)
         }
@@ -78,7 +78,7 @@ struct FileExplorerOutlineView: NSViewRepresentable {
             let expandedPaths = coordinator.captureExpandedPaths(in: outlineView)
             coordinator.lastRootSignature = currentSignature
             coordinator.lastRevision = revision
-            outlineView.reloadData()
+            coordinator.reloadAll(in: outlineView)
             coordinator.restoreExpandedPaths(expandedPaths, in: outlineView)
             if store.isMultiRoot {
                 for root in store.rootNodes where !outlineView.isItemExpanded(root) {
@@ -93,9 +93,7 @@ struct FileExplorerOutlineView: NSViewRepresentable {
 
         if coordinator.lastRevision != revision {
             coordinator.lastRevision = revision
-            let expandedPaths = coordinator.captureExpandedPaths(in: outlineView)
-            outlineView.reloadData()
-            coordinator.restoreExpandedPaths(expandedPaths, in: outlineView)
+            coordinator.applyTreeChanges(in: outlineView)
             coordinator.selectActiveFile(path: activeFilePath, in: outlineView)
         } else if coordinator.lastActiveFilePath != activeFilePath {
             coordinator.lastActiveFilePath = activeFilePath
@@ -106,6 +104,23 @@ struct FileExplorerOutlineView: NSViewRepresentable {
     // MARK: - Custom OutlineView Subclass
 
     private final class FileExplorerNSOutlineView: NSOutlineView {
+        /// AppKit builds a new disclosure button for every row it adds and (as of macOS 27.3) never frees
+        /// it: the button's own notification observers retain it. Recycling detached buttons caps the
+        /// total at the number of simultaneously visible folders.
+        private var disclosureButtons: [NSView] = []
+
+        override func makeView(withIdentifier identifier: NSUserInterfaceItemIdentifier, owner: Any?) -> NSView? {
+            guard identifier == NSOutlineView.disclosureButtonIdentifier else {
+                return super.makeView(withIdentifier: identifier, owner: owner)
+            }
+            if let recycled = disclosureButtons.first(where: { $0.superview == nil }) {
+                return recycled
+            }
+            guard let button = super.makeView(withIdentifier: identifier, owner: owner) else { return nil }
+            disclosureButtons.append(button)
+            return button
+        }
+
         override func frameOfOutlineCell(atRow row: Int) -> NSRect {
             var frame = super.frameOfOutlineCell(atRow: row)
             if frame.width > 0 {
@@ -133,31 +148,95 @@ struct FileExplorerOutlineView: NSViewRepresentable {
 
         // MARK: DataSource (Single-Root Flat vs. Multi-Root Collapsible Project Sections)
 
-        func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
-            if item == nil {
-                if store.isMultiRoot {
-                    return store.rootNodes.count
-                }
-                guard let root = store.rootNode else { return 0 }
-                let children = root.children ?? root.loadChildren(showHidden: store.showHiddenFiles)
-                return children.count
+        // The outline reads only these snapshots, never the live `FileTreeNode.children`, which the store
+        // can replace before the outline is told. Reading live arrays caused out-of-range crashes.
+        private var rootSnapshot: [FileTreeNode]?
+        private var childSnapshots: [FileTreeNode: [FileTreeNode]] = [:]
+
+        private func liveChildren(of parent: FileTreeNode?) -> [FileTreeNode] {
+            if parent == nil, store.isMultiRoot { return store.rootNodes }
+            guard let node = parent ?? store.rootNode, node.isDirectory else { return [] }
+            return node.children ?? node.loadChildren(showHidden: store.showHiddenFiles)
+        }
+
+        private func snapshot(of parent: FileTreeNode?) -> [FileTreeNode] {
+            if let existing = parent.map({ childSnapshots[$0] }) ?? rootSnapshot { return existing }
+            let children = liveChildren(of: parent)
+            setSnapshot(children, for: parent)
+            return children
+        }
+
+        private func setSnapshot(_ children: [FileTreeNode], for parent: FileTreeNode?) {
+            if let parent { childSnapshots[parent] = children } else { rootSnapshot = children }
+        }
+
+        private func forgetSnapshots(under node: FileTreeNode) {
+            for child in childSnapshots.removeValue(forKey: node) ?? [] where child.isDirectory {
+                forgetSnapshots(under: child)
             }
-            guard let node = item as? FileTreeNode, node.isDirectory else { return 0 }
-            let children = node.children ?? node.loadChildren(showHidden: store.showHiddenFiles)
-            return children.count
+        }
+
+        func reloadAll(in outlineView: NSOutlineView) {
+            rootSnapshot = nil
+            childSnapshots.removeAll()
+            outlineView.reloadData()
+        }
+
+        /// Applies only the rows that were added or removed, then refreshes git badges in place.
+        func applyTreeChanges(in outlineView: NSOutlineView) {
+            var collapsedChanges: [FileTreeNode] = []
+            outlineView.beginUpdates()
+            applyChanges(under: nil, in: outlineView, collapsedChanges: &collapsedChanges)
+            outlineView.endUpdates()
+            for node in collapsedChanges {
+                outlineView.reloadItem(node, reloadChildren: true)
+            }
+            outlineView.enumerateAvailableRowViews { rowView, row in
+                guard let cell = rowView.view(atColumn: 0) as? FileTreeCellView,
+                      let node = outlineView.item(atRow: row) as? FileTreeNode else { return }
+                self.configure(cell, for: node)
+            }
+        }
+
+        private func applyChanges(
+            under parent: FileTreeNode?,
+            in outlineView: NSOutlineView,
+            collapsedChanges: inout [FileTreeNode]
+        ) {
+            let old = snapshot(of: parent)
+            let new = liveChildren(of: parent)
+            if let parent, !outlineView.isItemExpanded(parent) {
+                forgetSnapshots(under: parent)
+                if !old.elementsEqual(new, by: ===) { collapsedChanges.append(parent) }
+                return
+            }
+
+            var removed = IndexSet()
+            var inserted = IndexSet()
+            for change in new.difference(from: old, by: ===) {
+                switch change {
+                case .remove(let offset, let node, _):
+                    removed.insert(offset)
+                    forgetSnapshots(under: node)
+                case .insert(let offset, _, _):
+                    inserted.insert(offset)
+                }
+            }
+            setSnapshot(new, for: parent)
+            if !removed.isEmpty { outlineView.removeItems(at: removed, inParent: parent, withAnimation: []) }
+            if !inserted.isEmpty { outlineView.insertItems(at: inserted, inParent: parent, withAnimation: []) }
+
+            for child in new where childSnapshots[child] != nil {
+                applyChanges(under: child, in: outlineView, collapsedChanges: &collapsedChanges)
+            }
+        }
+
+        func outlineView(_ outlineView: NSOutlineView, numberOfChildrenOfItem item: Any?) -> Int {
+            snapshot(of: item as? FileTreeNode).count
         }
 
         func outlineView(_ outlineView: NSOutlineView, child index: Int, ofItem item: Any?) -> Any {
-            if item == nil {
-                if store.isMultiRoot {
-                    return store.rootNodes[index]
-                }
-                let children = store.rootNode?.children ?? []
-                return children[index]
-            }
-            let node = item as! FileTreeNode
-            let children = node.children ?? []
-            return children[index]
+            snapshot(of: item as? FileTreeNode)[index]
         }
 
         func outlineView(_ outlineView: NSOutlineView, isItemExpandable item: Any) -> Bool {
@@ -178,9 +257,16 @@ struct FileExplorerOutlineView: NSViewRepresentable {
                 cell.identifier = identifier
             }
 
-            let status = store.gitStatuses[node.url.path]
-            cell.configure(node: node, gitStatus: status, isMultiRootHeader: store.isMultiRoot && node.isWorkspaceRoot)
+            configure(cell, for: node)
             return cell
+        }
+
+        private func configure(_ cell: FileTreeCellView, for node: FileTreeNode) {
+            cell.configure(
+                node: node,
+                gitStatus: store.gitStatuses[node.url.path],
+                isMultiRootHeader: store.isMultiRoot && node.isWorkspaceRoot
+            )
         }
 
         func outlineViewItemWillExpand(_ notification: Notification) {

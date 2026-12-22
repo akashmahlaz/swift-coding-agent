@@ -296,18 +296,19 @@ nonisolated enum APFSShadowWorkspace {
                     let totMs = Int(tot.components.seconds * 1000) + Int(tot.components.attoseconds / 1_000_000_000_000_000)
                     let passed = (cmdRes.exitCode == 0 && !cmdRes.timedOut && !cmdRes.cancelled)
 
+                    let compactOutput = truncateOutput(cmdRes.output, limit: passed ? 5_000 : 1_800)
                     if !passed {
                         removeShadowAsync(shadowURL)
                         return RaceCandidateOutcome(
                             index: idx, succeeded: false, cloneMs: cloneMs, totalMs: totMs,
-                            exitCode: cmdRes.exitCode, patchSummary: patchSummary, verifyOutput: cmdRes.output,
+                            exitCode: cmdRes.exitCode, patchSummary: patchSummary, verifyOutput: compactOutput,
                             shadowURL: nil, touchedRelPaths: touchedRelPaths, cancelled: cmdRes.cancelled
                         )
                     }
 
                     return RaceCandidateOutcome(
                         index: idx, succeeded: true, cloneMs: cloneMs, totalMs: totMs,
-                        exitCode: 0, patchSummary: patchSummary, verifyOutput: cmdRes.output,
+                        exitCode: 0, patchSummary: patchSummary, verifyOutput: compactOutput,
                         shadowURL: shadowURL, touchedRelPaths: touchedRelPaths, cancelled: false
                     )
                 }
@@ -686,7 +687,6 @@ nonisolated enum APFSShadowWorkspace {
                     EditCheckpointStore.savePreEditBackup(of: realFile, originalData: prevData)
                 }
                 try data.write(to: realFile, options: .atomic)
-                HashlineSnapshotStore.shared.invalidate(path: realFile.path)
                 HybridPPRContextOracle.invalidate(path: realFile.path)
                 promoted.append(rel)
             } else if fm.fileExists(atPath: realFile.path) {
@@ -694,7 +694,6 @@ nonisolated enum APFSShadowWorkspace {
                     EditCheckpointStore.savePreEditBackup(of: realFile, originalData: prevData)
                 }
                 try fm.removeItem(at: realFile)
-                HashlineSnapshotStore.shared.invalidate(path: realFile.path)
                 HybridPPRContextOracle.invalidate(path: realFile.path)
                 promoted.append("deleted:\(rel)")
             }

@@ -14,7 +14,6 @@ struct ConversationCanvasView: View {
     var bottomInset: CGFloat = 124
     var onForkThread: ((AgentThread) -> Void)? = nil
 
-    @Environment(\.modelContext) private var modelContext
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @State private var isNearBottom: Bool = true
     @State private var isScrollable: Bool = false
@@ -23,40 +22,15 @@ struct ConversationCanvasView: View {
     var body: some View {
         ZStack(alignment: .bottom) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 28) {
+                // Lazy: off-screen answers cost ~5 MB each once laid out, so only build visible rows.
+                LazyVStack(alignment: .leading, spacing: 28) {
                     ForEach(thread.sortedMessages) { message in
-                        MessageRowView(
+                        MessageRowContainer(
                             message: message,
-                            liveTrace: runtime.effectiveTrace(for: message),
-                            liveContent: runtime.effectiveContent(for: message),
-                            isActivelyStreaming: message.isStreaming && message.id == runtime.streamingMessageID,
-                            isGenerating: runtime.isGenerating,
-                            onPreviewAttachment: { att in
-                                previewAttachment = att
-                            },
-                            onEditAndResend: { updatedText in
-                                runtime.editAndResend(
-                                    userMessage: message,
-                                    newContent: updatedText,
-                                    in: thread,
-                                    modelContext: modelContext
-                                )
-                            },
-                            onRegenerate: {
-                                runtime.regenerate(
-                                    assistantMessage: message,
-                                    in: thread,
-                                    modelContext: modelContext
-                                )
-                            },
-                            onFork: {
-                                let forked = runtime.forkThread(
-                                    from: message,
-                                    in: thread,
-                                    modelContext: modelContext
-                                )
-                                onForkThread?(forked)
-                            }
+                            thread: thread,
+                            runtime: runtime,
+                            onPreviewAttachment: { previewAttachment = $0 },
+                            onForkThread: onForkThread
                         )
                         .id(message.id)
                     }
@@ -192,6 +166,52 @@ private struct AttachmentPreviewSheet: View {
             }
         }
         .frame(minWidth: 420, minHeight: 320)
+    }
+}
+
+/// Isolates observation of the live stream to the row that is streaming. Token flushes re-evaluate
+/// only that row; finished rows never re-read their persisted trace.
+private struct MessageRowContainer: View {
+    let message: AgentMessage
+    let thread: AgentThread
+    let runtime: AgentRuntime
+    let onPreviewAttachment: (StoredAttachment) -> Void
+    let onForkThread: ((AgentThread) -> Void)?
+
+    @Environment(\.modelContext) private var modelContext
+
+    var body: some View {
+        MessageRowView(
+            message: message,
+            liveTrace: runtime.effectiveTrace(for: message),
+            liveContent: runtime.effectiveContent(for: message),
+            isActivelyStreaming: message.isStreaming && message.id == runtime.streamingMessageID,
+            isGenerating: runtime.isGenerating,
+            onPreviewAttachment: onPreviewAttachment,
+            onEditAndResend: { updatedText in
+                runtime.editAndResend(
+                    userMessage: message,
+                    newContent: updatedText,
+                    in: thread,
+                    modelContext: modelContext
+                )
+            },
+            onRegenerate: {
+                runtime.regenerate(
+                    assistantMessage: message,
+                    in: thread,
+                    modelContext: modelContext
+                )
+            },
+            onFork: {
+                let forked = runtime.forkThread(
+                    from: message,
+                    in: thread,
+                    modelContext: modelContext
+                )
+                onForkThread?(forked)
+            }
+        )
     }
 }
 

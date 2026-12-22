@@ -288,7 +288,11 @@ nonisolated enum WorkspaceContextLoader {
 
 nonisolated enum EditCheckpointStore {
     private static let maxCheckpointsPerWorkspace = 100
-    private static let maxCompletedTurns = 40
+    private static let maxCompletedTurns = 25
+    private static let maxBatchCheckpoints = 16
+    /// Hard RAM budget for in-memory pre-edit snapshots (disk backups remain intact for larger files).
+    private static let maxInMemoryFileBytes = 2 * 1024 * 1024
+    private static let maxInMemoryTotalBytes = 16 * 1024 * 1024
 
     private struct TurnCheckpointState: Sendable {
         var activeTurnID: UUID? = nil
@@ -296,6 +300,19 @@ nonisolated enum EditCheckpointStore {
         var activeTurnOrder: [String] = []
         var completedTurns: [UUID: [(path: String, originalData: Data?)]] = [:]
         var completedTurnOrder: [UUID] = []
+    }
+
+    private static func entryByteCount(_ entries: [(path: String, originalData: Data?)]) -> Int {
+        entries.reduce(0) { $0 + ($1.originalData?.count ?? 0) }
+    }
+
+    private static func batchByteCount(_ entries: [(url: URL, originalData: Data?)]) -> Int {
+        entries.reduce(0) { $0 + ($1.originalData?.count ?? 0) }
+    }
+
+    private static func capDataForMemory(_ data: Data?) -> Data? {
+        guard let data, data.count <= maxInMemoryFileBytes else { return nil }
+        return data
     }
 
     private static let latestBackupLock = OSAllocatedUnfairLock<[String: URL]>(initialState: [:])
@@ -316,10 +333,11 @@ nonisolated enum EditCheckpointStore {
     /// Subsequent edits to the same file within the same turn preserve the original pre-turn snapshot.
     static func recordTurnFileTouch(url: URL, originalData: Data?) {
         let canonical = url.standardizedFileURL.path
+        let bounded = capDataForMemory(originalData)
         turnStateLock.withLock { state in
             guard state.activeTurnID != nil else { return }
             if state.activeTurnFiles.index(forKey: canonical) == nil {
-                state.activeTurnFiles[canonical] = originalData
+                state.activeTurnFiles[canonical] = bounded
                 state.activeTurnOrder.append(canonical)
             }
         }
@@ -344,6 +362,14 @@ nonisolated enum EditCheckpointStore {
                         state.completedTurns.removeValue(forKey: staleID)
                     }
                     state.completedTurnOrder.removeFirst(overflow)
+                }
+                // Enforce global RAM budget across all retained turn snapshots.
+                var totalBytes = state.completedTurns.values.reduce(0) { $0 + entryByteCount($1) }
+                while totalBytes > maxInMemoryTotalBytes && !state.completedTurnOrder.isEmpty {
+                    let oldest = state.completedTurnOrder.removeFirst()
+                    if let removed = state.completedTurns.removeValue(forKey: oldest) {
+                        totalBytes -= entryByteCount(removed)
+                    }
                 }
             }
             state.activeTurnID = nil
@@ -413,13 +439,11 @@ nonisolated enum EditCheckpointStore {
                     try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
                 }
                 if (try? orig.write(to: url, options: .atomic)) != nil {
-                    HashlineSnapshotStore.shared.invalidate(path: url.path)
                     HybridPPRContextOracle.invalidate(path: url.path)
                     restored += 1
                 }
             } else {
                 if fm.fileExists(atPath: url.path), (try? fm.removeItem(at: url)) != nil {
-                    HashlineSnapshotStore.shared.invalidate(path: url.path)
                     HybridPPRContextOracle.invalidate(path: url.path)
                     removed += 1
                 }
@@ -499,7 +523,6 @@ nonisolated enum EditCheckpointStore {
         }
         do {
             try data.write(to: url, options: .atomic)
-            HashlineSnapshotStore.shared.invalidate(path: url.path)
             HybridPPRContextOracle.invalidate(path: url.path)
             return "Reverted \(url.lastPathComponent) to pre-edit checkpoint."
         } catch {
@@ -509,9 +532,16 @@ nonisolated enum EditCheckpointStore {
 
     static func recordBatchCheckpoint(entries: [(url: URL, originalData: Data?)]) {
         guard !entries.isEmpty else { return }
+        let bounded = entries.map { ($0.url, capDataForMemory($0.originalData)) }
         batchBackupLock.withLock { stack in
-            stack.append(entries)
-            if stack.count > 25 { stack.removeFirst(stack.count - 25) }
+            stack.append(bounded)
+            if stack.count > maxBatchCheckpoints {
+                stack.removeFirst(stack.count - maxBatchCheckpoints)
+            }
+            var totalBytes = stack.reduce(0) { $0 + batchByteCount($1) }
+            while totalBytes > maxInMemoryTotalBytes && !stack.isEmpty {
+                totalBytes -= batchByteCount(stack.removeFirst())
+            }
         }
     }
 
@@ -709,7 +739,6 @@ nonisolated enum EditCheckpointStore {
         let updated = fileLines.joined(separator: nl)
         do {
             try Data(updated.utf8).write(to: url, options: .atomic)
-            HashlineSnapshotStore.shared.invalidate(path: url.path)
             HybridPPRContextOracle.invalidate(path: url.path)
             return "Reverted hunk (@@ -\(hunk.oldStart),\(hunk.oldCount) +\(hunk.newStart),\(hunk.newCount) @@)."
         } catch {
@@ -786,13 +815,11 @@ nonisolated enum EditCheckpointStore {
         for entry in batch.reversed() {
             if let orig = entry.originalData {
                 if (try? orig.write(to: entry.url, options: .atomic)) != nil {
-                    HashlineSnapshotStore.shared.invalidate(path: entry.url.path)
                     HybridPPRContextOracle.invalidate(path: entry.url.path)
                     restored += 1
                 }
             } else {
                 if (try? fm.removeItem(at: entry.url)) != nil {
-                    HashlineSnapshotStore.shared.invalidate(path: entry.url.path)
                     HybridPPRContextOracle.invalidate(path: entry.url.path)
                     restored += 1
                 }
@@ -1083,12 +1110,25 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
     )
 
     private let editLocksMap = OSAllocatedUnfairLock<[String: NSLock]>(initialState: [:])
+    private static let maxEditLocks = 512
+    private static let maxReadFileBytes = 8 * 1024 * 1024
+    private static let maxEditFileBytes = 10 * 1024 * 1024
 
     private init() {}
 
     private func lockForPath(_ canonicalPath: String) -> NSLock {
         editLocksMap.withLock { map in
             if let existing = map[canonicalPath] { return existing }
+            if map.count >= Self.maxEditLocks {
+                // Evict unlocked entries to prevent unbounded per-path lock accumulation.
+                map = map.filter { _, lock in
+                    if lock.try() {
+                        lock.unlock()
+                        return false
+                    }
+                    return true
+                }
+            }
             let created = NSLock()
             map[canonicalPath] = created
             return created
@@ -1371,6 +1411,11 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
         if isDir.boolValue {
             return "Error: \(url.path) is a directory. Use find_files or repo_map to inspect directories."
         }
+        if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+           fileSize > Self.maxReadFileBytes {
+            let formatted = ByteCountFormatter.string(fromByteCount: Int64(fileSize), countStyle: .file)
+            return "Error: \(url.path) is too large to load into memory (\(formatted), limit 8 MB). Use search_code or run_shell (head/tail/sed) to inspect a slice."
+        }
         guard let data = try? Data(contentsOf: url) else {
             return "Error: could not read \(url.path)"
         }
@@ -1399,14 +1444,14 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
         let rawEnd = endLine ?? (requestedStart + defaultWindow - 1)
         let clampedEnd = min(totalLines, max(requestedStart, min(rawEnd, requestedStart + maxWindow - 1)))
 
-        let snapshot = HashlineSnapshotStore.shared.record(url: url, data: data, lines: allLines)
+        let fileTag = HashlineSnapshotStore.fileTag(for: data)
         let charBudget = 24_000
-        var out: [String] = ["File: \(url.path) [#\(snapshot.fileTag)] (lines \(requestedStart)-\(clampedEnd) of \(totalLines))"]
+        var out: [String] = ["File: \(url.path) [#\(fileTag)] (lines \(requestedStart)-\(clampedEnd) of \(totalLines))"]
         var charCount = out[0].count
         var actualEnd = requestedStart - 1
 
         for lineIdx in (requestedStart - 1)..<clampedEnd {
-            let hash = lineIdx < snapshot.lineHashes.count ? snapshot.lineHashes[lineIdx] : HashlineSnapshotStore.lineHash(allLines[lineIdx])
+            let hash = HashlineSnapshotStore.lineHash(allLines[lineIdx])
             let formatted = "\(lineIdx + 1):\(hash) | \(allLines[lineIdx])"
             if charCount + formatted.count + 1 > charBudget && actualEnd >= requestedStart {
                 out.append("… [Truncated at \(charBudget) chars; call read_file with start_line=\(lineIdx + 1) to continue]")
@@ -1604,7 +1649,6 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                     return "Error: failed to UTF-8 encode content."
                 }
                 try data.write(to: url, options: .atomic)
-                HashlineSnapshotStore.shared.invalidate(path: url.path)
                 HybridPPRContextOracle.invalidate(path: url.path)
                 let lineCount = newText.isEmpty ? 0 : newText.components(separatedBy: .newlines).count
                 return existed
@@ -1617,6 +1661,11 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
 
         guard fm.fileExists(atPath: url.path) else {
             return "Error: file does not exist at \(url.path). Omit old_text to create a new file."
+        }
+        if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+           fileSize > Self.maxEditFileBytes {
+            let formatted = ByteCountFormatter.string(fromByteCount: Int64(fileSize), countStyle: .file)
+            return "Error: \(url.path) is too large for in-memory editing (\(formatted), limit 10 MB)."
         }
         guard let existingData = try? Data(contentsOf: url),
               let content = String(data: existingData, encoding: .utf8) else {
@@ -1732,7 +1781,6 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                 return "Error: failed to encode updated file."
             }
             try outData.write(to: url, options: .atomic)
-            HashlineSnapshotStore.shared.invalidate(path: url.path)
             HybridPPRContextOracle.invalidate(path: url.path)
             let diff = buildCompactUnifiedDiff(original: originalText, updated: updatedText, maxLines: 45)
             var response = "Edit applied successfully to \(url.path)\(matchNote) (atomic).\n\(diff)"
@@ -1886,8 +1934,15 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                     moveTo = WorkspaceContextBridge.shared.resolveURL(for: destPath)
                     idx += 1
                 }
-                guard fm.fileExists(atPath: url.path),
-                      let origData = try? Data(contentsOf: url),
+                guard fm.fileExists(atPath: url.path) else {
+                    return "Error: cannot find file for update: \(url.path)"
+                }
+                if let fileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                   fileSize > Self.maxEditFileBytes {
+                    let formatted = ByteCountFormatter.string(fromByteCount: Int64(fileSize), countStyle: .file)
+                    return "Error: \(url.path) is too large for in-memory patch update (\(formatted), limit 10 MB)."
+                }
+                guard let origData = try? Data(contentsOf: url),
                       let origText = String(data: origData, encoding: .utf8) else {
                     return "Error: cannot read UTF-8 file for update: \(url.path)"
                 }
@@ -1979,7 +2034,6 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                         }
                     }
                     try Data(content.utf8).write(to: url, options: .atomic)
-                    HashlineSnapshotStore.shared.invalidate(path: url.path)
                     HybridPPRContextOracle.invalidate(path: url.path)
                     appliedBackups.append((url, prev))
                     summaries.append("+ Added \(url.path)")
@@ -1989,7 +2043,6 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                     let prev = try? Data(contentsOf: url)
                     if saveCheckpoints, let prev { EditCheckpointStore.savePreEditBackup(of: url, originalData: prev) }
                     try fm.removeItem(at: url)
-                    HashlineSnapshotStore.shared.invalidate(path: url.path)
                     HybridPPRContextOracle.invalidate(path: url.path)
                     appliedBackups.append((url, prev))
                     summaries.append("- Deleted \(url.path)")
@@ -2002,7 +2055,6 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
                     }
                     try Data(updatedText.utf8).write(to: targetURL, options: .atomic)
-                    HashlineSnapshotStore.shared.invalidate(path: targetURL.path)
                     HybridPPRContextOracle.invalidate(path: targetURL.path)
                     appliedBackups.append((targetURL, targetURL == url ? origData : (try? Data(contentsOf: targetURL))))
                     if let moveTo, moveTo.path != url.path {
@@ -2010,7 +2062,6 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                             EditCheckpointStore.recordTurnFileTouch(url: moveTo, originalData: nil)
                         }
                         try fm.removeItem(at: url)
-                        HashlineSnapshotStore.shared.invalidate(path: url.path)
                         HybridPPRContextOracle.invalidate(path: url.path)
                         appliedBackups.append((url, origData))
                     }
@@ -2404,6 +2455,7 @@ nonisolated final class ManagedBackgroundProcessManager: Sendable {
 
     private static let maxRingBytes = 256 * 1024
     private static let maxConcurrentProcesses = 12
+    private static let maxFinishedProcesses = 12
 
     private final class ManagedProcess: @unchecked Sendable {
         let id: String
@@ -2506,6 +2558,12 @@ nonisolated final class ManagedBackgroundProcessManager: Sendable {
 
         lock.withLockUnchecked { map in
             map[id] = entry
+            let finished = map.values
+                .filter { !$0.isRunning && $0.readSource == nil }
+                .sorted { $0.startedAt < $1.startedAt }
+            for stale in finished.dropLast(Self.maxFinishedProcesses) {
+                map.removeValue(forKey: stale.id)
+            }
         }
         source.resume()
 
@@ -2540,8 +2598,10 @@ nonisolated final class ManagedBackgroundProcessManager: Sendable {
             if !collected.isEmpty {
                 item.totalBytesSeen += collected.count
                 item.ringBuffer.append(collected)
-                if item.ringBuffer.count > Self.maxRingBytes {
-                    item.ringBuffer.removeFirst(item.ringBuffer.count - Self.maxRingBytes)
+                // `Data.removeFirst` only moves the slice start and keeps the old storage alive, so
+                // copy the tail into fresh storage (at 2x, to keep the copy cost amortized).
+                if item.ringBuffer.count > Self.maxRingBytes * 2 {
+                    item.ringBuffer = Data(Array(item.ringBuffer.suffix(Self.maxRingBytes)))
                 }
             }
             if reachedEOF {

@@ -238,6 +238,7 @@ private nonisolated enum AttachmentImageCache {
     private nonisolated(unsafe) static let cache: NSCache<NSUUID, NSImage> = {
         let c = NSCache<NSUUID, NSImage>()
         c.countLimit = 96
+        c.totalCostLimit = 64 * 1024 * 1024 // decoded bitmaps are up to ~9 MB each
         return c
     }()
 
@@ -247,7 +248,8 @@ private nonisolated enum AttachmentImageCache {
             return cached
         }
         guard let decoded = NSImage(data: data) else { return nil }
-        cache.setObject(decoded, forKey: key)
+        let pixels = decoded.representations.map { $0.pixelsWide * $0.pixelsHigh }.max() ?? 0
+        cache.setObject(decoded, forKey: key, cost: max(data.count, pixels * 4))
         return decoded
     }
 }

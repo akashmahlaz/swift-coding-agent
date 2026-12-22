@@ -82,7 +82,11 @@ final class AgentRuntime {
     private var firstOutputTokenAt: Date?
     private var pendingLiveTraceFlushTask: Task<Void, Never>?
     private var lastLiveTracePublishUptime: UInt64 = 0
-    private static let liveTraceMinIntervalNs: UInt64 = 16_000_000 // ~60 Hz UI stream coalescing
+    /// Live UI flush interval. Adapts to measured render cost so streaming never takes more than
+    /// about a quarter of the main thread, however long the answer gets.
+    private static let liveTraceIntervalRangeNs: ClosedRange<UInt64> = 40_000_000...300_000_000
+    private var liveTraceIntervalNs: UInt64 = 40_000_000
+    private var renderCostProbe: Task<Void, Never>?
 
     func isGenerating(in threadID: UUID) -> Bool {
         isGenerating && activeThreadID == threadID
@@ -514,11 +518,11 @@ final class AgentRuntime {
 
     /// Pushes the latest in-memory trace and response text to `@Observable` UI state.
     /// Discrete lifecycle events (tool calls, network connect, final flush) publish immediately;
-    /// high-rate token deltas coalesce to 60 Hz (16 ms) trailing-edge flushes to prevent SwiftUI diff storms.
+    /// high-rate token deltas coalesce to trailing-edge flushes at `liveTraceIntervalNs`.
     private func publishLiveTrace(_ trace: ExecutionTrace, immediate: Bool = false) {
         let now = DispatchTime.now().uptimeNanoseconds
-        let elapsed = now >= lastLiveTracePublishUptime ? (now - lastLiveTracePublishUptime) : Self.liveTraceMinIntervalNs
-        if immediate || elapsed >= Self.liveTraceMinIntervalNs {
+        let elapsed = now >= lastLiveTracePublishUptime ? (now - lastLiveTracePublishUptime) : liveTraceIntervalNs
+        if immediate || elapsed >= liveTraceIntervalNs {
             pendingLiveTraceFlushTask?.cancel()
             pendingLiveTraceFlushTask = nil
             applyLiveTraceToUI(trace)
@@ -526,7 +530,7 @@ final class AgentRuntime {
             return
         }
         guard pendingLiveTraceFlushTask == nil else { return }
-        let remaining = Self.liveTraceMinIntervalNs - elapsed
+        let remaining = liveTraceIntervalNs - elapsed
         pendingLiveTraceFlushTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: remaining)
             guard !Task.isCancelled, let self else { return }
@@ -546,6 +550,25 @@ final class AgentRuntime {
         }.joined(separator: "\n\n")
         if !liveText.isEmpty {
             self.streamingDisplayText = liveText
+        }
+        if isGenerating, !trace.phaseLabel.isEmpty, activeStatusText != trace.phaseLabel {
+            activeStatusText = trace.phaseLabel
+        }
+        measureRenderCost()
+    }
+
+    /// The main actor resumes this sleep only after SwiftUI has finished laying out the flush,
+    /// so the overshoot is the real cost of one update.
+    private func measureRenderCost() {
+        guard renderCostProbe == nil else { return }
+        let start = DispatchTime.now().uptimeNanoseconds
+        renderCostProbe = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_000_000)
+            guard let self else { return }
+            let cost = DispatchTime.now().uptimeNanoseconds - start
+            let range = Self.liveTraceIntervalRangeNs
+            self.liveTraceIntervalNs = min(range.upperBound, max(range.lowerBound, cost * 4))
+            self.renderCostProbe = nil
         }
     }
 
@@ -588,7 +611,17 @@ final class AgentRuntime {
                 if case .reasoning(let existingID, _, _) = $0 { return existingID == provisionalID }
                 return false
             }
-            let accumulated = (liveReasoningByCallID[callID] ?? "") + delta
+            let maxLiveReasoningChars = 100_000
+            let prevReasoning = liveReasoningByCallID[callID] ?? ""
+            let accumulated: String
+            if prevReasoning.count >= maxLiveReasoningChars {
+                accumulated = prevReasoning
+            } else {
+                let combined = prevReasoning + delta
+                accumulated = combined.count > maxLiveReasoningChars
+                    ? String(combined.prefix(maxLiveReasoningChars)) + "\n… [reasoning truncated for memory safety]"
+                    : combined
+            }
             liveReasoningByCallID[callID] = accumulated
             if liveReasoningStartByCallID[callID] == nil {
                 liveReasoningStartByCallID[callID] = now
@@ -608,9 +641,6 @@ final class AgentRuntime {
             trace.reasoningText = accumulated
             trace.reasoningDurationMs = totalElapsedMs
             trace.phaseLabel = "Thinking… \(String(format: "%.1fs", Double(totalElapsedMs) / 1000.0))"
-            if isGenerating {
-                activeStatusText = trace.phaseLabel
-            }
             publishImmediately = !hadVisibleReasoning && nowHasVisibleReasoning
 
         case .toolProgress(let toolName, let target, let statusLine):
@@ -944,7 +974,6 @@ final class AgentRuntime {
                                 let elapsed = max(1, Int((now.timeIntervalSince(self.reasoningStartedAt ?? startTime) * 1000).rounded()))
                                 trace.reasoningDurationMs = elapsed
                                 trace.phaseLabel = "Thinking… \(String(format: "%.1fs", Double(elapsed) / 1000.0))"
-                                self.activeStatusText = trace.phaseLabel
                             }
                         }
 
@@ -987,7 +1016,6 @@ final class AgentRuntime {
                             let tps = Double(estimatedOut) / dt
                             usage.tokensPerSecond = tps
                             trace.phaseLabel = String(format: "Streaming · %.0f tok/s", tps)
-                            self.activeStatusText = trace.phaseLabel
                         }
                         trace.usage = usage
                         self.activeTrace = trace

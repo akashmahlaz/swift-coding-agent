@@ -600,7 +600,10 @@ nonisolated final class TerminalScreenGrid {
         let blankStyle = currentStyle
         if !isUsingAlternateScreen && clampedTop == 0 && clampedBottom == rows - 1 {
             for i in 0..<n {
-                scrollback.append(primaryLines[i])
+                // Blank cells to the right of the text are implied; storing them dominated memory.
+                let row = primaryLines[i]
+                let used = (row.lastIndex { $0 != .blank } ?? -1) + 1
+                scrollback.append(used == row.count ? row : Array(row[..<used]))
             }
             if scrollback.count > Self.maxScrollbackLines {
                 scrollback.removeFirst(scrollback.count - Self.maxScrollbackLines)

@@ -387,6 +387,7 @@ final class WorkspaceEditorStore {
 
     private var fsWatchers: [String: FSEventsDirectoryWatcher] = [:]
     private var gitRefreshTask: Task<Void, Never>?
+    private var gitRefreshPending = false
 
     var activeTab: EditorTab? {
         guard let activeTabID else { return openTabs.last }
@@ -540,116 +541,124 @@ final class WorkspaceEditorStore {
 
     private func handleFileSystemEvents(_ paths: [String]) {
         guard !rootNodes.isEmpty else { return }
-        let changedSet = Set(paths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
-        for root in rootNodes {
-            refreshMatchingNodes(node: root, changedPaths: changedSet)
+        let changed = Set(paths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+        // `.git` internals never appear as tree changes; they only affect status badges.
+        let worktreeChanges = changed.filter { !$0.hasSuffix("/.git") && !$0.contains("/.git/") }
+        if !worktreeChanges.isEmpty {
+            var treeChanged = false
+            for root in rootNodes where refreshMatchingNodes(node: root, changedPaths: worktreeChanges) {
+                treeChanged = true
+            }
+            if treeChanged { fileTreeRevision += 1 }
+            syncOpenTabsWithDisk()
         }
-        fileTreeRevision += 1
         refreshGitStatus()
-        syncOpenTabsWithDisk()
     }
 
     private func refreshLoadedTreeNodes() {
-        guard !rootNodes.isEmpty else { return }
-        for root in rootNodes {
-            refreshLoadedRecursively(root)
+        var treeChanged = false
+        for root in rootNodes where refreshLoadedRecursively(root) {
+            treeChanged = true
         }
-        fileTreeRevision += 1
+        if treeChanged { fileTreeRevision += 1 }
     }
 
-    private func refreshLoadedRecursively(_ node: FileTreeNode) {
-        guard node.isDirectory, node.children != nil else { return }
+    /// Re-enumerates `node` and reports whether its direct children actually changed.
+    private func reloadChildren(of node: FileTreeNode) -> (children: [FileTreeNode], changed: Bool) {
+        let previous = node.children ?? []
         let updated = node.loadChildren(showHidden: showHiddenFiles)
-        for child in updated where child.isDirectory && child.children != nil {
-            refreshLoadedRecursively(child)
-        }
+        return (updated, !previous.elementsEqual(updated, by: ===))
     }
 
-    private func refreshMatchingNodes(node: FileTreeNode, changedPaths: Set<String>) {
-        guard node.isDirectory, node.children != nil else { return }
+    private func refreshLoadedRecursively(_ node: FileTreeNode) -> Bool {
+        guard node.isDirectory, node.children != nil else { return false }
+        var (updated, changed) = reloadChildren(of: node)
+        for child in updated where child.isDirectory && child.children != nil {
+            if refreshLoadedRecursively(child) { changed = true }
+        }
+        return changed
+    }
+
+    private func refreshMatchingNodes(node: FileTreeNode, changedPaths: Set<String>) -> Bool {
+        guard node.isDirectory, node.children != nil else { return false }
         let nodePath = node.url.path
         let shouldReload = changedPaths.contains(nodePath) ||
             changedPaths.contains { $0.hasPrefix(nodePath + "/") || nodePath.hasPrefix($0 + "/") }
-        if shouldReload {
-            let updated = node.loadChildren(showHidden: showHiddenFiles)
-            for child in updated where child.isDirectory && child.children != nil {
-                refreshMatchingNodes(node: child, changedPaths: changedPaths)
-            }
+        guard shouldReload else { return false }
+        var (updated, changed) = reloadChildren(of: node)
+        for child in updated where child.isDirectory && child.children != nil {
+            if refreshMatchingNodes(node: child, changedPaths: changedPaths) { changed = true }
         }
+        return changed
     }
 
     // MARK: - Background Git Status
 
+    /// Runs at most one `git status` pass at a time; requests arriving mid-pass coalesce into one rerun.
     func refreshGitStatus() {
-        let roots = allWorkspaceFolders.map(\.path)
-        guard !roots.isEmpty else {
-            gitStatuses = [:]
+        guard gitRefreshTask == nil else {
+            gitRefreshPending = true
             return
         }
-        gitRefreshTask?.cancel()
         gitRefreshTask = Task {
-            var merged: [String: GitFileStatus] = [:]
-            for rootPath in roots {
-                if Task.isCancelled { return }
-                let partial = await Self.fetchGitStatusesOffMainActor(rootPath: rootPath)
-                for (k, v) in partial { merged[k] = v }
-            }
-            guard !Task.isCancelled else { return }
-            self.gitStatuses = merged
-            self.fileTreeRevision += 1
+            repeat {
+                try? await Task.sleep(for: .milliseconds(200))
+                gitRefreshPending = false
+                var merged: [String: GitFileStatus] = [:]
+                for rootPath in allWorkspaceFolders.map(\.path) {
+                    let partial = await Self.fetchGitStatusesOffMainActor(rootPath: rootPath)
+                    merged.merge(partial) { _, new in new }
+                }
+                if merged != gitStatuses {
+                    gitStatuses = merged
+                    fileTreeRevision += 1
+                }
+            } while gitRefreshPending
+            gitRefreshTask = nil
         }
     }
 
     nonisolated private static func fetchGitStatusesOffMainActor(rootPath: String) async -> [String: GitFileStatus] {
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global(qos: .utility).async {
-                let proc = Process()
-                proc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-                proc.arguments = ["-C", rootPath, "status", "--porcelain=v1", "-uall"]
-                let pipe = Pipe()
-                proc.standardOutput = pipe
-                proc.standardError = FileHandle.nullDevice
-                do {
-                    try proc.run()
-                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                    proc.waitUntilExit()
-                    guard proc.terminationStatus == 0,
-                          let output = String(data: data, encoding: .utf8) else {
-                        continuation.resume(returning: [:])
-                        return
-                    }
-                    var result: [String: GitFileStatus] = [:]
-                    let rootURL = URL(fileURLWithPath: rootPath, isDirectory: true).standardizedFileURL
-                    for line in output.split(separator: "\n", omittingEmptySubsequences: true) {
-                        guard line.count >= 4 else { continue }
-                        let code = String(line.prefix(2))
-                        var rel = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
-                        if let arrowRange = rel.range(of: " -> ") {
-                            rel = String(rel[arrowRange.upperBound...])
-                        }
-                        if rel.hasPrefix("\"") && rel.hasSuffix("\"") && rel.count >= 2 {
-                            rel = String(rel.dropFirst().dropLast())
-                        }
-                        let fullPath = rootURL.appendingPathComponent(rel).standardizedFileURL.path
-                        let status: GitFileStatus
-                        if code == "??" {
-                            status = .untracked
-                        } else if code.contains("D") {
-                            status = .deleted
-                        } else if code.contains("R") {
-                            status = .renamed
-                        } else if code.contains("A") {
-                            status = .added
-                        } else {
-                            status = .modified
-                        }
-                        result[fullPath] = status
-                    }
-                    continuation.resume(returning: result)
-                } catch {
-                    continuation.resume(returning: [:])
-                }
+        await CodingWorkspaceEngine.runOffCooperativePool {
+            let res = CodingWorkspaceEngine.runBoundedProcess(
+                executable: "/usr/bin/git",
+                // Without `--no-optional-locks`, `git status` touches `.git/index.lock`, which wakes our
+                // own FSEvents watcher and re-triggers this call forever.
+                arguments: ["--no-optional-locks", "-C", rootPath, "status", "--porcelain=v1", "-uall"],
+                timeoutSeconds: 8.0,
+                maxBytes: 2 * 1024 * 1024
+            )
+            guard res.exitCode == 0 && !res.timedOut else {
+                return [:]
             }
+            var result: [String: GitFileStatus] = [:]
+            let rootURL = URL(fileURLWithPath: rootPath, isDirectory: true).standardizedFileURL
+            for line in res.output.split(separator: "\n", omittingEmptySubsequences: true) {
+                guard line.count >= 4 else { continue }
+                let code = String(line.prefix(2))
+                var rel = String(line.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+                if let arrowRange = rel.range(of: " -> ") {
+                    rel = String(rel[arrowRange.upperBound...])
+                }
+                if rel.hasPrefix("\"") && rel.hasSuffix("\"") && rel.count >= 2 {
+                    rel = String(rel.dropFirst().dropLast())
+                }
+                let fullPath = rootURL.appendingPathComponent(rel).standardizedFileURL.path
+                let status: GitFileStatus
+                if code == "??" {
+                    status = .untracked
+                } else if code.contains("D") {
+                    status = .deleted
+                } else if code.contains("R") {
+                    status = .renamed
+                } else if code.contains("A") {
+                    status = .added
+                } else {
+                    status = .modified
+                }
+                result[fullPath] = status
+            }
+            return result
         }
     }
 
