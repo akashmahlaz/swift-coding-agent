@@ -1,10 +1,24 @@
 # Silicon — Native AI Coding Agent for macOS
 
+[![macOS build](https://github.com/akashmahlaz/swift-coding-agent/actions/workflows/tests.yml/badge.svg)](https://github.com/akashmahlaz/swift-coding-agent/actions/workflows/tests.yml)
+[![GitHub license](https://img.shields.io/github/license/akashmahlaz/swift-coding-agent)](LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/akashmahlaz/swift-coding-agent?style=social)](https://github.com/akashmahlaz/swift-coding-agent/stargazers)
+
 Silicon is an open-source, native macOS coding agent and workspace editor built with Swift and SwiftUI. Work with your code, terminal, and AI models in one app—with multi-provider support, on-device model support where available, and tools for safer code edits.
 
-![Silicon provider settings, with model providers available to connect](docs/screenshots/provider-settings.png)
+<p align="center">
+  <img src="docs/screenshots/workspace-agent.png" alt="Silicon workspace with project files and an active coding-agent conversation" width="49%">
+  <img src="docs/screenshots/provider-settings.png" alt="Silicon provider settings with model providers available to connect" width="49%">
+</p>
 
-*Browse and connect model providers from Silicon’s native settings.*
+<p align="center"><em>Explore a code workspace with the agent, then connect model providers in native settings.</em></p>
+
+<p align="center">
+  <a href="#try-it">Quick start</a> ·
+  <a href="#highlights">Features</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="#architecture-details">Architecture</a>
+</p>
 
 > Part of the [AgenticOS ecosystem](https://github.com/akashmahlaz/AgenticOS), maintained as a separate, standalone coding-agent project.
 
