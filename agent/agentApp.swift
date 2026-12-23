@@ -20,6 +20,7 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
         NativeTerminalSession.stopAllActiveSessions()
         SerializedLSPActor.terminateAllTrackedProcesses()
         NativeMCPConnection.terminateAllTrackedProcesses()
+        EditCheckpointStore.removeSpilledSnapshots()
     }
 }
 

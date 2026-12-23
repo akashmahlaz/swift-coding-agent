@@ -117,8 +117,8 @@ struct GlassTerminalDrawerView: View {
     private let minHeight: CGFloat = 150
 
     // Crisp VS Code Dark+ integrated terminal palette
-    private let headerBG = Color(nsColor: NSColor(srgbRed: 0.133, green: 0.133, blue: 0.141, alpha: 1.0))
-    private let bodyBG = Color(nsColor: NSColor(srgbRed: 0.102, green: 0.102, blue: 0.110, alpha: 1.0))
+    private let headerBG = Color(nsColor: Theme.nsTerminalHeader)
+    private let bodyBG = Color(nsColor: Theme.nsTerminal)
     private let borderHairline = Color.white.opacity(0.09)
 
     private var activeSession: NativeTerminalSession {
@@ -478,7 +478,7 @@ private struct NativeTerminalGridView: NSViewRepresentable {
 // MARK: - High-Performance CoreText / CoreGraphics 2D Cell-Grid NSView
 
 private final class TerminalGridNSView: NSView {
-    static let defaultBGColor = NSColor(srgbRed: 0.102, green: 0.102, blue: 0.110, alpha: 1.0)
+    static let defaultBGColor = Theme.nsTerminal
     static let defaultFGColor = NSColor(calibratedWhite: 0.93, alpha: 1.0)
     static let selectionColor = NSColor(srgbRed: 0.15, green: 0.31, blue: 0.47, alpha: 0.78)
     static let cursorColor = NSColor(calibratedWhite: 0.92, alpha: 0.85)

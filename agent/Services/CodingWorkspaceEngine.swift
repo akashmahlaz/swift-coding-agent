@@ -290,33 +290,73 @@ nonisolated enum EditCheckpointStore {
     private static let maxCheckpointsPerWorkspace = 100
     private static let maxCompletedTurns = 25
     private static let maxBatchCheckpoints = 16
-    /// Hard RAM budget for in-memory pre-edit snapshots (disk backups remain intact for larger files).
-    private static let maxInMemoryFileBytes = 2 * 1024 * 1024
-    private static let maxInMemoryTotalBytes = 16 * 1024 * 1024
+
+    /// Pre-edit state of one file. "Did not exist" is its own case, so a snapshot that cannot be
+    /// read back can never be mistaken for a created file and deleted on undo.
+    private enum Snapshot: Sendable {
+        case absent
+        case memory(Data)
+        case disk(SpilledSnapshot)
+
+        /// Larger originals live in a temp file so undo history costs almost no RAM.
+        private static let maxInMemoryBytes = 16 * 1024
+
+        init(_ data: Data?) {
+            guard let data else { self = .absent; return }
+            if data.count > Self.maxInMemoryBytes, let spilled = SpilledSnapshot(data) {
+                self = .disk(spilled)
+            } else {
+                self = .memory(data)
+            }
+        }
+
+        /// `nil` when the file did not exist, or when its temp file is gone (check `existed`).
+        var data: Data? {
+            switch self {
+            case .absent: nil
+            case .memory(let data): data
+            case .disk(let spilled): try? Data(contentsOf: spilled.url)
+            }
+        }
+
+        var existed: Bool {
+            if case .absent = self { return false }
+            return true
+        }
+    }
+
+    /// Owns one temp file and deletes it when the last checkpoint referring to it goes away.
+    private final class SpilledSnapshot: Sendable {
+        static let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("akash.silicon/snapshots-\(getpid())", isDirectory: true)
+
+        let url: URL
+
+        init?(_ data: Data) {
+            let dir = Self.directory
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            url = dir.appendingPathComponent(UUID().uuidString)
+            guard (try? data.write(to: url, options: .atomic)) != nil else { return nil }
+        }
+
+        deinit { try? FileManager.default.removeItem(at: url) }
+    }
 
     private struct TurnCheckpointState: Sendable {
         var activeTurnID: UUID? = nil
-        var activeTurnFiles: [String: Data?] = [:]
+        var activeTurnFiles: [String: Snapshot] = [:]
         var activeTurnOrder: [String] = []
-        var completedTurns: [UUID: [(path: String, originalData: Data?)]] = [:]
+        var completedTurns: [UUID: [(path: String, original: Snapshot)]] = [:]
         var completedTurnOrder: [UUID] = []
     }
 
-    private static func entryByteCount(_ entries: [(path: String, originalData: Data?)]) -> Int {
-        entries.reduce(0) { $0 + ($1.originalData?.count ?? 0) }
-    }
-
-    private static func batchByteCount(_ entries: [(url: URL, originalData: Data?)]) -> Int {
-        entries.reduce(0) { $0 + ($1.originalData?.count ?? 0) }
-    }
-
-    private static func capDataForMemory(_ data: Data?) -> Data? {
-        guard let data, data.count <= maxInMemoryFileBytes else { return nil }
-        return data
+    /// Removes this process's spilled snapshots; undo history does not outlive the app.
+    static func removeSpilledSnapshots() {
+        try? FileManager.default.removeItem(at: SpilledSnapshot.directory)
     }
 
     private static let latestBackupLock = OSAllocatedUnfairLock<[String: URL]>(initialState: [:])
-    private static let batchBackupLock = OSAllocatedUnfairLock<[[(url: URL, originalData: Data?)]]>(initialState: [])
+    private static let batchBackupLock = OSAllocatedUnfairLock<[[(url: URL, original: Snapshot)]]>(initialState: [])
     private static let turnStateLock = OSAllocatedUnfairLock<TurnCheckpointState>(initialState: TurnCheckpointState())
 
     // MARK: - Per-Turn Checkpoint Lifecycle (1-Click Turn Rewind & Inline Diff)
@@ -333,11 +373,13 @@ nonisolated enum EditCheckpointStore {
     /// Subsequent edits to the same file within the same turn preserve the original pre-turn snapshot.
     static func recordTurnFileTouch(url: URL, originalData: Data?) {
         let canonical = url.standardizedFileURL.path
-        let bounded = capDataForMemory(originalData)
+        let needsSnapshot = turnStateLock.withLock { $0.activeTurnID != nil && $0.activeTurnFiles[canonical] == nil }
+        guard needsSnapshot else { return }
+        let snapshot = Snapshot(originalData)
         turnStateLock.withLock { state in
             guard state.activeTurnID != nil else { return }
             if state.activeTurnFiles.index(forKey: canonical) == nil {
-                state.activeTurnFiles[canonical] = bounded
+                state.activeTurnFiles[canonical] = snapshot
                 state.activeTurnOrder.append(canonical)
             }
         }
@@ -349,8 +391,8 @@ nonisolated enum EditCheckpointStore {
         turnStateLock.withLock { state in
             guard state.activeTurnID == id else { return [] }
             let orderedPaths = state.activeTurnOrder
-            let entries: [(path: String, originalData: Data?)] = orderedPaths.map { path in
-                (path: path, originalData: state.activeTurnFiles[path] ?? nil)
+            let entries = orderedPaths.compactMap { path in
+                state.activeTurnFiles[path].map { (path: path, original: $0) }
             }
             if !entries.isEmpty {
                 state.completedTurns[id] = entries
@@ -362,14 +404,6 @@ nonisolated enum EditCheckpointStore {
                         state.completedTurns.removeValue(forKey: staleID)
                     }
                     state.completedTurnOrder.removeFirst(overflow)
-                }
-                // Enforce global RAM budget across all retained turn snapshots.
-                var totalBytes = state.completedTurns.values.reduce(0) { $0 + entryByteCount($1) }
-                while totalBytes > maxInMemoryTotalBytes && !state.completedTurnOrder.isEmpty {
-                    let oldest = state.completedTurnOrder.removeFirst()
-                    if let removed = state.completedTurns.removeValue(forKey: oldest) {
-                        totalBytes -= entryByteCount(removed)
-                    }
                 }
             }
             state.activeTurnID = nil
@@ -390,15 +424,13 @@ nonisolated enum EditCheckpointStore {
     static func diffTurnFile(turnID: UUID?, path: String) -> CheckpointDiffSnapshot? {
         let url = WorkspaceContextBridge.shared.resolveURL(for: path)
         if let turnID {
-            let matchedEntry: (found: Bool, originalData: Data?) = turnStateLock.withLock { state in
-                guard let entries = state.completedTurns[turnID],
-                      let entry = entries.first(where: { $0.path == url.path || $0.path == path }) else {
-                    return (false, nil)
-                }
-                return (true, entry.originalData)
+            let original = turnStateLock.withLock { state in
+                state.completedTurns[turnID]?.first { $0.path == url.path || $0.path == path }?.original
             }
-            if matchedEntry.found {
-                let origText = matchedEntry.originalData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+            if let original {
+                let origData = original.data
+                if origData == nil && original.existed { return diffAgainstCheckpoint(for: path) }
+                let origText = origData.flatMap { String(data: $0, encoding: .utf8) } ?? ""
                 let currentText = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
                 let diff = HistogramDiffEngine.unifiedDiff(original: origText, updated: currentText, contextLines: 3, maxLines: 400)
                 var added = 0
@@ -421,7 +453,7 @@ nonisolated enum EditCheckpointStore {
 
     /// Atomically reverts every file modified or created during the specified turn back to its pre-turn state.
     static func revertTurn(turnID: UUID) -> String {
-        let entries: [(path: String, originalData: Data?)]? = turnStateLock.withLock { state in
+        let entries: [(path: String, original: Snapshot)]? = turnStateLock.withLock { state in
             state.completedTurnOrder.removeAll { $0 == turnID }
             return state.completedTurns.removeValue(forKey: turnID)
         }
@@ -431,9 +463,10 @@ nonisolated enum EditCheckpointStore {
         let fm = FileManager.default
         var restored = 0
         var removed = 0
+        var failed: [String] = []
         for entry in entries.reversed() {
             let url = URL(fileURLWithPath: entry.path)
-            if let orig = entry.originalData {
+            if let orig = entry.original.data {
                 let parent = url.deletingLastPathComponent()
                 if !fm.fileExists(atPath: parent.path) {
                     try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
@@ -441,7 +474,11 @@ nonisolated enum EditCheckpointStore {
                 if (try? orig.write(to: url, options: .atomic)) != nil {
                     HybridPPRContextOracle.invalidate(path: url.path)
                     restored += 1
+                } else {
+                    failed.append(url.lastPathComponent)
                 }
+            } else if entry.original.existed {
+                failed.append(url.lastPathComponent)
             } else {
                 if fm.fileExists(atPath: url.path), (try? fm.removeItem(at: url)) != nil {
                     HybridPPRContextOracle.invalidate(path: url.path)
@@ -450,6 +487,9 @@ nonisolated enum EditCheckpointStore {
             }
         }
         let total = restored + removed
+        if !failed.isEmpty {
+            return "Rewound \(total) file(s). Could not restore, left unchanged: \(failed.joined(separator: ", "))."
+        }
         if removed > 0 && restored > 0 {
             return "Rewound \(total) file(s) (\(restored) restored, \(removed) removed)."
         } else if removed > 0 {
@@ -532,15 +572,11 @@ nonisolated enum EditCheckpointStore {
 
     static func recordBatchCheckpoint(entries: [(url: URL, originalData: Data?)]) {
         guard !entries.isEmpty else { return }
-        let bounded = entries.map { ($0.url, capDataForMemory($0.originalData)) }
+        let snapshots = entries.map { (url: $0.url, original: Snapshot($0.originalData)) }
         batchBackupLock.withLock { stack in
-            stack.append(bounded)
+            stack.append(snapshots)
             if stack.count > maxBatchCheckpoints {
                 stack.removeFirst(stack.count - maxBatchCheckpoints)
-            }
-            var totalBytes = stack.reduce(0) { $0 + batchByteCount($1) }
-            while totalBytes > maxInMemoryTotalBytes && !stack.isEmpty {
-                totalBytes -= batchByteCount(stack.removeFirst())
             }
         }
     }
@@ -812,18 +848,26 @@ nonisolated enum EditCheckpointStore {
         }
         let fm = FileManager.default
         var restored = 0
+        var failed: [String] = []
         for entry in batch.reversed() {
-            if let orig = entry.originalData {
+            if let orig = entry.original.data {
                 if (try? orig.write(to: entry.url, options: .atomic)) != nil {
                     HybridPPRContextOracle.invalidate(path: entry.url.path)
                     restored += 1
+                } else {
+                    failed.append(entry.url.lastPathComponent)
                 }
+            } else if entry.original.existed {
+                failed.append(entry.url.lastPathComponent)
             } else {
                 if (try? fm.removeItem(at: entry.url)) != nil {
                     HybridPPRContextOracle.invalidate(path: entry.url.path)
                     restored += 1
                 }
             }
+        }
+        if !failed.isEmpty {
+            return "Reverted \(restored) file(s). Could not restore, left unchanged: \(failed.joined(separator: ", "))."
         }
         return "Reverted \(restored) file(s) from multi-file checkpoint."
     }
@@ -2050,16 +2094,17 @@ nonisolated final class CodingWorkspaceEngine: Sendable {
                 case .update(let url, let moveTo, let origData, let origText, let updatedText):
                     if saveCheckpoints { EditCheckpointStore.savePreEditBackup(of: url, originalData: origData) }
                     let targetURL = moveTo ?? url
+                    let targetPrev = targetURL == url ? origData : try? Data(contentsOf: targetURL)
                     let parent = targetURL.deletingLastPathComponent()
                     if !fm.fileExists(atPath: parent.path) {
                         try fm.createDirectory(at: parent, withIntermediateDirectories: true)
                     }
                     try Data(updatedText.utf8).write(to: targetURL, options: .atomic)
                     HybridPPRContextOracle.invalidate(path: targetURL.path)
-                    appliedBackups.append((targetURL, targetURL == url ? origData : (try? Data(contentsOf: targetURL))))
+                    appliedBackups.append((targetURL, targetPrev))
                     if let moveTo, moveTo.path != url.path {
                         if saveCheckpoints {
-                            EditCheckpointStore.recordTurnFileTouch(url: moveTo, originalData: nil)
+                            EditCheckpointStore.recordTurnFileTouch(url: moveTo, originalData: targetPrev)
                         }
                         try fm.removeItem(at: url)
                         HybridPPRContextOracle.invalidate(path: url.path)

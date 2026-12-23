@@ -157,10 +157,7 @@ struct ContentView: View {
             .toolbar(removing: .sidebarToggle)
         } detail: {
             ZStack {
-                // Deep Obsidian Dark Mode (#0C0D10) & Clean Porcelain Light Mode (#FFFFFF)
-                (colorScheme == .dark
-                    ? Color(red: 0.047, green: 0.051, blue: 0.063)
-                    : Color(nsColor: .windowBackgroundColor))
+                Theme.canvas
                     .ignoresSafeArea()
 
                 if editorStore.hasOpenEditorTabs {
@@ -344,7 +341,7 @@ struct ContentView: View {
 
             if editorStore.isAgentPanelOpen, let thread = activeThread {
                 Rectangle()
-                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.10))
+                    .fill(Theme.hairline)
                     .frame(width: 1)
                     .overlay {
                         Color.clear
@@ -442,19 +439,14 @@ struct ContentView: View {
         let isTerminalFull = showTerminalHere && terminalStore.isMaximized
 
         ZStack {
-            // Subtle ambient radial glow on the empty hero canvas in Dark Mode
+            // Soft light from above on the empty canvas, matching the lit edges of the surfaces
             if isEmpty && !showTerminalHere && !isSidePanel && colorScheme == .dark {
-                RadialGradient(
-                    colors: [
-                        Color(red: 0.14, green: 0.19, blue: 0.42).opacity(0.32),
-                        Color(red: 0.08, green: 0.11, blue: 0.25).opacity(0.14),
-                        Color.clear
-                    ],
-                    center: UnitPoint(x: 0.5, y: 0.52),
-                    startRadius: 20,
-                    endRadius: 460
+                EllipticalGradient(
+                    colors: [Color(red: 0.72, green: 0.80, blue: 1.0).opacity(0.11), .clear],
+                    center: UnitPoint(x: 0.5, y: -0.08),
+                    endRadiusFraction: 0.72
                 )
-                .ignoresSafeArea()
+                .ignoresSafeArea(edges: .top)
                 .allowsHitTesting(false)
             }
 
@@ -477,13 +469,9 @@ struct ContentView: View {
                     Spacer()
                     LinearGradient(
                         colors: [
-                            Color.clear,
-                            (colorScheme == .dark
-                                ? Color(red: 0.047, green: 0.051, blue: 0.063)
-                                : Color(nsColor: .windowBackgroundColor)).opacity(0.88),
-                            (colorScheme == .dark
-                                ? Color(red: 0.047, green: 0.051, blue: 0.063)
-                                : Color(nsColor: .windowBackgroundColor))
+                            Theme.canvas.opacity(0),
+                            Theme.canvas.opacity(0.88),
+                            Theme.canvas
                         ],
                         startPoint: .top,
                         endPoint: .bottom
@@ -502,7 +490,7 @@ struct ContentView: View {
                     Text(isSidePanel ? "Ask Agent about this workspace" : heroGreeting)
                         .font(isSidePanel ? .system(size: 19, weight: .medium) : heroFont)
                         .tracking(isSidePanel ? -0.3 : heroTracking)
-                        .foregroundStyle(.primary.opacity(0.90))
+                        .foregroundStyle(Theme.ink)
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 20)
                         .padding(.bottom, isSidePanel ? 18 : 26)
@@ -533,6 +521,7 @@ struct ContentView: View {
                 }
 
                 if isEmpty && !showTerminalHere && !isSidePanel {
+                    starterPrompts
                     Spacer(minLength: 0)
                 }
 
@@ -579,6 +568,34 @@ struct ContentView: View {
                 .padding(.trailing, 12)
             }
         }
+    }
+
+    /// One-click starting points on the empty canvas. They fill the composer so the prompt can be edited first.
+    private var starterPrompts: some View {
+        let prompts = [
+            ("Explain this project", "map", "Explain how this project is structured and where the main logic lives."),
+            ("Find a bug", "ladybug", "Look for a likely bug in this project. Show me the cause before you change anything."),
+            ("Review my changes", "arrow.triangle.branch", "Review my uncommitted git changes and point out real problems.")
+        ]
+        return HStack(spacing: 8) {
+            ForEach(prompts, id: \.0) { title, symbol, prompt in
+                Button {
+                    draftText = prompt
+                } label: {
+                    Label(title, systemImage: symbol)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Theme.inkSoft)
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .litCard(cornerRadius: 10)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.top, 16)
+        .opacity(draftText.isEmpty && draftAttachments.isEmpty ? 1 : 0)
+        .allowsHitTesting(draftText.isEmpty && draftAttachments.isEmpty)
     }
 
     private var activeThread: AgentThread? {

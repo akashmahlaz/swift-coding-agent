@@ -18,14 +18,12 @@ struct WorkspaceEditorPaneView: View {
 
     private var surfaceBackground: Color {
         colorScheme == .dark
-            ? Color(red: 0.047, green: 0.051, blue: 0.063)
+            ? Theme.canvas
             : Color(nsColor: .textBackgroundColor)
     }
 
     private var chromeBackground: Color {
-        colorScheme == .dark
-            ? Color(red: 0.066, green: 0.071, blue: 0.086)
-            : Color.primary.opacity(0.03)
+        Theme.chrome
     }
 
     var body: some View {
@@ -179,7 +177,7 @@ struct WorkspaceEditorPaneView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(
                     isActive
-                        ? (colorScheme == .dark ? Color(red: 0.114, green: 0.122, blue: 0.148) : Color(nsColor: .textBackgroundColor))
+                        ? (colorScheme == .dark ? Theme.raised : Color(nsColor: .textBackgroundColor))
                         : (isHovered ? Color.primary.opacity(colorScheme == .dark ? 0.05 : 0.04) : Color.clear)
                 )
         )
@@ -456,7 +454,7 @@ struct QuickOpenPaletteView: View {
         .frame(width: 520)
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(colorScheme == .dark ? Color(red: 0.086, green: 0.092, blue: 0.112) : Color(nsColor: .windowBackgroundColor))
+                .fill(Theme.popover)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)

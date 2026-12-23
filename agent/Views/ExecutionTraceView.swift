@@ -332,9 +332,7 @@ struct ThinkingRunView: View {
 
     private func reasoningRailRow(text: String, isStreamingSegment: Bool) -> some View {
         let shouldBoundLiveStream = isStreamingSegment && text.count > 520
-        let reasoningInk = colorScheme == .dark
-            ? Color(red: 0.68, green: 0.71, blue: 0.77)
-            : Color.secondary
+        let reasoningInk = Theme.inkSoft
 
         return HStack(alignment: .top, spacing: columnSpacing) {
             ZStack {

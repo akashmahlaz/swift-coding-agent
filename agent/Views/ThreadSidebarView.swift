@@ -65,7 +65,7 @@ struct ThreadSidebarView: View {
                 chatsListContent
             }
         }
-        .background(colorScheme == .dark ? Color(red: 0.078, green: 0.082, blue: 0.098) : Color.clear)
+        .background { Theme.sidebar.ignoresSafeArea() }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             sidebarAccountFooter
         }
@@ -161,7 +161,7 @@ struct ThreadSidebarView: View {
                         HStack(spacing: 5) {
                             Image(systemName: editorStore.isMultiRoot ? "folder.fill.badge.plus" : "folder.fill")
                                 .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(Color(red: 0.44, green: 0.64, blue: 0.96))
+                                .foregroundStyle(Theme.folder)
                             Text(
                                 editorStore.isMultiRoot
                                     ? "WORKSPACE (\(editorStore.allWorkspaceFolders.count))"
@@ -319,14 +319,16 @@ struct ThreadSidebarView: View {
 
             List(selection: $selectedThread) {
                 if !pinnedThreads.isEmpty {
-                    Section("Pinned") {
+                    Section {
                         ForEach(pinnedThreads) { thread in
                             sidebarRow(for: thread)
                         }
+                    } header: {
+                        Text("Pinned").foregroundStyle(Theme.inkSoft)
                     }
                 }
 
-                Section(pinnedThreads.isEmpty ? "Conversations" : "Recent") {
+                Section {
                     if recentThreads.isEmpty && pinnedThreads.isEmpty {
                         ContentUnavailableView {
                             Label("No Conversations", systemImage: "bubble.left.and.text.bubble.right")
@@ -342,6 +344,8 @@ struct ThreadSidebarView: View {
                             sidebarRow(for: thread)
                         }
                     }
+                } header: {
+                    Text(pinnedThreads.isEmpty ? "Conversations" : "Recent").foregroundStyle(Theme.inkSoft)
                 }
             }
             .listStyle(.sidebar)

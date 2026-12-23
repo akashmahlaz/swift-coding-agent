@@ -372,8 +372,8 @@ fileprivate struct CodeSyntaxPalette {
     let attribute: NSColor
 
     static let obsidianDark = CodeSyntaxPalette(
-        background: NSColor(red: 0.047, green: 0.051, blue: 0.063, alpha: 1.0),
-        gutterBackground: NSColor(red: 0.047, green: 0.051, blue: 0.063, alpha: 1.0),
+        background: Theme.nsCanvas,
+        gutterBackground: Theme.nsCanvas,
         gutterSeparator: NSColor.white.withAlphaComponent(0.06),
         gutterText: NSColor(red: 0.42, green: 0.45, blue: 0.52, alpha: 1.0),
         gutterActiveText: NSColor(red: 0.84, green: 0.86, blue: 0.90, alpha: 1.0),
@@ -408,7 +408,7 @@ fileprivate struct CodeSyntaxPalette {
 
 // MARK: - Fast Regex Syntax Highlighter
 
-fileprivate enum NativeCodeHighlighter {
+enum NativeCodeHighlighter {
     private static let numberRegex = try! NSRegularExpression(pattern: #"\b(0x[0-9a-fA-F_]+|\d[\d_]*(\.\d[\d_]*)?)\b"#)
     private static let stringRegex = try! NSRegularExpression(pattern: #""([^"\\]|\\.)*"|'([^'\\]|\\.)*'"#)
     private static let slashCommentRegex = try! NSRegularExpression(pattern: #"//[^\n]*|/\*[\s\S]*?\*/"#)
@@ -436,7 +436,7 @@ fileprivate enum NativeCodeHighlighter {
         pattern: #"\b(package|import|func|type|struct|interface|var|const|if|else|switch|case|default|for|range|return|go|defer|chan|select|map|nil|true|false)\b"#
     )
 
-    static func highlight(
+    fileprivate static func highlight(
         textStorage: NSTextStorage,
         in range: NSRange,
         language: CodeLanguage,
@@ -477,6 +477,23 @@ fileprivate enum NativeCodeHighlighter {
         }
 
         textStorage.endEditing()
+    }
+
+    /// Colored code for chat messages. Blocks over `maxBytes` stay plain.
+    static func attributed(_ code: String, language: CodeLanguage, isDark: Bool, maxBytes: Int) -> AttributedString {
+        guard language != .plainText, code.utf8.count <= maxBytes else { return AttributedString(code) }
+        let storage = NSTextStorage(string: code)
+        let palette: CodeSyntaxPalette = isDark ? .obsidianDark : .porcelainLight
+        let range = NSRange(location: 0, length: storage.length)
+        highlight(textStorage: storage, in: range, language: language, palette: palette)
+
+        var result = AttributedString()
+        storage.enumerateAttribute(.foregroundColor, in: range) { value, run, _ in
+            var piece = AttributedString(storage.mutableString.substring(with: run))
+            if let color = value as? NSColor, color != palette.plain { piece.foregroundColor = Color(nsColor: color) }
+            result.append(piece)
+        }
+        return result
     }
 
     private static func keywordRegex(for language: CodeLanguage) -> NSRegularExpression? {

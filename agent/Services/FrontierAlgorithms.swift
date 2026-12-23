@@ -25,7 +25,7 @@ nonisolated enum HybridPPRContextOracle {
     private static let thetaCoChange: Double = 1.4
     private static let maxIterations: Int = 25
     private static let convergenceEpsilon: Double = 1e-6
-    private static let maxIndexedFiles: Int = 600
+    private static let maxIndexedFiles: Int = 8_000
     private static let maxFileBytes: Int = 512_000
     private static let maxCachedWorkspaces: Int = 2
     private static let maxDirtyPathsPerWorkspace: Int = 500
@@ -42,10 +42,30 @@ nonisolated enum HybridPPRContextOracle {
         "c", "h", "cc", "cpp", "hpp", "m", "mm", "java", "kt", "kts", "rb", "metal", "sql"
     ]
 
-    private static let defRegex: NSRegularExpression? = try? NSRegularExpression(
-        pattern: #"(?:^|\n)\s*(?:(?:public|private|fileprivate|internal|open|final|nonisolated|static|class|override|mutating|async|export|default|pub|suspend|data|sealed|abstract)\s+)*(?:struct|class|actor|enum|protocol|func|def|interface|type|function|fn|trait|fun|object)\s+([A-Za-z_][A-Za-z0-9_]{2,})"#,
-        options: []
-    )
+    /// Words that may precede a declaration keyword, and the declaration keywords themselves.
+    private static let declModifiers: Set<UInt32> = hashes([
+        "public", "private", "fileprivate", "internal", "open", "final", "nonisolated", "static", "class",
+        "override", "mutating", "async", "export", "default", "pub", "suspend", "data", "sealed", "abstract"
+    ])
+    private static let declKeywords: Set<UInt32> = hashes([
+        "struct", "class", "actor", "enum", "protocol", "func", "def", "interface", "type",
+        "function", "fn", "trait", "fun", "object"
+    ])
+
+    private static func hashes(_ words: Set<String>) -> Set<UInt32> { Set(words.map(tokenHash)) }
+
+    /// Tokens are stored as 32-bit hashes, not strings: about 10x less memory per indexed file.
+    private static func tokenHash(_ token: String) -> UInt32 {
+        var h = TokenHasher()
+        for byte in token.utf8 { h.add(byte) }
+        return h.value
+    }
+
+    private struct TokenHasher {
+        private var state: UInt64 = 14695981039346656037
+        @inline(__always) mutating func add(_ byte: UInt8) { state = (state ^ UInt64(byte)) &* 1099511628211 }
+        @inline(__always) var value: UInt32 { UInt32(truncatingIfNeeded: state ^ (state >> 32)) }
+    }
 
     private static let stopIdentifiers: Set<String> = [
         "init", "body", "view", "main", "test", "data", "item", "node", "type", "value",
@@ -56,6 +76,7 @@ nonisolated enum HybridPPRContextOracle {
         "Array", "Dictionary", "Set", "Optional", "Sendable", "Codable", "Hashable", "Equatable",
         "Identifiable", "Observable", "View", "Task", "Actor", "MainActor", "NSObject"
     ]
+    private static let stopHashes = hashes(stopIdentifiers)
 
     struct RankedFile: Sendable {
         let relativePath: String
@@ -73,9 +94,21 @@ nonisolated enum HybridPPRContextOracle {
         let url: URL
         let lowerFileName: String
         let definedSymbols: [String]
-        let mentionedIdents: Set<String>
-        let tokenCounts: [String: Int]
+        /// Sorted, unique hashes of identifiers mentioned in the file (case-sensitive).
+        let mentionedIdents: [UInt32]
+        /// Sorted, unique hashes of lowercased tokens, with their counts at the same index.
+        let tokens: [UInt32]
+        let counts: [UInt16]
         let docLen: Int
+
+        func count(of token: UInt32) -> Int {
+            var lo = 0, hi = tokens.count
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if tokens[mid] < token { lo = mid + 1 } else { hi = mid }
+            }
+            return lo < tokens.count && tokens[lo] == token ? Int(counts[lo]) : 0
+        }
     }
 
     private struct WorkspaceGraphCache: Sendable {
@@ -83,12 +116,16 @@ nonisolated enum HybridPPRContextOracle {
         var filesByRel: [String: CachedFileRecord]
         var orderedRels: [String]
         var pathToIdx: [String: Int]
-        var df: [String: Int]
+        var df: [UInt32: Int32]
         var totalTokens: Int
         var coGraph: [String: [String: Int]]
-        var transitions: [[(dst: Int, prob: Double)]]
+        // Transition matrix in compressed sparse row form: edges of `src` are `rowStart[src]..<rowStart[src + 1]`.
+        var rowStart: [Int32]
+        var edgeDst: [Int32]
+        var edgeProb: [Float]
         var danglingNodes: [Int]
-        var refEdgeReasons: [[Int: String]]
+        /// Up to two symbols per file that other files refer to.
+        var refReasons: [[String]]
         var totalEdgeCount: Int
         var coChangeEdgeCount: Int
         var dirtyPaths: Set<String> = []
@@ -196,13 +233,14 @@ nonisolated enum HybridPPRContextOracle {
         var maxBM25 = 0.0
         if !queryTokens.isEmpty {
             // Precompute q-log RSJ-odds IDF once per query token (O(|Q|) instead of O(N*|Q|))
-            var queryIDF: [(token: String, idf: Double)] = []
+            var queryIDF: [(token: String, hash: UInt32, idf: Double)] = []
             queryIDF.reserveCapacity(queryTokens.count)
             for qt in queryTokens {
-                let nt = Double(graph.df[qt] ?? 1)
+                let hash = tokenHash(qt)
+                let nt = Double(graph.df[hash] ?? 1)
                 let odds = max(1.0001, (nDouble - nt + 0.5) / (nt + 0.5) + 1.0)
                 let idf = (pow(odds, 1.0 - q) - 1.0) / (1.0 - q)
-                queryIDF.append((qt, idf))
+                queryIDF.append((qt, hash, idf))
             }
 
             for idx in 0..<n {
@@ -211,8 +249,9 @@ nonisolated enum HybridPPRContextOracle {
                 let dl = Double(rec.docLen)
                 let normFactor = k1 * (1.0 - b + b * (dl / avgdl))
                 var score = 0.0
-                for (qt, idf) in queryIDF {
-                    if let tf = rec.tokenCounts[qt], tf > 0 {
+                for (qt, hash, idf) in queryIDF {
+                    let tf = rec.count(of: hash)
+                    if tf > 0 {
                         score += idf * (Double(tf) * (k1 + 1.0)) / (Double(tf) + normFactor)
                     }
                     if qt.count >= 3 && rec.lowerFileName.contains(qt) {
@@ -277,8 +316,8 @@ nonisolated enum HybridPPRContextOracle {
             for src in 0..<n {
                 let mass = dampingAlpha * r[src]
                 guard mass > 0 else { continue }
-                for edge in graph.transitions[src] {
-                    rNext[edge.dst] += mass * edge.prob
+                for e in Int(graph.rowStart[src])..<Int(graph.rowStart[src + 1]) {
+                    rNext[Int(graph.edgeDst[e])] += mass * Double(graph.edgeProb[e])
                 }
             }
 
@@ -294,6 +333,12 @@ nonisolated enum HybridPPRContextOracle {
             }
         }
 
+        // Graph rank alone favors hub files that everything refers to. Blending in the direct text
+        // match puts the file that is about the query first; the graph still pulls in its neighbors.
+        if maxBM25 > 0, let maxRank = r.max(), maxRank > 0 {
+            for i in 0..<n { r[i] = 0.5 * r[i] / maxRank + 0.5 * bm25Scores[i] / maxBM25 }
+        }
+
         // 4. Rank top-K files with transparent signal provenance
         let cappedK = max(1, min(topK, min(20, n)))
         let rankedIndices = (0..<n).sorted { a, b in
@@ -306,8 +351,8 @@ nonisolated enum HybridPPRContextOracle {
 
         var lines: [String] = [
             String(
-                format: "Hybrid PPR Context Oracle [%@] (%d files, %d graph edges, %d co-change edges · converged in %d iters, L1=%.2e, %d ms):",
-                cacheMode, n, graph.totalEdgeCount, graph.coChangeEdgeCount / 2, iterationsRun, finalResidual, elapsedMs
+                format: "Hybrid PPR Context Oracle [%@] (%d%@ files, %d graph edges, %d co-change edges · converged in %d iters, L1=%.2e, %d ms):",
+                cacheMode, n, n >= maxIndexedFiles ? "+ (index limit reached)" : "", graph.totalEdgeCount, graph.coChangeEdgeCount / 2, iterationsRun, finalResidual, elapsedMs
             )
         ]
 
@@ -322,12 +367,11 @@ nonisolated enum HybridPPRContextOracle {
             if let coNeighbors = graph.coGraph[rel], !coNeighbors.isEmpty {
                 tags.append("co-change:\(coNeighbors.count)")
             }
-            if !graph.refEdgeReasons[idx].isEmpty {
-                let uniqueReasons = Array(Set(graph.refEdgeReasons[idx].values)).sorted().prefix(2).joined(separator: ",")
-                tags.append(uniqueReasons)
+            if !graph.refReasons[idx].isEmpty {
+                tags.append(graph.refReasons[idx].map { "symbol:\($0)" }.joined(separator: ","))
             }
             let tagStr = tags.isEmpty ? "" : "  [\(tags.joined(separator: " · "))]"
-            lines.append(String(format: "  %d. %@  (ppr=%.4f)%@", rank + 1, rel, r[idx], tagStr))
+            lines.append(String(format: "  %d. %@  (score=%.3f)%@", rank + 1, rel, r[idx], tagStr))
         }
 
         if includeSkeletons {
@@ -384,7 +428,7 @@ nonisolated enum HybridPPRContextOracle {
                 // Subtract old file's contribution to df / totalTokens if present
                 if let oldRec = cached.filesByRel.removeValue(forKey: rel) {
                     cached.totalTokens = max(0, cached.totalTokens - oldRec.docLen)
-                    for t in oldRec.tokenCounts.keys {
+                    for t in oldRec.tokens {
                         if let c = cached.df[t] {
                             if c <= 1 { cached.df.removeValue(forKey: t) }
                             else { cached.df[t] = c - 1 }
@@ -401,7 +445,7 @@ nonisolated enum HybridPPRContextOracle {
                    let newRec = parseFileRecord(rel: rel, url: fileURL) {
                     cached.filesByRel[rel] = newRec
                     cached.totalTokens += newRec.docLen
-                    for t in newRec.tokenCounts.keys {
+                    for t in newRec.tokens {
                         cached.df[t, default: 0] += 1
                     }
                     patchedCount += 1
@@ -413,7 +457,7 @@ nonisolated enum HybridPPRContextOracle {
                 cached.gitDirty = false
             }
 
-            if patchedCount > 0 || cached.transitions.count != cached.filesByRel.count {
+            if patchedCount > 0 || cached.rowStart.count != cached.filesByRel.count + 1 {
                 rebuildTransitions(in: &cached)
             }
             cached.lastUsed = Date()
@@ -427,39 +471,28 @@ nonisolated enum HybridPPRContextOracle {
         if files.count <= 8 {
             parsedRecords = files.compactMap { parseFileRecord(rel: $0.rel, url: $0.url) }
         } else {
-            let workerCount = min(max(2, ProcessInfo.processInfo.activeProcessorCount), files.count)
-            let chunkSize = (files.count + workerCount - 1) / workerCount
+            // Small batches keep every core busy even when a few files are much larger than the rest.
+            let batchSize = 16
             let collected = OSAllocatedUnfairLock<[CachedFileRecord]>(initialState: [])
-            collected.withLock { $0.reserveCapacity(files.count) }
-            DispatchQueue.concurrentPerform(iterations: workerCount) { worker in
-                let start = worker * chunkSize
-                let end = min(start + chunkSize, files.count)
-                guard start < end else { return }
-                var local: [CachedFileRecord] = []
-                local.reserveCapacity(end - start)
-                for idx in start..<end {
-                    let f = files[idx]
-                    if let rec = parseFileRecord(rel: f.rel, url: f.url) {
-                        local.append(rec)
-                    }
+            DispatchQueue.concurrentPerform(iterations: (files.count + batchSize - 1) / batchSize) { batch in
+                let start = batch * batchSize
+                let local = files[start..<min(start + batchSize, files.count)].compactMap { file in
+                    autoreleasepool { parseFileRecord(rel: file.rel, url: file.url) }
                 }
-                if !local.isEmpty {
-                    let batch = local
-                    collected.withLock { $0.append(contentsOf: batch) }
-                }
+                collected.withLock { $0.append(contentsOf: local) }
             }
             parsedRecords = collected.withLock { $0 }
         }
 
         var filesByRel: [String: CachedFileRecord] = [:]
         filesByRel.reserveCapacity(parsedRecords.count)
-        var df: [String: Int] = [:]
+        var df: [UInt32: Int32] = [:]
         var totalTokens = 0
 
         for rec in parsedRecords {
             filesByRel[rec.rel] = rec
             totalTokens += rec.docLen
-            for t in rec.tokenCounts.keys {
+            for t in rec.tokens {
                 df[t, default: 0] += 1
             }
         }
@@ -473,9 +506,11 @@ nonisolated enum HybridPPRContextOracle {
             df: df,
             totalTokens: totalTokens,
             coGraph: coGraph,
-            transitions: [],
+            rowStart: [],
+            edgeDst: [],
+            edgeProb: [],
             danglingNodes: [],
-            refEdgeReasons: [],
+            refReasons: [],
             totalEdgeCount: 0,
             coChangeEdgeCount: 0
         )
@@ -496,136 +531,164 @@ nonisolated enum HybridPPRContextOracle {
         }
     }
 
+    /// Single pass over the raw bytes: tokens, identifiers and declared symbols, with no regex and
+    /// no per-token `String`.
     private static func parseFileRecord(rel: String, url: URL) -> CachedFileRecord? {
-        guard let data = try? Data(contentsOf: url),
-              !data.isEmpty,
-              !data.prefix(1024).contains(0),
-              let text = String(data: data, encoding: .utf8) else { return nil }
+        guard let data = try? Data(contentsOf: url), !data.isEmpty, !data.prefix(1024).contains(0) else { return nil }
 
-        let ns = text as NSString
-        let fullRange = NSRange(location: 0, length: ns.length)
-
+        var allTokens = tokenizeCode(rel).map(tokenHash)
+        var idents: [UInt32] = []
         var definedSymbols: [String] = []
-        if let defRegex {
-            var localSeen = Set<String>()
-            for m in defRegex.matches(in: text, range: fullRange) {
-                let sym = ns.substring(with: m.range(at: 1))
-                if !stopIdentifiers.contains(sym), localSeen.insert(sym).inserted {
-                    definedSymbols.append(sym)
-                }
-            }
-        }
+        var seenSymbols = Set<UInt32>()
 
-        // Single-pass UTF-8 scanner: extracts mentioned identifiers (replacing slow ICU identRegex)
-        // AND BM25 token frequencies simultaneously in O(N) with zero regex backtracking.
-        var mentionedIdents = Set<String>()
-        var tf: [String: Int] = [:]
-        tf.reserveCapacity(256)
-        var docLen = 0
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            allTokens.reserveCapacity(bytes.count / 5)
+            idents.reserveCapacity(bytes.count / 8)
 
-        @inline(__always)
-        func recordToken(_ raw: String, trackIdent: Bool) {
-            let count = raw.count
-            guard count >= 2 else { return }
-            if trackIdent && count >= 3 {
-                if let first = raw.utf8.first,
-                   (first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95,
-                   !stopIdentifiers.contains(raw) {
-                    mentionedIdents.insert(raw)
+            /// Tracks `modifier* keyword name` from the start of a line.
+            enum Declaration { case possible, expectName, none }
+            var declaration = Declaration.possible
+            var isAttribute = false
+            var i = 0
+
+            while i < bytes.count {
+                guard isIdentByte(bytes[i]) else {
+                    switch bytes[i] {
+                    case 10: declaration = .possible
+                    case 32, 9, 13: break
+                    case 64 where declaration == .possible: isAttribute = true // @Attribute
+                    default: declaration = .none
+                    }
+                    i += 1
+                    continue
                 }
-            }
-            let lower = raw.lowercased()
-            tf[lower, default: 0] += 1
-            docLen += 1
-            if !raw.utf8.contains(95) {
-                let parts = splitCamelCase(raw)
-                if parts.count > 1 {
-                    for part in parts where part.count >= 2 {
-                        tf[part.lowercased(), default: 0] += 1
-                        docLen += 1
+
+                let start = i
+                var exact = TokenHasher(), lower = TokenHasher(), part = TokenHasher()
+                var hasUnderscore = false, previousIsLower = false
+                var partStart = start, partCount = 0
+                let firstPartIndex = allTokens.count
+                while i < bytes.count, isIdentByte(bytes[i]) {
+                    let byte = bytes[i]
+                    let isUpper = byte >= 65 && byte <= 90
+                    let lowered = isUpper ? byte + 32 : byte
+                    if isUpper && previousIsLower { // camelCase boundary
+                        if i - partStart >= 2 { allTokens.append(part.value) }
+                        partCount += 1
+                        part = TokenHasher()
+                        partStart = i
+                    }
+                    exact.add(byte)
+                    lower.add(lowered)
+                    part.add(lowered)
+                    if byte == 95 { hasUnderscore = true }
+                    previousIsLower = byte >= 97 && byte <= 122
+                    i += 1
+                }
+                if hasUnderscore || partCount == 0 {
+                    allTokens.removeSubrange(firstPartIndex...)
+                } else if i - partStart >= 2 {
+                    allTokens.append(part.value)
+                }
+
+                let length = i - start
+                let hash = exact.value
+                if length >= 2 { allTokens.append(lower.value) }
+                let isName = length >= 3 && !(bytes[start] >= 48 && bytes[start] <= 57) && !stopHashes.contains(hash)
+                if isName { idents.append(hash) }
+
+                if isAttribute {
+                    isAttribute = false
+                } else if declaration != .none {
+                    if declKeywords.contains(hash) {
+                        declaration = .expectName
+                    } else if declaration == .expectName {
+                        if isName, seenSymbols.insert(hash).inserted {
+                            definedSymbols.append(String(decoding: bytes[start..<i], as: UTF8.self))
+                        }
+                        declaration = .none
+                    } else if !declModifiers.contains(hash) {
+                        declaration = .none
                     }
                 }
             }
         }
 
-        // Tokenize relative path components for BM25 without polluting mentionedIdents
-        for tok in tokenizeCode(rel) {
-            tf[tok, default: 0] += 1
-            docLen += 1
-        }
-
-        let utf8 = text.utf8
-        var idx = utf8.startIndex
-        let end = utf8.endIndex
-        while idx < end {
-            let b = utf8[idx]
-            let isIdentByte = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
-            if isIdentByte {
-                let start = idx
-                idx = utf8.index(after: idx)
-                while idx < end {
-                    let c = utf8[idx]
-                    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 {
-                        idx = utf8.index(after: idx)
-                    } else {
-                        break
-                    }
-                }
-                if let token = String(utf8[start..<idx]) {
-                    recordToken(token, trackIdent: true)
-                }
+        let docLen = max(1, allTokens.count)
+        allTokens.sort()
+        var tokens: [UInt32] = []
+        var counts: [UInt16] = []
+        for token in allTokens {
+            if tokens.last == token {
+                if counts[counts.count - 1] < .max { counts[counts.count - 1] += 1 }
             } else {
-                idx = utf8.index(after: idx)
+                tokens.append(token)
+                counts.append(1)
             }
         }
+        idents.sort()
+        var uniqueIdents: [UInt32] = []
+        for ident in idents where uniqueIdents.last != ident { uniqueIdents.append(ident) }
 
         return CachedFileRecord(
             rel: rel,
             url: url,
             lowerFileName: url.lastPathComponent.lowercased(),
             definedSymbols: definedSymbols,
-            mentionedIdents: mentionedIdents,
-            tokenCounts: tf,
-            docLen: max(1, docLen)
+            // `Array(_:)` over a slice allocates exactly; the growth buffers above are over-sized.
+            mentionedIdents: Array(uniqueIdents[...]),
+            tokens: Array(tokens[...]),
+            counts: Array(counts[...]),
+            docLen: docLen
         )
     }
 
-    /// Reconstructs the sparse row-stochastic transition matrix purely in RAM from cached
-    /// `definedSymbols`, `mentionedIdents`, and `coGraph` (zero disk I/O, zero regexes).
+    @inline(__always)
+    private static func isIdentByte(_ b: UInt8) -> Bool {
+        (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+    }
+
+    /// Rebuilds the row-stochastic transition matrix in RAM from cached symbols, identifiers and
+    /// co-change counts (no disk I/O).
     private static func rebuildTransitions(in cache: inout WorkspaceGraphCache) {
         let orderedRels = cache.filesByRel.keys.sorted()
-        let n = orderedRels.count
-        var pathToIdx: [String: Int] = [:]
-        pathToIdx.reserveCapacity(n)
-        for (idx, rel) in orderedRels.enumerated() {
-            pathToIdx[rel] = idx
-        }
+        let records = orderedRels.map { cache.filesByRel[$0]! }
+        let n = records.count
+        let pathToIdx = Dictionary(uniqueKeysWithValues: orderedRels.enumerated().map { ($1, $0) })
 
-        var symbolDefiners: [String: [Int]] = [:]
-        for (idx, rel) in orderedRels.enumerated() {
-            guard let rec = cache.filesByRel[rel] else { continue }
-            for sym in rec.definedSymbols {
-                symbolDefiners[sym, default: []].append(idx)
+        // Symbols defined in more than 6 files say nothing about where to look.
+        var definers: [UInt32: [(file: Int32, symbol: Int32)]] = [:]
+        for (idx, rec) in records.enumerated() {
+            for (s, symbol) in rec.definedSymbols.enumerated() {
+                definers[tokenHash(symbol), default: []].append((Int32(idx), Int32(s)))
+            }
+        }
+        definers = definers.filter { $0.value.count <= 6 }
+
+        struct Edge { let key: UInt64; var weight: Float }
+        func key(_ src: Int, _ dst: Int) -> UInt64 { UInt64(src) << 32 | UInt64(dst) }
+        var edges: [Edge] = []
+        var referenced = Set<UInt32>()
+
+        for (src, rec) in records.enumerated() {
+            for ident in rec.mentionedIdents {
+                guard let targets = definers[ident] else { continue }
+                let weight = Float(thetaRef / Double(targets.count))
+                for target in targets where Int(target.file) != src {
+                    let dst = Int(target.file)
+                    edges.append(Edge(key: key(src, dst), weight: weight))
+                    edges.append(Edge(key: key(dst, src), weight: weight * Float(thetaRevRef / thetaRef)))
+                    referenced.insert(ident)
+                }
             }
         }
 
-        let discriminativeSymbols = symbolDefiners.filter { $0.value.count <= 6 }
-
-        var rawAdj = [[Int: Double]](repeating: [:], count: n)
-        var refEdgeReasons = [[Int: String]](repeating: [:], count: n)
-
-        for (src, rel) in orderedRels.enumerated() {
-            guard let rec = cache.filesByRel[rel] else { continue }
-            for sym in rec.mentionedIdents {
-                guard let targets = discriminativeSymbols[sym] else { continue }
-                let weightPerTarget = thetaRef / Double(targets.count)
-                for dst in targets where dst != src {
-                    rawAdj[src][dst, default: 0.0] += weightPerTarget
-                    rawAdj[dst][src, default: 0.0] += weightPerTarget * (thetaRevRef / thetaRef)
-                    if refEdgeReasons[dst][src] == nil {
-                        refEdgeReasons[dst][src] = "symbol:\(sym)"
-                    }
-                }
+        var refReasons = [[String]](repeating: [], count: n)
+        for ident in referenced {
+            for target in definers[ident] ?? [] {
+                let file = Int(target.file)
+                refReasons[file] = Array((refReasons[file] + [records[file].definedSymbols[Int(target.symbol)]]).sorted().prefix(2))
             }
         }
 
@@ -634,72 +697,67 @@ nonisolated enum HybridPPRContextOracle {
             guard let idxA = pathToIdx[fileA] else { continue }
             for (fileB, support) in neighbors {
                 guard let idxB = pathToIdx[fileB], idxA != idxB, support > 0 else { continue }
-                let w = thetaCoChange * log(1.0 + Double(support))
-                rawAdj[idxA][idxB, default: 0.0] += w
+                edges.append(Edge(key: key(idxA, idxB), weight: Float(thetaCoChange * log(1.0 + Double(support)))))
                 coChangeEdgeCount += 1
             }
         }
 
-        var transitions = [[(dst: Int, prob: Double)]](repeating: [], count: n)
-        var danglingNodes: [Int] = []
-        var totalEdgeCount = 0
-
-        for src in 0..<n {
-            let neighbors = rawAdj[src]
-            if neighbors.isEmpty {
-                danglingNodes.append(src)
-                continue
+        // Sort, merge duplicates, then normalize each row so its probabilities sum to 1.
+        edges.sort { $0.key < $1.key }
+        var merged: [Edge] = []
+        for edge in edges {
+            if merged.last?.key == edge.key {
+                merged[merged.count - 1].weight += edge.weight
+            } else {
+                merged.append(edge)
             }
-            let sumW = neighbors.values.reduce(0.0, +)
-            guard sumW > 0 else {
-                danglingNodes.append(src)
-                continue
-            }
-            var list: [(Int, Double)] = []
-            list.reserveCapacity(neighbors.count)
-            for (dst, w) in neighbors {
-                list.append((dst, w / sumW))
-            }
-            transitions[src] = list
-            totalEdgeCount += list.count
         }
+
+        var rowStart = [Int32](repeating: 0, count: n + 1)
+        var rowSum = [Float](repeating: 0, count: n)
+        for edge in merged {
+            rowStart[Int(edge.key >> 32) + 1] += 1
+            rowSum[Int(edge.key >> 32)] += edge.weight
+        }
+        for i in 0..<n { rowStart[i + 1] += rowStart[i] }
 
         cache.orderedRels = orderedRels
         cache.pathToIdx = pathToIdx
-        cache.transitions = transitions
-        cache.danglingNodes = danglingNodes
-        cache.refEdgeReasons = refEdgeReasons
-        cache.totalEdgeCount = totalEdgeCount
+        cache.rowStart = rowStart
+        cache.edgeDst = merged.map { Int32(truncatingIfNeeded: $0.key & 0xFFFF_FFFF) }
+        cache.edgeProb = merged.map { $0.weight / rowSum[Int($0.key >> 32)] }
+        cache.danglingNodes = (0..<n).filter { rowStart[$0] == rowStart[$0 + 1] }
+        cache.refReasons = refReasons
+        cache.totalEdgeCount = merged.count
         cache.coChangeEdgeCount = coChangeEdgeCount
     }
 
+    /// Walks the tree with `fts`, which returns name, type and size from one kernel pass.
     private static func collectSourceFiles(under rootURL: URL) -> [(rel: String, url: URL)] {
-        let fm = FileManager.default
-        let rootPrefix = rootURL.path.hasSuffix("/") ? rootURL.path : rootURL.path + "/"
-        guard let enumerator = fm.enumerator(
-            at: rootURL,
-            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey],
-            options: [.skipsPackageDescendants]
-        ) else { return [] }
-
+        let rootPath = rootURL.path
+        let prefixLength = rootPath.utf8.count + (rootPath.hasSuffix("/") ? 0 : 1)
         var results: [(rel: String, url: URL)] = []
-        for case let url as URL in enumerator {
-            let name = url.lastPathComponent
-            guard let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey]) else {
-                continue
-            }
-            if vals.isDirectory == true {
-                if ignoredDirs.contains(name) || (name.hasPrefix(".") && name != ".github") {
-                    enumerator.skipDescendants()
+
+        rootPath.withCString { cRoot in
+            var paths: [UnsafeMutablePointer<CChar>?] = [UnsafeMutablePointer(mutating: cRoot), nil]
+            guard let stream = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR, nil) else { return }
+            defer { fts_close(stream) }
+            while let entry = fts_read(stream) {
+                let info = Int32(entry.pointee.fts_info)
+                guard info == FTS_D || info == FTS_F, entry.pointee.fts_level > 0 else { continue }
+                let path = String(cString: entry.pointee.fts_path)
+                let name = path[(path.lastIndex(of: "/").map(path.index(after:)) ?? path.startIndex)...]
+                if info == FTS_D {
+                    if ignoredDirs.contains(String(name)) || (name.hasPrefix(".") && name != ".github") {
+                        fts_set(stream, entry, FTS_SKIP)
+                    }
+                    continue
                 }
-                continue
+                guard let dot = name.lastIndex(of: "."), sourceExts.contains(name[name.index(after: dot)...].lowercased()),
+                      let size = entry.pointee.fts_statp?.pointee.st_size, size > 0, size <= maxFileBytes else { continue }
+                results.append((String(path.utf8.dropFirst(prefixLength)) ?? path, URL(fileURLWithPath: path, isDirectory: false)))
+                if results.count >= maxIndexedFiles { break }
             }
-            guard vals.isRegularFile == true,
-                  let size = vals.fileSize, size > 0, size <= maxFileBytes,
-                  sourceExts.contains(url.pathExtension.lowercased()) else { continue }
-            let rel = url.path.hasPrefix(rootPrefix) ? String(url.path.dropFirst(rootPrefix.count)) : name
-            results.append((rel, url))
-            if results.count >= maxIndexedFiles { break }
         }
         results.sort { $0.rel < $1.rel }
         return results

@@ -614,11 +614,11 @@ final class AgentRuntime {
             let maxLiveReasoningChars = 100_000
             let prevReasoning = liveReasoningByCallID[callID] ?? ""
             let accumulated: String
-            if prevReasoning.count >= maxLiveReasoningChars {
+            if prevReasoning.utf8.count >= maxLiveReasoningChars {
                 accumulated = prevReasoning
             } else {
                 let combined = prevReasoning + delta
-                accumulated = combined.count > maxLiveReasoningChars
+                accumulated = combined.utf8.count > maxLiveReasoningChars
                     ? String(combined.prefix(maxLiveReasoningChars)) + "\n… [reasoning truncated for memory safety]"
                     : combined
             }

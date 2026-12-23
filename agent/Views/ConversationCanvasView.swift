@@ -18,6 +18,8 @@ struct ConversationCanvasView: View {
     @State private var isNearBottom: Bool = true
     @State private var isScrollable: Bool = false
     @State private var previewAttachment: StoredAttachment?
+    /// Unsent message edits. Kept here because lazy rows lose their own state when scrolled away.
+    @State private var editDrafts: [UUID: String] = [:]
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -29,6 +31,7 @@ struct ConversationCanvasView: View {
                             message: message,
                             thread: thread,
                             runtime: runtime,
+                            pendingEdit: $editDrafts[message.id],
                             onPreviewAttachment: { previewAttachment = $0 },
                             onForkThread: onForkThread
                         )
@@ -42,6 +45,7 @@ struct ConversationCanvasView: View {
                 .frame(maxWidth: .infinity)
             }
             .safeAreaPadding(.bottom, bottomInset)
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(.top, for: .alignment)
             .defaultScrollAnchor(.bottom, for: .sizeChanges)
             .scrollPosition($scrollPosition)
@@ -175,6 +179,7 @@ private struct MessageRowContainer: View {
     let message: AgentMessage
     let thread: AgentThread
     let runtime: AgentRuntime
+    @Binding var pendingEdit: String?
     let onPreviewAttachment: (StoredAttachment) -> Void
     let onForkThread: ((AgentThread) -> Void)?
 
@@ -187,6 +192,7 @@ private struct MessageRowContainer: View {
             liveContent: runtime.effectiveContent(for: message),
             isActivelyStreaming: message.isStreaming && message.id == runtime.streamingMessageID,
             isGenerating: runtime.isGenerating,
+            pendingEdit: $pendingEdit,
             onPreviewAttachment: onPreviewAttachment,
             onEditAndResend: { updatedText in
                 runtime.editAndResend(
@@ -221,6 +227,7 @@ private struct MessageRowView: View {
     let liveContent: String
     let isActivelyStreaming: Bool
     let isGenerating: Bool
+    @Binding var pendingEdit: String?
     let onPreviewAttachment: (StoredAttachment) -> Void
     let onEditAndResend: (String) -> Void
     let onRegenerate: () -> Void
@@ -233,8 +240,17 @@ private struct MessageRowView: View {
     @State private var isHovered: Bool = false
     @State private var copied: Bool = false
     @State private var isExpanded: Bool = false
-    @State private var isEditing: Bool = false
-    @State private var editDraft: String = ""
+
+    private var isEditing: Bool {
+        get { pendingEdit != nil }
+        nonmutating set { pendingEdit = newValue ? (pendingEdit ?? "") : nil }
+    }
+
+    private var editDraft: String {
+        get { pendingEdit ?? "" }
+        nonmutating set { pendingEdit = newValue }
+    }
+
     @State private var isTelemetryPopoverPresented: Bool = false
     @FocusState private var isEditFieldFocused: Bool
 
@@ -275,7 +291,7 @@ private struct MessageRowView: View {
                                     .font(.system(size: bodyFontSize, weight: .regular, design: userTextDesign))
                                     .tracking(typographyStyle == .editorial ? 0.0 : -0.14)
                                     .lineSpacing(5.5)
-                                    .foregroundStyle(.primary.opacity(0.92))
+                                    .foregroundStyle(Theme.ink)
                                     .lineLimit(isLongUserPrompt && !isExpanded ? 5 : nil)
                                     .textSelection(.enabled)
 
@@ -299,16 +315,7 @@ private struct MessageRowView: View {
                             }
                             .padding(.horizontal, 19)
                             .padding(.vertical, 13)
-                            .background(
-                                colorScheme == .dark
-                                    ? Color(red: 0.114, green: 0.122, blue: 0.145)
-                                    : Color.primary.opacity(0.048),
-                                in: RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.05), lineWidth: 0.65)
-                            )
+                            .litCard(Theme.raised, cornerRadius: 18)
                         }
 
                         userActionBar
@@ -559,7 +566,7 @@ private struct MessageRowView: View {
 
     private var userInlineEditor: some View {
         VStack(alignment: .trailing, spacing: 10) {
-            TextField("Edit prompt…", text: $editDraft, axis: .vertical)
+            TextField("Edit prompt…", text: Binding(get: { editDraft }, set: { if isEditing { editDraft = $0 } }), axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: bodyFontSize, weight: .regular, design: userTextDesign))
                 .lineSpacing(4.5)

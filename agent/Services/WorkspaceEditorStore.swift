@@ -74,6 +74,20 @@ enum CodeLanguage: String, Sendable {
         }
     }
 
+    /// Language of a Markdown code fence, which may be a name ("python") or an extension ("py").
+    static func named(_ fence: String) -> CodeLanguage {
+        switch fence.lowercased() {
+        case "typescript": .typescript
+        case "javascript": .javascript
+        case "python": .python
+        case "rust": .rust
+        case "golang": .go
+        case "objective-c", "objc", "c++": .cFamily
+        case "shell", "console": .shell
+        case let ext: detect(for: URL(fileURLWithPath: "/f." + ext))
+        }
+    }
+
     var symbolName: String {
         switch self {
         case .swift: return "swift"

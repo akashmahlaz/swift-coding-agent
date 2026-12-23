@@ -61,6 +61,7 @@ struct RichMarkdownView: View {
         }
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .environment(\.isStreamingMarkdown, isStreaming)
     }
 
     @ViewBuilder
@@ -130,9 +131,7 @@ private struct MarkdownBlockView: View, Equatable {
     }
 
     private var bodyInk: Color {
-        colorScheme == .dark
-            ? Color(red: 0.918, green: 0.925, blue: 0.945)
-            : Color.primary.opacity(0.90)
+        Theme.ink
     }
 
     var body: some View {
@@ -143,7 +142,7 @@ private struct MarkdownBlockView: View, Equatable {
                 baseSize: headingSize(for: level),
                 baseWeight: level <= 2 ? .semibold : .medium,
                 baseDesign: headingDesign,
-                baseColor: colorScheme == .dark ? .white : .primary
+                baseColor: Theme.inkStrong
             )
             .tracking(level == 1 ? -0.45 : -0.25)
             .lineSpacing(4.0)
@@ -222,7 +221,7 @@ private struct MarkdownBlockView: View, Equatable {
                         baseSize: max(12, bodyFontSize - 1.0),
                         baseWeight: isHeader ? .semibold : .regular,
                         baseDesign: bodyDesign,
-                        baseColor: isHeader ? .primary : .primary.opacity(0.88)
+                        baseColor: isHeader ? Theme.inkSoft : Theme.ink
                     )
                 }
             )
@@ -294,18 +293,16 @@ private struct MarkdownBlockView: View, Equatable {
                     weight: baseWeight == .medium || baseWeight == .semibold ? .medium : .regular,
                     design: .monospaced
                 )
-                attributed[run.range].foregroundColor = colorScheme == .dark
-                    ? Color(red: 0.90, green: 0.93, blue: 0.98)
-                    : Color.primary.opacity(0.88)
+                attributed[run.range].foregroundColor = Theme.inlineCode
                 attributed[run.range].backgroundColor = colorScheme == .dark
                     ? Color.white.opacity(0.085)
                     : Color.primary.opacity(0.065)
             } else if intent.contains(.stronglyEmphasized) && intent.contains(.emphasized) {
                 attributed[run.range].font = .system(size: baseSize, weight: .semibold, design: baseDesign).italic()
-                if run.link == nil { attributed[run.range].foregroundColor = .primary }
+                if run.link == nil { attributed[run.range].foregroundColor = Theme.inkStrong }
             } else if intent.contains(.stronglyEmphasized) {
                 attributed[run.range].font = .system(size: baseSize, weight: .semibold, design: baseDesign)
-                if run.link == nil { attributed[run.range].foregroundColor = .primary }
+                if run.link == nil { attributed[run.range].foregroundColor = Theme.inkStrong }
             } else if intent.contains(.emphasized) {
                 attributed[run.range].font = .system(size: baseSize, weight: baseWeight, design: baseDesign).italic()
             }
@@ -379,10 +376,11 @@ private struct MarkdownTableView: View {
                                     .gridColumnAlignment(horizontalAlignment(for: col))
                             }
                         }
-                        .background(Color.primary.opacity(colorScheme == .dark ? 0.065 : 0.04))
+                        .background { Rectangle().fill(Color.primary.opacity(0.035)) }
 
-                        Divider()
-                            .opacity(colorScheme == .dark ? 0.55 : 0.45)
+                        Rectangle()
+                            .fill(Theme.hairline)
+                            .frame(height: 1)
                             .gridCellUnsizedAxes(.horizontal)
                     }
 
@@ -402,30 +400,20 @@ private struct MarkdownTableView: View {
                                     .padding(.vertical, 8.5)
                             }
                         }
-                        .background(
-                            rowIndex.isMultiple(of: 2)
-                                ? Color.clear
-                                : Color.primary.opacity(colorScheme == .dark ? 0.028 : 0.018)
-                        )
-
                         if rowIndex < rows.count - 1 {
-                            Divider()
-                                .opacity(colorScheme == .dark ? 0.30 : 0.25)
+                            Rectangle()
+                                .fill(Theme.hairline.opacity(0.6))
+                                .frame(height: 1)
                                 .gridCellUnsizedAxes(.horizontal)
                         }
                     }
                 }
-                .frame(minWidth: 360)
+                .containerRelativeFrame(.horizontal, alignment: .leading) { width, _ in
+                    // Narrow panels scroll sideways instead of clipping: cell minimums plus padding.
+                    max(width, CGFloat(columnCount) * 144)
+                }
             }
-            .background(
-                Color.primary.opacity(colorScheme == .dark ? 0.025 : 0.014),
-                in: RoundedRectangle(cornerRadius: 11, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.08), lineWidth: 0.65)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .litCard(cornerRadius: 12)
 
             // Quiet hover copy-table action
             Button {
@@ -484,6 +472,28 @@ private struct MarkdownTableView: View {
 
 // MARK: - Code Block Card
 
+/// Separate view so hovering or copying never re-runs the highlighter.
+private struct HighlightedCode: View {
+    let code: String
+    let language: String
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isStreamingMarkdown) private var isStreaming
+
+    var body: some View {
+        // The growing block is re-colored on every flush, so a long one stays plain until it is complete.
+        Text(NativeCodeHighlighter.attributed(
+            code,
+            language: .named(language),
+            isDark: colorScheme == .dark,
+            maxBytes: isStreaming ? 4_000 : 8_000
+        ))
+    }
+}
+
+private extension EnvironmentValues {
+    @Entry var isStreamingMarkdown = false
+}
+
 private struct CodeBlockCard: View {
     let language: String
     let code: String
@@ -527,29 +537,21 @@ private struct CodeBlockCard: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
-            .background(colorScheme == .dark ? Color.white.opacity(0.03) : Color.primary.opacity(0.03))
 
-            Divider().opacity(colorScheme == .dark ? 0.35 : 0.4)
+            Rectangle()
+                .fill(Theme.hairline)
+                .frame(height: 1)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                Text(code)
+                HighlightedCode(code: code, language: language)
                     .font(.system(size: 13.5, weight: .regular, design: .monospaced))
                     .lineSpacing(5.2)
-                    .foregroundStyle(colorScheme == .dark ? Color(red: 0.90, green: 0.92, blue: 0.96) : Color.primary.opacity(0.90))
+                    .foregroundStyle(Theme.ink)
                     .padding(16)
                     .textSelection(.enabled)
             }
         }
-        .background(
-            colorScheme == .dark
-                ? Color(red: 0.078, green: 0.086, blue: 0.106)
-                : Color.primary.opacity(0.028),
-            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.09), lineWidth: 0.75)
-        )
+        .litCard(cornerRadius: 14)
     }
 }
 

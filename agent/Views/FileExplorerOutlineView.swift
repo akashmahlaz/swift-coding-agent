@@ -523,7 +523,7 @@ private final class FileTreeCellView: NSTableCellView {
                 .withSymbolConfiguration(symbolConfig)
             iconView.contentTintColor = node.isDimmed
                 ? NSColor.secondaryLabelColor.withAlphaComponent(0.55)
-                : NSColor(red: 0.44, green: 0.64, blue: 0.96, alpha: 0.92)
+                : Theme.nsFolder
         } else {
             iconView.image = NSImage(systemSymbolName: node.language.symbolName, accessibilityDescription: nil)?
                 .withSymbolConfiguration(symbolConfig)

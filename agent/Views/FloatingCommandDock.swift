@@ -203,22 +203,14 @@ struct FloatingCommandDock: View {
         .padding(.horizontal, 18)
         .padding(.top, attachments.isEmpty ? 16 : 14)
         .padding(.bottom, 13)
-        .background(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(colorScheme == .dark ? Color(red: 0.082, green: 0.088, blue: 0.106).opacity(0.92) : Color.clear)
-        )
-        .glassEffect(.clear.interactive(), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .floatingSurface(Theme.raised, cornerRadius: 22, isFocused: isComposerFocused)
         .overlay {
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(
-                    isDropTargeted
-                        ? Color.accentColor.opacity(0.85)
-                        : (colorScheme == .dark ? Color.white.opacity(0.11) : Color.primary.opacity(0.06)),
-                    lineWidth: isDropTargeted ? 1.5 : 0.75
-                )
-                .allowsHitTesting(false)
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.85), lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
         }
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.42 : 0.06), radius: 22, y: 8)
         .onDrop(of: [.image, .fileURL], isTargeted: $isDropTargeted) { providers in
             handleDroppedProviders(providers)
         }
@@ -674,7 +666,7 @@ struct FloatingCommandDock: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .glassEffect(.clear.interactive(), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .floatingSurface(Theme.popover, cornerRadius: 16)
     }
 
     // MARK: - @ Mentions & / Slash Commands
@@ -987,20 +979,7 @@ struct FloatingCommandDock: View {
             }
             .padding(6)
         }
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(colorScheme == .dark ? Color(red: 0.09, green: 0.096, blue: 0.116).opacity(0.96) : Color.clear)
-        )
-        .glassEffect(.clear.interactive(), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(
-                    colorScheme == .dark ? Color.white.opacity(0.11) : Color.primary.opacity(0.08),
-                    lineWidth: 0.75
-                )
-                .allowsHitTesting(false)
-        )
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.45 : 0.10), radius: 18, y: 6)
+        .floatingSurface(Theme.popover, cornerRadius: 14)
     }
 
     private func refreshMentionFileIndexIfNeeded() {
