@@ -6,12 +6,15 @@
 
 Silicon is an open-source, native macOS coding agent and workspace editor built with Swift and SwiftUI. Work with your code, terminal, and AI models in one app—with multi-provider support, on-device model support where available, and tools for safer code edits.
 
-<p align="center">
-  <img src="docs/screenshots/workspace-agent.png" alt="Silicon workspace with project files and an active coding-agent conversation" width="49%">
-  <img src="docs/screenshots/provider-settings.png" alt="Silicon provider settings with model providers available to connect" width="49%">
-</p>
+## Screenshots
 
-<p align="center"><em>Explore a code workspace with the agent, then connect model providers in native settings.</em></p>
+| Workspace and agent | Conversation history |
+|:---:|:---:|
+| ![Silicon workspace with project files and an active coding-agent conversation](docs/screenshots/workspace-agent.png) | ![Silicon conversation list and recent agent activity](docs/screenshots/conversation-history.png) |
+| Provider settings | Agent session |
+| ![Native provider settings with available model providers](docs/screenshots/provider-settings.png) | ![An agent conversation in the Silicon workspace](docs/screenshots/agent-session.png) |
+| Developer workflow | Performance profile |
+| ![Silicon workspace showing a coding-agent developer workflow](docs/screenshots/developer-workflow.png) | ![Silicon process memory profile in Xcode Instruments](docs/screenshots/performance-profile.png) |
 
 <p align="center">
   <a href="#try-it">Quick start</a> ·
