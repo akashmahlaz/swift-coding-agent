@@ -18,6 +18,7 @@ struct FloatingCommandDock: View {
     var isHeroCentered: Bool = false
     let onSend: () -> Void
     let onStop: () -> Void
+    var onSendQueued: (UUID) -> Void = { _ in }
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(WorkspaceEditorStore.self) private var editorStore
@@ -46,7 +47,7 @@ struct FloatingCommandDock: View {
     }
 
     private var canSend: Bool {
-        hasContent && !runtime.isGenerating
+        hasContent && (!runtime.isGenerating || isGeneratingThisThread)
     }
 
     var body: some View {
@@ -54,6 +55,11 @@ struct FloatingCommandDock: View {
             VStack(spacing: 10) {
                 if isGeneratingThisThread, let approval = runtime.pendingApproval {
                     approvalBar(approval)
+                }
+
+                let queued = runtime.queuedMessages(in: threadID)
+                if !queued.isEmpty {
+                    queuedMessageList(queued)
                 }
 
                 if !activeSuggestions.isEmpty {
@@ -194,6 +200,19 @@ struct FloatingCommandDock: View {
                 ModelSelectorButton(selectedModelID: $selectedModelID)
 
                 voiceInputButton
+
+                if isGeneratingThisThread && canSend {
+                    Button(action: onStop) {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 31, height: 31)
+                            .background(Circle().fill(Color.primary.opacity(colorScheme == .dark ? 0.13 : 0.08)))
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Stop generating")
+                    .help("Stop generating")
+                }
 
                 actionButton
             }
@@ -587,7 +606,8 @@ struct FloatingCommandDock: View {
     // MARK: - Interactive Liquid Glass Send / Stop Orb (Single Persistent Glass Identity)
 
     private var actionButton: some View {
-        let isGenerating = isGeneratingThisThread
+        // With text in the box, the orb queues it; the small stop button beside it still stops.
+        let isGenerating = isGeneratingThisThread && !canSend
         let isAnotherThreadGenerating = runtime.isGenerating && !isGeneratingThisThread
         let isEnabled = isGenerating || canSend
 
@@ -623,12 +643,58 @@ struct FloatingCommandDock: View {
         .buttonStyle(.plain)
         .disabled(!isEnabled)
         .keyboardShortcut(.return, modifiers: [.command])
-        .accessibilityLabel(isGenerating ? "Stop generating" : "Send message")
+        .accessibilityLabel(isGenerating ? "Stop generating" : (isGeneratingThisThread ? "Queue message" : "Send message"))
         .help(
             isGenerating
                 ? "Stop generating"
-                : (isAnotherThreadGenerating ? "Another conversation is responding" : "Send (⌘Return)")
+                : (isAnotherThreadGenerating
+                    ? "Another conversation is responding"
+                    : (isGeneratingThisThread ? "Send when the agent finishes (⌘Return)" : "Send (⌘Return)"))
         )
+    }
+
+    // MARK: - Queued Messages
+
+    private func queuedMessageList(_ messages: [QueuedMessage]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(messages) { message in
+                HStack(spacing: 10) {
+                    Image(systemName: "clock")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                    Text(message.text.isEmpty ? message.attachments.map(\.filename).joined(separator: ", ") : message.text)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color.primary.opacity(0.9))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button("Send now") { onSendQueued(message.id) }
+                        .help(isGeneratingThisThread ? "Stop the current step and send this" : "Send this message")
+                    Button("Edit") {
+                        guard let taken = runtime.removeQueuedMessage(id: message.id) else { return }
+                        draftText = draftText.isEmpty ? taken.text : taken.text + "\n" + draftText
+                        attachments.insert(contentsOf: taken.attachments, at: 0)
+                        isComposerFocused = true
+                    }
+                    Button {
+                        runtime.removeQueuedMessage(id: message.id)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Remove queued message")
+                    .help("Remove")
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 14)
+                .frame(height: 34)
+            }
+        }
+        .glassEffect(.regular, in: .rect(cornerRadius: 16))
     }
 
     // MARK: - Approval Bar

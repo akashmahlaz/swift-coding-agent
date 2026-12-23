@@ -152,7 +152,7 @@ struct WorkspaceEditorPaneView: View {
                 .lineLimit(1)
 
             Button {
-                store.closeTab(tab.id)
+                store.requestClose(tab)
             } label: {
                 ZStack {
                     if tab.isDirty && !isHovered {
@@ -315,14 +315,6 @@ struct WorkspaceEditorPaneView: View {
             Text("Ln \(tab.cursorLine), Col \(tab.cursorColumn)")
                 .font(.system(size: 11, design: .monospaced).monospacedDigit())
                 .foregroundStyle(.secondary)
-
-            Text("4 Spaces")
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
-
-            Text("UTF-8")
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
 
             Text(tab.language.rawValue)
                 .font(.system(size: 11, weight: .medium))

@@ -46,27 +46,31 @@ struct RichMarkdownView: View {
             : AppleMarkdownParser.parse(normalizedStreamingText, cacheResult: true)
     }
 
-    /// Above this many blocks an answer is several screens tall; lay it out lazily so only the
-    /// visible part holds text layout and backing stores.
-    private static let lazyBlockThreshold = 40
+    /// Answers longer than this are several screens tall; only the sections near the viewport stay drawn.
+    private static let sectionSize = 20
 
     var body: some View {
         let blocks = self.blocks
-        Group {
-            if blocks.count > Self.lazyBlockThreshold {
-                LazyVStack(alignment: .leading, spacing: 15) { blockRows(blocks) }
+        VStack(alignment: .leading, spacing: 15) {
+            if blocks.count > Self.sectionSize * 2 {
+                ForEach(Array(stride(from: 0, to: blocks.count, by: Self.sectionSize)), id: \.self) { start in
+                    ParkedOffscreen {
+                        VStack(alignment: .leading, spacing: 15) {
+                            blockRows(blocks, in: start..<min(start + Self.sectionSize, blocks.count))
+                        }
+                    }
+                }
             } else {
-                VStack(alignment: .leading, spacing: 15) { blockRows(blocks) }
+                blockRows(blocks, in: 0..<blocks.count)
             }
         }
         .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .environment(\.isStreamingMarkdown, isStreaming)
     }
 
     @ViewBuilder
-    private func blockRows(_ blocks: [MarkdownBlock]) -> some View {
-        ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
+    private func blockRows(_ blocks: [MarkdownBlock], in range: Range<Int>) -> some View {
+        ForEach(Array(zip(range, blocks[range])), id: \.1.id) { index, block in
             MarkdownBlockView(
                 block: block,
                 isFirst: index == 0,
@@ -472,28 +476,6 @@ private struct MarkdownTableView: View {
 
 // MARK: - Code Block Card
 
-/// Separate view so hovering or copying never re-runs the highlighter.
-private struct HighlightedCode: View {
-    let code: String
-    let language: String
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.isStreamingMarkdown) private var isStreaming
-
-    var body: some View {
-        // The growing block is re-colored on every flush, so a long one stays plain until it is complete.
-        Text(NativeCodeHighlighter.attributed(
-            code,
-            language: .named(language),
-            isDark: colorScheme == .dark,
-            maxBytes: isStreaming ? 4_000 : 8_000
-        ))
-    }
-}
-
-private extension EnvironmentValues {
-    @Entry var isStreamingMarkdown = false
-}
-
 private struct CodeBlockCard: View {
     let language: String
     let code: String
@@ -543,7 +525,7 @@ private struct CodeBlockCard: View {
                 .frame(height: 1)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HighlightedCode(code: code, language: language)
+                Text(code)
                     .font(.system(size: 13.5, weight: .regular, design: .monospaced))
                     .lineSpacing(5.2)
                     .foregroundStyle(Theme.ink)
@@ -941,18 +923,87 @@ private enum AppleMarkdownParser {
 
 private struct StreamingCaretView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isVisible: Bool = true
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 1)
-            .fill(Color.primary.opacity(0.55))
-            .frame(width: 2, height: 14)
-            .opacity(reduceMotion ? 0.6 : (isVisible ? 0.85 : 0.15))
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.easeInOut(duration: 0.55).repeatForever(autoreverses: true)) {
-                    isVisible = false
+        Group {
+            if reduceMotion {
+                RoundedRectangle(cornerRadius: 1).fill(Color.primary.opacity(0.33))
+            } else {
+                BlinkingBar()
+            }
+        }
+        .frame(width: 2, height: 14)
+        .accessibilityHidden(true)
+    }
+
+    private struct BlinkingBar: NSViewRepresentable {
+        func makeNSView(context: Context) -> BarView { BarView() }
+        func updateNSView(_ view: BarView, context: Context) {}
+    }
+
+    private final class BarView: LoopingLayerView {
+        private let bar = CALayer()
+
+        override func configure() {
+            guard let layer else { return }
+            if bar.superlayer == nil { layer.addSublayer(bar) }
+            bar.frame = bounds
+            bar.cornerRadius = 1
+            bar.backgroundColor = NSColor.labelColor.withAlphaComponent(0.55).cgColor
+            bar.add(Self.loop("opacity", from: 0.85, to: 0.15, duration: 0.55, reverses: true), forKey: "blink")
+        }
+    }
+}
+
+// MARK: - Off-Screen Parking
+
+/// Swaps content far from the viewport for an empty box of exactly its measured height.
+/// Used instead of lazy stacks: those guess the height of unbuilt rows, and correcting a guess while
+/// pinned to the bottom can leave the viewport on empty space.
+struct ParkedOffscreen<Content: View>: View {
+    var keepsAlive = false
+    @ViewBuilder let content: Content
+
+    /// Points beyond the viewport that stay drawn, so normal scrolling never meets an empty box.
+    private static var margin: CGFloat { 500 }
+
+    @Environment(\.holdScroll) private var holdScroll
+    @State private var height: CGFloat?
+    @State private var place = Place(isNear: true, isAbove: false)
+    @State private var wasParked = false
+
+    private nonisolated struct Place: Equatable, Sendable {
+        var isNear: Bool
+        var isAbove: Bool
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if !place.isNear, !keepsAlive, let height {
+                Color.clear.frame(height: height).onAppear { wasParked = true }
+            } else {
+                content.onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                    // The column may have changed width while this was parked. Above the viewport, the
+                    // difference would push the text being read, so the scroll position absorbs it.
+                    if wasParked, place.isAbove, let height, abs(newHeight - height) > 0.5 {
+                        holdScroll(newHeight - height)
+                    }
+                    wasParked = false
+                    height = newHeight
                 }
             }
+        }
+        .onGeometryChange(for: Place.self) { proxy in
+            guard let viewport = proxy.bounds(of: .scrollView) else { return Place(isNear: true, isAbove: false) }
+            return Place(
+                isNear: viewport.maxY + Self.margin > 0 && viewport.minY - Self.margin < proxy.size.height,
+                isAbove: viewport.minY >= proxy.size.height
+            )
+        } action: { place = $0 }
     }
+}
+
+extension EnvironmentValues {
+    /// Moves the scroll position by a change in height above it.
+    @Entry var holdScroll: (CGFloat) -> Void = { _ in }
 }

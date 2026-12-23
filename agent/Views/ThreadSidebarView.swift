@@ -49,26 +49,15 @@ struct ThreadSidebarView: View {
     // NEVER add a header bar or toolbar inside the sidebar.
     // The sidebar open/close toggle belongs OUTSIDE the sidebar (top-left of the detail canvas).
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                Spacer(minLength: 72)
-                sidebarModeSwitcher
-                    .frame(width: 146)
-                Spacer(minLength: 18)
-            }
-            .padding(.top, 5)
-            .padding(.bottom, 8)
-
-            if editorStore.sidebarMode == .files {
-                filesExplorerContent
-            } else {
-                chatsListContent
-            }
+        HStack(spacing: 0) {
+            activityBar
+            Rectangle().fill(Theme.hairline).frame(width: 1).ignoresSafeArea()
+            panel
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .padding(.top, Self.windowButtonsHeight)
         }
+        .ignoresSafeArea(.container, edges: .top)
         .background { Theme.sidebar.ignoresSafeArea() }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            sidebarAccountFooter
-        }
         .sheet(isPresented: $isAccountSheetPresented) {
             AccountSignInView()
         }
@@ -93,58 +82,70 @@ struct ThreadSidebarView: View {
                 unreadCompletedThreadIDs.remove(newID)
             }
         }
-        .frame(minWidth: 236)
-        .navigationSplitViewColumnWidth(min: 236, ideal: 268, max: 360)
+        .frame(minWidth: 264)
+        .navigationSplitViewColumnWidth(min: 264, ideal: 304, max: 420)
     }
 
-    // MARK: - VS Code-Style Mode Switcher (Default: Files)
+    // MARK: - Activity Bar
 
-    private var sidebarModeSwitcher: some View {
-        HStack(spacing: 4) {
-            ForEach(WorkspaceSidebarMode.allCases) { mode in
-                let isSelected = editorStore.sidebarMode == mode
-                Button {
-                    withAnimation(.snappy(duration: 0.18)) {
-                        editorStore.sidebarMode = mode
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: mode.symbolName)
-                            .font(.system(size: 11.5, weight: .medium))
-                        Text(mode.title)
-                            .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
-                        if mode == .chats && (runtime.isGenerating || !unreadCompletedThreadIDs.isEmpty) {
-                            Circle()
-                                .fill(
-                                    runtime.pendingApproval != nil
-                                        ? Color.orange
-                                        : (runtime.isGenerating ? Color.green : Color.accentColor)
-                                )
-                                .frame(width: 6, height: 6)
-                                .symbolEffect(.pulse, isActive: runtime.isGenerating)
-                        }
-                    }
-                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 5.5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(
-                                isSelected
-                                    ? Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.08)
-                                    : Color.clear
-                            )
-                    )
-                    .contentShape(Rectangle())
+    /// Room for the window's close, minimize and zoom buttons.
+    private static let windowButtonsHeight: CGFloat = 38
+
+    @ViewBuilder
+    private var panel: some View {
+        switch editorStore.sidebarMode {
+        case .files: filesExplorerContent
+        case .search: SearchPanel(store: editorStore)
+        case .sourceControl: SourceControlPanel(store: editorStore)
+        case .chats: chatsListContent
+        }
+    }
+
+    private var activityBar: some View {
+        VStack(spacing: 4) {
+            ForEach(Array(WorkspaceSidebarMode.allCases.enumerated()), id: \.element) { index, mode in
+                ActivityBarButton(
+                    symbol: mode.symbolName,
+                    title: mode.title,
+                    help: "\(mode.title) (⌘\(index + 1))",
+                    isSelected: editorStore.sidebarMode == mode,
+                    badge: badge(for: mode)
+                ) {
+                    editorStore.showSidebar(mode)
                 }
-                .buttonStyle(.plain)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                isAccountSheetPresented = true
+            } label: {
+                UserAvatarBadge(profile: authService.profile, size: 24)
+                    .frame(width: 44, height: 36)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(authService.isSignedIn ? "\(authService.profile?.name ?? "Account") – Manage ChatGPT Account" : "Sign in with ChatGPT")
+            .accessibilityLabel("Account")
+
+            ActivityBarButton(symbol: "gearshape", title: "Settings", help: "Settings (⌘,)") {
+                runtime.selectSettingsTab("general")
+                openSettings()
             }
         }
-        .padding(3)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(Color.primary.opacity(colorScheme == .dark ? 0.045 : 0.035))
-        )
+        .padding(.top, Self.windowButtonsHeight)
+        .padding(.bottom, 8)
+        .frame(width: 44)
+    }
+
+    private func badge(for mode: WorkspaceSidebarMode) -> Color? {
+        switch mode {
+        case .chats where runtime.pendingApproval != nil: .orange
+        case .chats where runtime.isGenerating: .green
+        case .chats where !unreadCompletedThreadIDs.isEmpty: .accentColor
+        case .sourceControl where !editorStore.gitStatuses.isEmpty: Theme.inkSoft
+        default: nil
+        }
     }
 
     // MARK: - Native File Explorer Pane
@@ -180,24 +181,32 @@ struct ThreadSidebarView: View {
                     Spacer(minLength: 4)
 
                     HStack(spacing: 2) {
-                        explorerIconButton("plus.rectangle.on.folder", help: "Add Folder to Workspace") {
-                            editorStore.presentAddFolderPanel()
-                        }
-                        explorerIconButton("doc.badge.plus", help: "New File") {
+                        SidebarIconButton(symbol: "doc.badge.plus", help: "New File") {
                             editorStore.promptNewFile(in: rootURL)
                         }
-                        explorerIconButton("folder.badge.plus", help: "New Folder") {
+                        SidebarIconButton(symbol: "folder.badge.plus", help: "New Folder") {
                             editorStore.promptNewFolder(in: rootURL)
                         }
-                        explorerIconButton(
-                            editorStore.showHiddenFiles ? "eye.fill" : "eye.slash",
-                            help: editorStore.showHiddenFiles ? "Hide Hidden Files" : "Show Hidden Files"
-                        ) {
-                            editorStore.toggleHiddenFiles()
+                        Menu {
+                            Button("Add Folder to Workspace…") { editorStore.presentAddFolderPanel() }
+                            Toggle("Show Hidden Files", isOn: Binding(
+                                get: { editorStore.showHiddenFiles },
+                                set: { _ in editorStore.toggleHiddenFiles() }
+                            ))
+                            Button("Refresh") { editorStore.refreshWorkspace() }
+                        } label: {
+                            Image(systemName: "ellipsis")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
                         }
-                        explorerIconButton("arrow.clockwise", help: "Refresh Explorer") {
-                            editorStore.refreshWorkspace()
-                        }
+                        .menuStyle(.button)
+                        .buttonStyle(.plain)
+                        .menuIndicator(.hidden)
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                        .help("More")
+                        .accessibilityLabel("More")
                     }
                 }
                 .padding(.horizontal, 12)
@@ -235,18 +244,6 @@ struct ThreadSidebarView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-    }
-
-    private func explorerIconButton(_ symbol: String, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: 22, height: 22)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help(help)
     }
 
     private func syncActiveThreadWorkspace(_ url: URL) {
@@ -393,69 +390,6 @@ struct ThreadSidebarView: View {
         renamingThreadID = nil
     }
 
-    private var sidebarAccountFooter: some View {
-        let displayName: String = {
-            if let profile = authService.profile {
-                return profile.name
-            }
-            let full = NSFullUserName().trimmingCharacters(in: .whitespacesAndNewlines)
-            return full.isEmpty ? "Sign In" : full
-        }()
-
-        let subtitle: String = {
-            if let profile = authService.profile {
-                return profile.hasPlanUsage ? "ChatGPT Plan" : "Connected"
-            }
-            return "Sign in with ChatGPT"
-        }()
-
-        return GlassEffectContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    isAccountSheetPresented = true
-                } label: {
-                    HStack(spacing: 9) {
-                        UserAvatarBadge(profile: authService.profile, size: 26)
-
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(displayName)
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Text(subtitle)
-                                .font(.system(size: 10.5))
-                                .foregroundStyle(authService.profile?.hasPlanUsage == true ? Color.green : Color.secondary)
-                                .lineLimit(1)
-                        }
-
-                        Spacer(minLength: 4)
-                    }
-                    .padding(.horizontal, 4)
-                    .frame(maxWidth: .infinity, minHeight: 32)
-                }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.capsule)
-                .help(authService.isSignedIn ? "Manage ChatGPT Account" : "Sign in with ChatGPT")
-
-                Button {
-                    runtime.selectSettingsTab("general")
-                    openSettings()
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.primary)
-                        .frame(width: 32, height: 32)
-                }
-                .buttonStyle(.glass)
-                .buttonBorderShape(.circle)
-                .help("Settings (⌘,)")
-                .accessibilityLabel("Settings")
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-    }
-
     @ViewBuilder
     private func threadContextMenu(for thread: AgentThread) -> some View {
         Button {
@@ -500,6 +434,39 @@ struct ThreadSidebarView: View {
         } label: {
             Label("Delete Conversation", systemImage: "trash")
         }
+    }
+}
+
+private struct ActivityBarButton: View {
+    let symbol: String
+    let title: String
+    let help: String
+    var isSelected = false
+    var badge: Color?
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 16, weight: .regular))
+                .foregroundStyle(isSelected || isHovered ? Theme.ink : Theme.inkSoft.opacity(0.8))
+                .frame(width: 44, height: 38)
+                .overlay(alignment: .topTrailing) {
+                    if let badge {
+                        Circle().fill(badge).frame(width: 6, height: 6).padding(.top, 7).padding(.trailing, 8)
+                    }
+                }
+                .overlay(alignment: .leading) {
+                    if isSelected { Capsule().fill(Color.accentColor).frame(width: 2.5, height: 20) }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(help)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 

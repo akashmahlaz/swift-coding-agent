@@ -10,15 +10,21 @@ import Observation
 
 // MARK: - Sidebar Mode
 
+/// The panels of the sidebar, in the order of the activity bar and of ⌘1, ⌘2, …
+/// To add one: add a case here and its view to `ThreadSidebarView.panel`. Only the open panel exists.
 enum WorkspaceSidebarMode: String, CaseIterable, Identifiable {
     case files
+    case search
+    case sourceControl
     case chats
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .files: return "Files"
+        case .files: return "Explorer"
+        case .search: return "Search"
+        case .sourceControl: return "Source Control"
         case .chats: return "Chats"
         }
     }
@@ -26,6 +32,8 @@ enum WorkspaceSidebarMode: String, CaseIterable, Identifiable {
     var symbolName: String {
         switch self {
         case .files: return "folder"
+        case .search: return "magnifyingglass"
+        case .sourceControl: return "arrow.triangle.branch"
         case .chats: return "bubble.left.and.bubble.right"
         }
     }
@@ -74,20 +82,6 @@ enum CodeLanguage: String, Sendable {
         }
     }
 
-    /// Language of a Markdown code fence, which may be a name ("python") or an extension ("py").
-    static func named(_ fence: String) -> CodeLanguage {
-        switch fence.lowercased() {
-        case "typescript": .typescript
-        case "javascript": .javascript
-        case "python": .python
-        case "rust": .rust
-        case "golang": .go
-        case "objective-c", "objc", "c++": .cFamily
-        case "shell", "console": .shell
-        case let ext: detect(for: URL(fileURLWithPath: "/f." + ext))
-        }
-    }
-
     var symbolName: String {
         switch self {
         case .swift: return "swift"
@@ -131,12 +125,17 @@ enum GitFileStatus: String, Sendable {
     case renamed = "R"
 
     var badgeColor: NSColor {
-        switch self {
-        case .modified: return NSColor(red: 0.94, green: 0.74, blue: 0.32, alpha: 1)
-        case .added: return NSColor(red: 0.36, green: 0.84, blue: 0.54, alpha: 1)
-        case .untracked: return NSColor(red: 0.38, green: 0.82, blue: 0.78, alpha: 1)
-        case .deleted: return NSColor(red: 0.94, green: 0.42, blue: 0.42, alpha: 1)
-        case .renamed: return NSColor(red: 0.48, green: 0.70, blue: 0.98, alpha: 1)
+        let (red, green, blue): (CGFloat, CGFloat, CGFloat) = switch self {
+        case .modified: (0.94, 0.74, 0.32)
+        case .added: (0.36, 0.84, 0.54)
+        case .untracked: (0.38, 0.82, 0.78)
+        case .deleted: (0.94, 0.42, 0.42)
+        case .renamed: (0.48, 0.70, 0.98)
+        }
+        return NSColor(name: nil) { appearance in
+            // Darker on light backgrounds, where the bright shades are hard to read
+            let shade: CGFloat = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? 1 : 0.58
+            return NSColor(red: red * shade, green: green * shade, blue: blue * shade, alpha: 1)
         }
     }
 }
@@ -232,8 +231,12 @@ final class FileTreeNode: NSObject {
 final class EditorTab: Identifiable {
     let id: UUID = UUID()
     var url: URL
-    var content: String
-    var savedContent: String
+    /// Text as of the last load, save or `flush()`. While someone is typing, the text view holds the
+    /// newest text and `liveText` reads it on demand, so a key press never copies the whole file.
+    @ObservationIgnored private var storedText: String
+    @ObservationIgnored var liveText: (() -> String)?
+    @ObservationIgnored private var savedContent: String
+    private(set) var isDirty = false
     var isBinary: Bool
     var fileSizeBytes: Int
     var lastDiskModDate: Date?
@@ -241,10 +244,44 @@ final class EditorTab: Identifiable {
     var cursorLine: Int = 1
     var cursorColumn: Int = 1
     var contentRevision: Int = 0
+    /// One-based line to show once the editor has the text.
+    var pendingLine: Int?
 
     var name: String { url.lastPathComponent }
     var language: CodeLanguage { CodeLanguage.detect(for: url) }
-    var isDirty: Bool { !isBinary && content != savedContent }
+
+    var content: String { liveText?() ?? storedText }
+
+    /// Marks unsaved typing; `source` supplies the text when something needs it.
+    func edited(source: @escaping () -> String) {
+        liveText = source
+        if !isDirty { isDirty = true }
+    }
+
+    /// Takes the text out of the view before the view goes away.
+    func flush() {
+        guard let liveText else { return }
+        storedText = liveText()
+        self.liveText = nil
+    }
+
+    /// The text now matches the file on disk.
+    func markSaved(_ text: String) {
+        savedContent = text
+        if isDirty { isDirty = false }
+    }
+
+    func replaceContent(_ text: String) {
+        storedText = text
+        liveText = nil
+        markSaved(text)
+    }
+
+    /// Clears the unsaved mark when undo has brought the saved text back.
+    func recheckAfterUndo(length: Int) {
+        guard length == savedContent.utf16.count, content == savedContent else { return }
+        isDirty = false
+    }
 
     init(
         url: URL,
@@ -254,7 +291,7 @@ final class EditorTab: Identifiable {
         lastDiskModDate: Date? = nil
     ) {
         self.url = url.standardizedFileURL
-        self.content = content
+        self.storedText = content
         self.savedContent = content
         self.isBinary = isBinary
         self.fileSizeBytes = fileSizeBytes
@@ -353,6 +390,16 @@ final class WorkspaceEditorStore {
     private static let additionalWorkspacesDefaultsKey = "silicon.additionalWorkspacePaths"
 
     var sidebarMode: WorkspaceSidebarMode = .files
+    /// Changes when a panel is asked for, so a hidden sidebar opens.
+    private(set) var sidebarRevealCount = 0
+    let search = WorkspaceSearch()
+    let sourceControl = SourceControl()
+
+    func showSidebar(_ mode: WorkspaceSidebarMode) {
+        sidebarMode = mode
+        sidebarRevealCount += 1
+    }
+
     var rootURL: URL? = nil
     var additionalFolderURLs: [URL] = []
     var rootNodes: [FileTreeNode] = []
@@ -627,6 +674,7 @@ final class WorkspaceEditorStore {
                     gitStatuses = merged
                     fileTreeRevision += 1
                 }
+                if sidebarMode == .sourceControl { await sourceControl.refresh(folder: rootURL) }
             } while gitRefreshPending
             gitRefreshTask = nil
         }
@@ -678,10 +726,16 @@ final class WorkspaceEditorStore {
 
     // MARK: - Open, Save & Live Disk Sync
 
-    func openFile(url: URL) {
+    func openFile(url: URL, line: Int? = nil) {
         let standardized = url.standardizedFileURL
         if let existing = openTabs.first(where: { $0.url.path == standardized.path }) {
             activeTabID = existing.id
+            existing.pendingLine = line
+            return
+        }
+        // A deleted file must not open as an empty one that Save would bring back
+        guard FileManager.default.fileExists(atPath: standardized.path) else {
+            showToast("\(standardized.lastPathComponent) no longer exists")
             return
         }
 
@@ -693,6 +747,7 @@ final class WorkspaceEditorStore {
             fileSizeBytes: byteCount,
             lastDiskModDate: modDate
         )
+        tab.pendingLine = line
         openTabs.append(tab)
         activeTabID = tab.id
     }
@@ -702,8 +757,9 @@ final class WorkspaceEditorStore {
         saveTab(tab)
     }
 
-    func saveTab(_ tab: EditorTab) {
-        guard !tab.isBinary else { return }
+    @discardableResult
+    func saveTab(_ tab: EditorTab) -> Bool {
+        guard !tab.isBinary else { return true }
         let url = tab.url
         let text = tab.content
         var coordError: NSError?
@@ -717,20 +773,20 @@ final class WorkspaceEditorStore {
             }
         }
         if coordError == nil && writeError == nil {
-            tab.savedContent = text
+            tab.markSaved(text)
             tab.hasExternalConflict = false
             tab.lastDiskModDate = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date
             showToast("Saved \(tab.name)")
             refreshGitStatus()
-        } else {
-            showToast("Failed to save \(tab.name)")
+            return true
         }
+        showToast("Failed to save \(tab.name)")
+        return false
     }
 
     func reloadTabFromDisk(_ tab: EditorTab) {
         let (text, isBinary, byteCount, modDate) = Self.readFileCoordinated(url: tab.url)
-        tab.content = text
-        tab.savedContent = text
+        tab.replaceContent(text)
         tab.isBinary = isBinary
         tab.fileSizeBytes = byteCount
         tab.lastDiskModDate = modDate
@@ -752,8 +808,52 @@ final class WorkspaceEditorStore {
     }
 
     func closeActiveTab() {
-        guard let activeTabID else { return }
-        closeTab(activeTabID)
+        guard let activeTab else { return }
+        requestClose(activeTab)
+    }
+
+    /// Closes a tab, asking first when that would lose typing.
+    func requestClose(_ tab: EditorTab) {
+        guard tab.isDirty else {
+            closeTab(tab.id)
+            return
+        }
+        activeTabID = tab.id
+        let alert = Self.unsavedAlert(for: [tab])
+        let finish: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard let self else { return }
+            if response == .alertFirstButtonReturn, !saveTab(tab) { return }
+            if response != .alertSecondButtonReturn { closeTab(tab.id) }
+        }
+        if let window = NSApp.keyWindow { alert.beginSheetModal(for: window, completionHandler: finish) } else { finish(alert.runModal()) }
+    }
+
+    /// Called when the app quits. Returns false when the user cancels or a file can't be saved.
+    func confirmUnsavedChanges() -> Bool {
+        let unsaved = openTabs.filter(\.isDirty)
+        guard !unsaved.isEmpty else { return true }
+        switch Self.unsavedAlert(for: unsaved).runModal() {
+        case .alertFirstButtonReturn: return unsaved.allSatisfy { saveTab($0) }
+        case .alertSecondButtonReturn: return false
+        default: return true
+        }
+    }
+
+    private static func unsavedAlert(for tabs: [EditorTab]) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = tabs.count == 1 ? "Save the changes to \(tabs[0].name)?" : "Save the changes to \(tabs.count) files?"
+        alert.informativeText = tabs.count == 1
+            ? "Your changes will be lost if you don’t save them."
+            : tabs.map(\.name).joined(separator: ", ")
+        alert.addButton(withTitle: tabs.count == 1 ? "Save" : "Save All")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Don’t Save").hasDestructiveAction = true
+        return alert
+    }
+
+    func selectAdjacentTab(offset: Int) {
+        guard openTabs.count > 1, let current = openTabs.firstIndex(where: { $0.id == activeTab?.id }) else { return }
+        activeTabID = openTabs[(current + offset + openTabs.count) % openTabs.count].id
     }
 
     private func syncOpenTabsWithDisk() {
@@ -766,7 +866,7 @@ final class WorkspaceEditorStore {
 
             let (diskText, isBinary, byteCount, _) = Self.readFileCoordinated(url: tab.url)
             if diskText == tab.content {
-                tab.savedContent = diskText
+                tab.markSaved(diskText)
                 tab.lastDiskModDate = diskDate
                 tab.hasExternalConflict = false
                 continue
@@ -774,8 +874,7 @@ final class WorkspaceEditorStore {
 
             if !tab.isDirty {
                 // Clean tab: auto-reload seamlessly (e.g. after Agent edit_file or git checkout)
-                tab.content = diskText
-                tab.savedContent = diskText
+                tab.replaceContent(diskText)
                 tab.isBinary = isBinary
                 tab.fileSizeBytes = byteCount
                 tab.lastDiskModDate = diskDate

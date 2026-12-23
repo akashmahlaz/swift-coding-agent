@@ -217,7 +217,7 @@ struct GlassTerminalDrawerView: View {
                                         HStack(spacing: 5) {
                                             Image(systemName: "terminal")
                                                 .font(.system(size: 10, weight: .medium))
-                                            Text("zsh \(tab.index)")
+                                            Text("\(tab.session.shellName) \(tab.index)")
                                                 .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
                                         }
                                         .foregroundStyle(Color.white.opacity(isSelected ? 0.92 : 0.55))
@@ -248,7 +248,7 @@ struct GlassTerminalDrawerView: View {
                     HStack(spacing: 5) {
                         Image(systemName: "terminal")
                             .font(.system(size: 11, weight: .regular))
-                        Text(activeSession.statusTitle.isEmpty ? "zsh" : activeSession.statusTitle)
+                        Text(activeSession.statusTitle.isEmpty ? activeSession.shellName : activeSession.statusTitle)
                             .font(.system(size: 11.5, weight: .regular))
                             .lineLimit(1)
                     }
@@ -477,7 +477,7 @@ private struct NativeTerminalGridView: NSViewRepresentable {
 
 // MARK: - High-Performance CoreText / CoreGraphics 2D Cell-Grid NSView
 
-private final class TerminalGridNSView: NSView {
+private final class TerminalGridNSView: NSView, NSTextInputClient, NSUserInterfaceValidations {
     static let defaultBGColor = Theme.nsTerminal
     static let defaultFGColor = NSColor(calibratedWhite: 0.93, alpha: 1.0)
     static let selectionColor = NSColor(srgbRed: 0.15, green: 0.31, blue: 0.47, alpha: 0.78)
@@ -504,6 +504,12 @@ private final class TerminalGridNSView: NSView {
     private var selectionAnchor: CellPos? = nil
     private var selectionHead: CellPos? = nil
     private var forceScrollToBottomOnNextSync: Bool = false
+    /// Text an input method is still composing, drawn at the cursor but not sent yet.
+    private var composing = ""
+    /// Button held down while the running program receives the mouse; nil during normal selection.
+    private var reportedButton: Int?
+    private var lastReportedCell: CellPos?
+    private var wheelRemainder: CGFloat = 0
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -713,16 +719,18 @@ private final class TerminalGridNSView: NSView {
             col = 0
             while col < colCount {
                 let cell = rowCells[col]
-                if cell.char == " " && !cell.style.isUnderline {
+                if cell.isSpacer || cell.style.isHidden || (cell.char == " " && !cell.style.isUnderline && !cell.style.isStruck) {
                     col += 1
                     continue
                 }
                 let style = cell.style
                 var runChars: [Character] = [cell.char]
                 var runEnd = col + 1
-                while runEnd < colCount {
+                // Only ASCII is sure to match the cell width; anything else is placed by itself so the columns stay aligned
+                while !cell.char.isASCII, runEnd < colCount, rowCells[runEnd].isSpacer { runEnd += 1 }
+                while cell.char.isASCII, runEnd < colCount {
                     let next = rowCells[runEnd]
-                    if next.style == style && (next.char != " " || style.isUnderline) {
+                    if next.style == style && !next.isSpacer && next.char.isASCII && (next.char != " " || style.isUnderline || style.isStruck) {
                         runChars.append(next.char)
                         runEnd += 1
                     } else {
@@ -753,6 +761,10 @@ private final class TerminalGridNSView: NSView {
                     ctx.setFillColor(fgColor.cgColor)
                     ctx.fill(ulRect)
                 }
+                if style.isStruck {
+                    ctx.setFillColor(fgColor.cgColor)
+                    ctx.fill(CGRect(x: runX, y: rowY + baselineOffset - 4, width: CGFloat(runEnd - col) * cellWidth, height: 1))
+                }
                 col = runEnd
             }
 
@@ -770,7 +782,7 @@ private final class TerminalGridNSView: NSView {
                     ctx.fill(cursorRect)
                     if cursorCol < colCount {
                         let ch = rowCells[cursorCol].char
-                        if ch != " " {
+                        if ch != " ", !rowCells[cursorCol].isSpacer {
                             let attrs: [NSAttributedString.Key: Any] = [
                                 .font: fontForStyle(rowCells[cursorCol].style),
                                 .foregroundColor: Self.defaultBGColor,
@@ -784,6 +796,17 @@ private final class TerminalGridNSView: NSView {
                     ctx.setStrokeColor(Self.cursorColor.cgColor)
                     ctx.setLineWidth(1.0)
                     ctx.stroke(cursorRect.insetBy(dx: 0.5, dy: 0.5))
+                }
+                if !composing.isEmpty {
+                    let line = CTLineCreateWithAttributedString(NSAttributedString(string: composing, attributes: [
+                        .font: regularFont,
+                        .foregroundColor: Self.defaultFGColor,
+                        .underlineStyle: NSUnderlineStyle.single.rawValue,
+                    ]))
+                    ctx.setFillColor(Self.defaultBGColor.cgColor)
+                    ctx.fill(CGRect(x: cursorRect.minX, y: rowY, width: CTLineGetTypographicBounds(line, nil, nil, nil), height: cellHeight))
+                    ctx.textPosition = CGPoint(x: cursorRect.minX, y: rowY + baselineOffset)
+                    CTLineDraw(line, ctx)
                 }
             }
         }
@@ -846,9 +869,65 @@ private final class TerminalGridNSView: NSView {
         return true
     }
 
+    /// Sends the mouse to a program that asked for it (vim, htop, tmux). Holding Shift or Option selects text instead.
+    private func report(_ event: NSEvent, button: Int, isRelease: Bool = false, isMotion: Bool = false) -> Bool {
+        let flags = event.modifierFlags
+        let mode = session.withGrid { (mode: $0.mouseMode, sgr: $0.mouseUsesSGR, top: $0.scrollbackCount, rows: $0.rows) }
+        guard mode.mode > 0, !flags.contains(.shift), !flags.contains(.option) else { return false }
+        let cell = cellPosition(for: event)
+        let row = cell.row - mode.top
+        guard row >= 0, row < mode.rows else { return false }
+        if isMotion, mode.mode < 1002 || cell == lastReportedCell { return true }
+        lastReportedCell = cell
+        let code = button + (flags.contains(.control) ? 16 : 0) + (isMotion ? 32 : 0)
+        if mode.sgr {
+            session.write("\u{1B}[<\(code);\(cell.col + 1);\(row + 1)\(isRelease ? "m" : "M")")
+        } else if cell.col < 223, row < 223 {
+            session.writeBytes([0x1B, 0x5B, 0x4D, UInt8(32 + (isRelease ? 3 : code)), UInt8(33 + cell.col), UInt8(33 + row)])
+        }
+        return true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard let button = reportedButton else { return }
+        reportedButton = nil
+        _ = report(event, button: button, isRelease: true)
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let state = session.withGrid { (mouse: $0.mouseMode > 0, alternate: $0.isUsingAlternateScreen, appCursor: $0.applicationCursorKeys) }
+        guard state.mouse || state.alternate, event.scrollingDeltaY != 0 else {
+            super.scrollWheel(with: event)
+            return
+        }
+        // A full-screen program has no scrollback, so the wheel goes to the program
+        wheelRemainder += event.hasPreciseScrollingDeltas ? event.scrollingDeltaY / cellHeight : event.scrollingDeltaY
+        let lines = Int(wheelRemainder.rounded(.towardZero))
+        wheelRemainder -= CGFloat(lines)
+        for _ in 0..<min(abs(lines), 20) {
+            if state.mouse {
+                lastReportedCell = nil
+                _ = report(event, button: lines > 0 ? 64 : 65)
+            } else {
+                session.write((state.appCursor ? "\u{1B}O" : "\u{1B}[") + (lines > 0 ? "A" : "B"))
+            }
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        if report(event, button: 0) {
+            reportedButton = 0
+            return
+        }
         let pos = cellPosition(for: event)
+        if event.clickCount == 3 {
+            let cols = session.withGrid { $0.cols }
+            selectionAnchor = CellPos(row: pos.row, col: 0)
+            selectionHead = CellPos(row: pos.row, col: cols - 1)
+            needsDisplay = true
+            return
+        }
         if event.clickCount == 2, let rowCells = session.withGrid({ $0.line(at: pos.row) }) {
             // Double-click selects contiguous word
             let isWordChar: (Character) -> Bool = { ch in
@@ -872,164 +951,213 @@ private final class TerminalGridNSView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if let button = reportedButton {
+            _ = report(event, button: button, isMotion: true)
+            return
+        }
+        autoscroll(with: event)
         selectionHead = cellPosition(for: event)
         needsDisplay = true
     }
 
     override func becomeFirstResponder() -> Bool {
+        if session.withGrid({ $0.reportsFocus }) { session.write("\u{1B}[I") }
         needsDisplay = true
         return true
     }
 
     override func resignFirstResponder() -> Bool {
+        if session.withGrid({ $0.reportsFocus }) { session.write("\u{1B}[O") }
+        composing = ""
         needsDisplay = true
         return true
     }
 
-    // MARK: - Keyboard, Paste (Bracketed), Copy, Clear & Full VT100 Key Encoding
+    // MARK: - Edit Menu
 
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        if flags == .command, let chars = event.charactersIgnoringModifiers?.lowercased() {
-            switch chars {
-            case "v":
-                if let paste = NSPasteboard.general.string(forType: .string), !paste.isEmpty {
-                    forceScrollToBottomOnNextSync = true
-                    if session.withGrid({ $0.bracketedPasteMode }) {
-                        session.write("\u{1B}[200~\(paste)\u{1B}[201~")
-                    } else {
-                        session.write(paste)
-                    }
-                    scrollToBottomNow()
-                    return true
-                }
-            case "k":
-                selectionAnchor = nil
-                selectionHead = nil
-                session.clearScreen()
-                return true
-            case "c":
-                if let (start, end) = normalizedSelectionRange() {
-                    let selected = session.withGrid {
-                        $0.extractText(
-                            startRow: start.row,
-                            startCol: start.col,
-                            endRow: end.row,
-                            endCol: end.col
-                        )
-                    }
-                    if !selected.isEmpty {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(selected, forType: .string)
-                        return true
-                    }
-                }
-                return false
-            case "j":
-                // Let SwiftUI's ⌘J command toggle the terminal panel
-                return false
-            default:
-                break
-            }
-        }
-        return super.performKeyEquivalent(with: event)
+    // ⌘C, ⌘V and ⌘A arrive through the Edit menu, which picks the view that has focus. Catching them in
+    // `performKeyEquivalent` took them away from the code editor: AppKit offers that to every view in the
+    // window, focused or not.
+
+    @objc func paste(_ sender: Any?) {
+        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { return }
+        forceScrollToBottomOnNextSync = true
+        session.paste(text)
+        scrollToBottomNow()
     }
 
-    override func keyDown(with event: NSEvent) {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+    @objc func copy(_ sender: Any?) {
+        guard let (start, end) = normalizedSelectionRange() else { return }
+        let selected = session.withGrid {
+            $0.extractText(startRow: start.row, startCol: start.col, endRow: end.row, endCol: end.col)
+        }
+        guard !selected.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(selected, forType: .string)
+    }
 
-        if flags.contains(.command) {
+    override func selectAll(_ sender: Any?) {
+        let (rows, cols) = session.withGrid { ($0.totalLineCount, $0.cols) }
+        selectionAnchor = CellPos(row: 0, col: 0)
+        selectionHead = CellPos(row: rows - 1, col: cols - 1)
+        needsDisplay = true
+    }
+
+    func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        item.action == #selector(copy(_:)) ? normalizedSelectionRange() != nil : true
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        // Control keys belong to the shell, even when a menu item uses the same one
+        if window?.firstResponder === self, event.modifierFlags.intersection([.command, .control]) == .control {
+            keyDown(with: event)
+            return true
+        }
+        guard window?.firstResponder === self,
+              event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command else {
+            return super.performKeyEquivalent(with: event)
+        }
+        if event.charactersIgnoringModifiers?.lowercased() == "k" {
+            clearSelection()
+            session.clearScreen()
+            return true
+        }
+        // Same line editing keys as VS Code's terminal
+        switch event.keyCode {
+        case 123: session.writeBytes([0x01]) // ⌘← start of line
+        case 124: session.writeBytes([0x05]) // ⌘→ end of line
+        case 51: session.writeBytes([0x15]) // ⌘⌫ delete the line
+        default: return super.performKeyEquivalent(with: event)
+        }
+        return true
+    }
+
+    private func clearSelection() {
+        guard selectionAnchor != nil else { return }
+        selectionAnchor = nil
+        selectionHead = nil
+        needsDisplay = true
+    }
+
+    // MARK: - Keyboard
+
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command) {
             super.keyDown(with: event)
             return
         }
-
-        // Clear visual selection on typing
-        if selectionAnchor != nil {
-            selectionAnchor = nil
-            selectionHead = nil
-            needsDisplay = true
+        clearSelection()
+        if !session.isRunning {
+            if event.keyCode == 36 { session.start(in: session.currentDirectory) }
+            return
         }
+        // While an input method is composing, every key belongs to it
+        if composing.isEmpty, let bytes = encodedKey(event) {
+            send(bytes)
+        } else {
+            interpretKeyEvents([event])
+        }
+    }
+
+    private func send(_ bytes: [UInt8]) {
         forceScrollToBottomOnNextSync = true
+        if bytes == [0x03] { session.sendInterrupt() } else { session.writeBytes(bytes) }
+        scrollToBottomNow()
+    }
 
-        // Control-key combinations (Ctrl+C -> SIGINT, Ctrl+D -> EOT, Ctrl+L -> clear, etc.)
-        if flags.contains(.control), let raw = event.charactersIgnoringModifiers?.lowercased(), let scalar = raw.unicodeScalars.first {
-            if scalar == "c" {
-                session.sendInterrupt()
-                scrollToBottomNow()
-                return
-            }
-            if scalar.value >= 0x61 && scalar.value <= 0x7A {
-                session.writeBytes([UInt8(scalar.value & 0x1F)])
-                scrollToBottomNow()
-                return
-            }
-            if scalar == "[" {
-                session.writeBytes([0x1B])
-                return
-            }
-            if scalar == "\\" {
-                session.writeBytes([0x1C])
-                return
-            }
-            if scalar == "]" {
-                session.writeBytes([0x1D])
-                return
-            }
+    /// Bytes for control, arrow and function keys. Everything else is text and goes through the input method.
+    private func encodedKey(_ event: NSEvent) -> [UInt8]? {
+        let flags = event.modifierFlags
+        let shift = flags.contains(.shift), option = flags.contains(.option), control = flags.contains(.control)
+        let modifier = 1 + (shift ? 1 : 0) + (option ? 2 : 0) + (control ? 4 : 0)
+
+        func cursorKey(_ letter: String) -> [UInt8] {
+            if modifier > 1 { return Array("\u{1B}[1;\(modifier)\(letter)".utf8) }
+            return Array(((session.withGrid { $0.applicationCursorKeys }) ? "\u{1B}O" : "\u{1B}[").utf8) + Array(letter.utf8)
+        }
+        func tilde(_ number: Int) -> [UInt8] {
+            Array((modifier > 1 ? "\u{1B}[\(number);\(modifier)~" : "\u{1B}[\(number)~").utf8)
         }
 
-        let appCursor = session.withGrid { $0.applicationCursorKeys }
         switch event.keyCode {
-        case 36, 76: // Return / Keypad Enter
-            session.writeBytes([0x0D])
-            scrollToBottomNow()
-            return
-        case 51: // Backspace (Mac Delete) -> DEL (0x7F)
-            session.writeBytes([0x7F])
-            return
-        case 117: // Forward Delete
-            session.write("\u{1B}[3~")
-            return
-        case 48: // Tab (Shift+Tab sends BackTab CSI Z)
-            if flags.contains(.shift) {
-                session.write("\u{1B}[Z")
-            } else {
-                session.writeBytes([0x09])
-            }
-            return
-        case 53: // Escape
-            session.writeBytes([0x1B])
-            return
-        case 126: // Up Arrow
-            session.write(appCursor ? "\u{1B}OA" : "\u{1B}[A")
-            return
-        case 125: // Down Arrow
-            session.write(appCursor ? "\u{1B}OB" : "\u{1B}[B")
-            return
-        case 124: // Right Arrow
-            session.write(appCursor ? "\u{1B}OC" : "\u{1B}[C")
-            return
-        case 123: // Left Arrow
-            session.write(appCursor ? "\u{1B}OD" : "\u{1B}[D")
-            return
-        case 115: // Home
-            session.write(appCursor ? "\u{1B}OH" : "\u{1B}[H")
-            return
-        case 119: // End
-            session.write(appCursor ? "\u{1B}OF" : "\u{1B}[F")
-            return
-        case 116: // Page Up
-            session.write("\u{1B}[5~")
-            return
-        case 121: // Page Down
-            session.write("\u{1B}[6~")
-            return
-        default:
-            break
+        case 36, 76: return option ? [0x1B, 0x0D] : [0x0D]
+        case 51: return option ? [0x1B, 0x7F] : [control ? 0x08 : 0x7F]
+        case 48: return shift ? Array("\u{1B}[Z".utf8) : [0x09]
+        case 53: return [0x1B]
+        case 126: return cursorKey("A")
+        case 125: return cursorKey("B")
+        case 124: return modifier == 3 ? [0x1B, 0x66] : cursorKey("C") // ⌥→ next word
+        case 123: return modifier == 3 ? [0x1B, 0x62] : cursorKey("D") // ⌥← previous word
+        case 115: return cursorKey("H")
+        case 119: return cursorKey("F")
+        case 117: return tilde(3)
+        case 116: return tilde(5)
+        case 121: return tilde(6)
+        case 122, 120, 99, 118: // F1–F4
+            let letter = [122: "P", 120: "Q", 99: "R", 118: "S"][event.keyCode]!
+            return Array((modifier > 1 ? "\u{1B}[1;\(modifier)\(letter)" : "\u{1B}O\(letter)").utf8)
+        case 96, 97, 98, 100, 101, 109, 103, 111: // F5–F12
+            return tilde([96: 15, 97: 17, 98: 18, 100: 19, 101: 20, 109: 21, 103: 23, 111: 24][event.keyCode]!)
+        default: break
         }
 
-        if let chars = event.characters, !chars.isEmpty {
-            session.write(chars)
-            scrollToBottomNow()
+        guard control, let scalar = event.charactersIgnoringModifiers?.lowercased().unicodeScalars.first else { return nil }
+        let code: UInt8
+        switch scalar {
+        case "a"..."z", "[", "\\", "]": code = UInt8(scalar.value & 0x1F)
+        case " ", "@", "2": code = 0
+        case "^", "6": code = 0x1E
+        case "_", "-", "/": code = 0x1F
+        default: return nil
         }
+        return option ? [0x1B, code] : [code]
+    }
+
+    // MARK: - Text Input (Accents, Emoji, Chinese, Japanese, Hindi…)
+
+    func insertText(_ string: Any, replacementRange: NSRange) {
+        composing = ""
+        let text = (string as? NSAttributedString)?.string ?? string as? String ?? ""
+        send(Array(text.utf8))
+        needsDisplay = true
+    }
+
+    override func doCommand(by selector: Selector) {
+        // Keys that mean something to the shell were already sent; swallowing the rest avoids the system beep
+    }
+
+    func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        composing = (string as? NSAttributedString)?.string ?? string as? String ?? ""
+        needsDisplay = true
+    }
+
+    func unmarkText() {
+        composing = ""
+        needsDisplay = true
+    }
+
+    func hasMarkedText() -> Bool { !composing.isEmpty }
+
+    func markedRange() -> NSRange {
+        composing.isEmpty ? NSRange(location: NSNotFound, length: 0) : NSRange(location: 0, length: composing.utf16.count)
+    }
+
+    func selectedRange() -> NSRange { NSRange(location: composing.utf16.count, length: 0) }
+
+    func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? { nil }
+
+    func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
+
+    func characterIndex(for point: NSPoint) -> Int { NSNotFound }
+
+    func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        let (row, col) = session.withGrid { ($0.absoluteCursorRow, $0.cursorCol) }
+        let cell = NSRect(
+            x: horizontalInset + CGFloat(col) * cellWidth,
+            y: verticalInset + CGFloat(row) * cellHeight,
+            width: cellWidth,
+            height: cellHeight
+        )
+        return window?.convertToScreen(convert(cell, to: nil)) ?? .zero
     }
 }

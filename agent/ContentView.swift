@@ -153,7 +153,7 @@ struct ContentView: View {
                 onDeleteThread: deleteThread,
                 onExportThread: beginMarkdownExport
             )
-            .navigationSplitViewColumnWidth(min: 236, ideal: 268, max: 360)
+            .navigationSplitViewColumnWidth(min: 264, ideal: 304, max: 420)
             .toolbar(removing: .sidebarToggle)
         } detail: {
             ZStack {
@@ -215,6 +215,11 @@ struct ContentView: View {
             )
             GlobalHotKeyService.shared.configure {
                 QuickAskPanelController.shared.toggle()
+            }
+        }
+        .onChange(of: editorStore.sidebarRevealCount) {
+            if columnVisibility == .detailOnly {
+                withAnimation(.snappy(duration: 0.22)) { columnVisibility = .all }
             }
         }
         .onChange(of: editorStore.rootURL?.path) { _, newPath in
@@ -456,6 +461,7 @@ struct ContentView: View {
                 thread: thread,
                 runtime: runtime,
                 bottomInset: max(124, dockHeight + 22) + (showTerminalHere ? terminalHeight : 0),
+                topInset: isSidePanel ? 60 : 24, // clears the new-chat button
                 onForkThread: { forked in
                     selectedThread = forked
                 }
@@ -507,7 +513,8 @@ struct ContentView: View {
                         runtime: runtime,
                         isHeroCentered: isEmpty && !showTerminalHere && !isSidePanel,
                         onSend: { sendDraft(in: thread) },
-                        onStop: { runtime.stopGenerating() }
+                        onStop: { runtime.stopGenerating() },
+                        onSendQueued: { runtime.sendQueuedMessageNow(id: $0, in: thread, modelContext: modelContext) }
                     )
                     .onGeometryChange(for: CGFloat.self) { proxy in
                         proxy.size.height

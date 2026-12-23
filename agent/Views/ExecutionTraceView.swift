@@ -3,49 +3,107 @@
 //  agent
 //
 
-import Foundation
+import AppKit
+import QuartzCore
 import SwiftUI
 
-// MARK: - Active Progress Pulse Dot (MUVX Copilot-style, Apple-Native SwiftUI)
+// MARK: - Working Animations
+//
+// Core Animation runs these outside the app. As repeating SwiftUI animations they redrew the view graph
+// on the main thread for every frame, 5-8% CPU for as long as the agent worked.
+
+/// A layer-backed view that adds its endless animations again whenever it returns to a window.
+class LoopingLayerView: NSView {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { restart() }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        restart()
+    }
+
+    override func layout() {
+        super.layout()
+        restart()
+    }
+
+    final func restart() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        effectiveAppearance.performAsCurrentDrawingAppearance { configure() }
+        CATransaction.commit()
+    }
+
+    /// Sets colors and frames, and adds the animations.
+    func configure() {}
+
+    static func loop(_ keyPath: String, from: Any, to: Any, duration: Double, reverses: Bool = false) -> CABasicAnimation {
+        let animation = CABasicAnimation(keyPath: keyPath)
+        animation.fromValue = from
+        animation.toValue = to
+        animation.duration = duration
+        animation.autoreverses = reverses
+        animation.repeatCount = .infinity
+        animation.timingFunction = CAMediaTimingFunction(name: reverses ? .easeInEaseOut : .easeOut)
+        return animation
+    }
+}
 
 /// Minimal 14×14pt live progress dot: solid accent core with a soft expanding halo.
-/// Respects macOS Reduce Motion automatically.
 struct ActivePulseDot: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isAnimating = false
 
     var body: some View {
-        ZStack {
-            if !reduceMotion {
-                Circle()
-                    .fill(Color.accentColor.opacity(0.28))
-                    .frame(width: 7, height: 7)
-                    .scaleEffect(isAnimating ? 2.0 : 0.95)
-                    .opacity(isAnimating ? 0 : 0.85)
-                    .animation(
-                        .easeOut(duration: 1.45).repeatForever(autoreverses: false),
-                        value: isAnimating
-                    )
+        Group {
+            if reduceMotion {
+                Circle().fill(Color.accentColor.opacity(0.9)).frame(width: 6.5, height: 6.5)
+            } else {
+                PulseLayers()
             }
-
-            Circle()
-                .fill(Color.accentColor)
-                .frame(width: 6.5, height: 6.5)
-                .opacity(reduceMotion ? 0.9 : (isAnimating ? 0.65 : 1.0))
-                .animation(
-                    reduceMotion ? nil : .easeInOut(duration: 1.2).repeatForever(autoreverses: true),
-                    value: isAnimating
-                )
         }
         .frame(width: 14, height: 14)
-        .onAppear {
-            isAnimating = true
+        .accessibilityHidden(true)
+    }
+
+    private struct PulseLayers: NSViewRepresentable {
+        func makeNSView(context: Context) -> DotView { DotView() }
+        func updateNSView(_ view: DotView, context: Context) {}
+    }
+
+    private final class DotView: LoopingLayerView {
+        private let halo = CALayer()
+        private let core = CALayer()
+
+        override func configure() {
+            guard let layer else { return }
+            let accent = NSColor.controlAccentColor
+            let center = CGPoint(x: bounds.midX, y: bounds.midY)
+            for (dot, size, color) in [(halo, 7.0, accent.withAlphaComponent(0.28)), (core, 6.5, accent)] {
+                if dot.superlayer == nil { layer.addSublayer(dot) }
+                dot.bounds = CGRect(x: 0, y: 0, width: size, height: size)
+                dot.cornerRadius = size / 2
+                dot.position = center
+                dot.backgroundColor = color.cgColor
+            }
+            halo.add(Self.loop("transform.scale", from: 0.95, to: 2.0, duration: 1.45), forKey: "scale")
+            halo.add(Self.loop("opacity", from: 0.85, to: 0, duration: 1.45), forKey: "fade")
+            core.add(Self.loop("opacity", from: 1, to: 0.65, duration: 1.2, reverses: true), forKey: "fade")
         }
     }
 }
 
-// MARK: - Subtle Shimmer Label (Active Working Status)
-
+/// Status text with a highlight sweeping across it while work goes on.
 struct ShimmerLabel: View {
     let text: String
     let isActive: Bool
@@ -55,39 +113,35 @@ struct ShimmerLabel: View {
     @Environment(\.appearsActive) private var appearsActive
 
     var body: some View {
-        if isActive && !reduceMotion && appearsActive {
-            TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { context in
-                let period = 1.9
-                let phase = context.date.timeIntervalSinceReferenceDate
-                    .truncatingRemainder(dividingBy: period) / period
-                let sweep = CGFloat(phase) * 2.4 - 0.7
-                let stop0 = min(1, max(0, sweep - 0.25))
-                let stop1 = min(1, max(stop0, sweep))
-                let stop2 = min(1, max(stop1, sweep + 0.25))
-
-                Text(text)
-                    .font(font)
-                    .foregroundStyle(.secondary)
-                    .overlay {
-                        LinearGradient(
-                            stops: [
-                                .init(color: .clear, location: stop0),
-                                .init(color: .primary.opacity(0.72), location: stop1),
-                                .init(color: .clear, location: stop2),
-                            ],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        )
-                        .mask(
-                            Text(text)
-                                .font(font)
-                        )
-                    }
+        Text(text)
+            .font(font)
+            .foregroundStyle(.secondary)
+            .overlay {
+                if isActive && !reduceMotion && appearsActive {
+                    Sweep().mask(Text(text).font(font)).accessibilityHidden(true)
+                }
             }
-        } else {
-            Text(text)
-                .font(font)
-                .foregroundStyle(.secondary)
+    }
+
+    private struct Sweep: NSViewRepresentable {
+        func makeNSView(context: Context) -> SweepView { SweepView() }
+        func updateNSView(_ view: SweepView, context: Context) {}
+    }
+
+    private final class SweepView: LoopingLayerView {
+        private let gradient = CAGradientLayer()
+
+        override func configure() {
+            guard let layer else { return }
+            if gradient.superlayer == nil { layer.addSublayer(gradient) }
+            let ink = NSColor.labelColor
+            gradient.colors = [ink.withAlphaComponent(0), ink.withAlphaComponent(0.72), ink.withAlphaComponent(0)].map(\.cgColor)
+            gradient.startPoint = CGPoint(x: 0, y: 0.5)
+            gradient.endPoint = CGPoint(x: 1, y: 0.5)
+            gradient.frame = bounds
+            let sweep = Self.loop("locations", from: [-0.95, -0.7, -0.45], to: [1.45, 1.7, 1.95], duration: 1.9)
+            sweep.timingFunction = CAMediaTimingFunction(name: .linear)
+            gradient.add(sweep, forKey: "sweep")
         }
     }
 }
@@ -118,6 +172,17 @@ struct InlineWorkingLine: View {
 
 // MARK: - Inline ThinkingRunView (Apple macOS 27 HIG Content Layer + MUVX Copilot Pattern)
 
+/// What the user folded or opened. Kept outside the views, because messages far off screen are rebuilt.
+@Observable
+final class FoldMemory {
+    static let shared = FoldMemory()
+    var closedRuns: Set<String> = []
+    /// Tool steps and long prompts shown in full.
+    var opened: Set<String> = []
+    /// What reverting a tool step answered.
+    var reverted: [String: String] = [:]
+}
+
 /// Interleaved inline thinking & tool-execution run:
 /// - Zero background card or Liquid Glass in the content layer (Apple macOS 27 HIG).
 /// - Strict 2-column internal alignment grid starting flush at `x = 0` (zero negative padding or
@@ -137,22 +202,21 @@ struct ThinkingRunView: View {
     let showTelemetryFooter: Bool
 
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(AgentRuntime.self) private var runtime: AgentRuntime?
     @AppStorage("responseTextScale") private var textScaleRaw: String = ResponseTextScale.standard.rawValue
-    @State private var isOpen: Bool = true
-    @State private var expandedToolIDs: Set<String> = []
-    @State private var hoveredToolID: String? = nil
-    @State private var revertedToolIDs: [String: String] = [:]
-    @State private var inspectedDiffSnapshot: EditCheckpointStore.CheckpointDiffSnapshot? = nil
-    @State private var inspectedDiffStepID: String? = nil
+    @State private var folds = FoldMemory.shared
     @State private var isHovered: Bool = false
+
+    private var foldID: String { segments.first?.id ?? "" }
+    private var isOpen: Bool { !folds.closedRuns.contains(foldID) }
 
     private var traceFontSize: CGFloat {
         (ResponseTextScale(rawValue: textScaleRaw) ?? .standard).bodyFontSize - 0.5
     }
 
-    private let gutterWidth: CGFloat = 16
-    private let columnSpacing: CGFloat = 10
+    fileprivate static let gutterWidth: CGFloat = 16
+    fileprivate static let columnSpacing: CGFloat = 10
+    private var gutterWidth: CGFloat { Self.gutterWidth }
+    private var columnSpacing: CGFloat { Self.columnSpacing }
 
     init(
         segments: [ThinkingRunSegment],
@@ -225,7 +289,7 @@ struct ThinkingRunView: View {
             // Full-scale flush disclosure trigger matching chat reading typography
             Button {
                 withAnimation(.snappy(duration: 0.22)) {
-                    isOpen.toggle()
+                    if folds.closedRuns.remove(foldID) == nil { folds.closedRuns.insert(foldID) }
                 }
             } label: {
                 HStack(spacing: columnSpacing) {
@@ -287,14 +351,16 @@ struct ThinkingRunView: View {
                         ForEach(Array(segments.enumerated()), id: \.element.id) { index, segment in
                             switch segment {
                             case .reasoning(_, let text, _):
-                                reasoningRailRow(
-                                    text: text,
-                                    isStreamingSegment: isActive && index == segments.count - 1
-                                )
+                                let isStreaming = isActive && index == segments.count - 1
+                                ParkedOffscreen(keepsAlive: isStreaming) {
+                                    ReasoningRow(text: text, isStreamingSegment: isStreaming, traceFontSize: traceFontSize).equatable()
+                                }
                             case .tools(_, let steps):
                                 VStack(alignment: .leading, spacing: 8) {
                                     ForEach(steps) { step in
-                                        toolRailRow(step)
+                                        ParkedOffscreen(keepsAlive: step.status == .running) {
+                                            ToolStepRow(step: step, traceFontSize: traceFontSize).equatable()
+                                        }
                                     }
                                 }
                             }
@@ -313,25 +379,78 @@ struct ThinkingRunView: View {
         .onChange(of: isActive) { wasActive, nowActive in
             if !wasActive && nowActive && !isOpen {
                 withAnimation(.snappy(duration: 0.2)) {
-                    isOpen = true
-                }
-            }
-        }
-        .sheet(item: $inspectedDiffSnapshot) { snapshot in
-            DiffInspectorSheet(snapshot: snapshot) { statusMessage in
-                if let stepID = inspectedDiffStepID {
-                    withAnimation(.snappy(duration: 0.18)) {
-                        revertedToolIDs[stepID] = statusMessage
-                    }
+                    _ = folds.closedRuns.remove(foldID)
                 }
             }
         }
     }
 
-    // MARK: - Reasoning Row (6pt Dot Centered Inside the 14pt Gutter — Zero Negative Offsets)
+    // MARK: - Quiet Inline Telemetry Tail (Inside Expanded Rail Only)
 
-    private func reasoningRailRow(text: String, isStreamingSegment: Bool) -> some View {
-        let shouldBoundLiveStream = isStreamingSegment && text.count > 520
+    private var quietTelemetryLine: String? {
+        var parts: [String] = []
+        if let net = networkCalls.last {
+            if net.isOnDevice {
+                if let ttfb = net.ttfbMs {
+                    parts.append("On-Device · \(ttfb) ms")
+                } else {
+                    parts.append("On-Device")
+                }
+            } else {
+                var netBits: [String] = []
+                if let status = net.httpStatus { netBits.append("HTTP \(status)") }
+                if let proto = net.networkProtocol, !proto.isEmpty { netBits.append(proto) }
+                if let ttfb = net.ttfbMs { netBits.append("\(ttfb) ms TTFB") }
+                if !netBits.isEmpty {
+                    parts.append(netBits.joined(separator: " "))
+                }
+            }
+        }
+        if let usage {
+            if usage.inputTokens > 0 || usage.outputTokens > 0 {
+                parts.append("\(usage.inputTokens) in / \(usage.outputTokens) out")
+            }
+            if let tps = usage.tokensPerSecond, tps >= 1 {
+                parts.append(String(format: "%.0f tok/s", tps))
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    private func quietTelemetryRailRow(_ summary: String) -> some View {
+        HStack(alignment: .center, spacing: columnSpacing) {
+            ZStack {
+                Circle()
+                    .fill(Color.secondary.opacity(0.35))
+                    .frame(width: 4.5, height: 4.5)
+            }
+            .frame(width: gutterWidth, height: 14)
+
+            Text(summary)
+                .font(.system(size: 11, design: .monospaced).monospacedDigit())
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+        }
+        .padding(.top, 2)
+    }
+}
+
+// MARK: - Rows of a Run
+//
+// Separate views that compare equal, so a new token redraws only the row it belongs to. As plain functions,
+// every token rebuilt every earlier step and parsed all earlier reasoning as Markdown again.
+
+/// 6pt dot centered in the gutter, reasoning text beside it.
+private struct ReasoningRow: View, Equatable {
+    let text: String
+    let isStreamingSegment: Bool
+    let traceFontSize: CGFloat
+
+    private var gutterWidth: CGFloat { ThinkingRunView.gutterWidth }
+    private var columnSpacing: CGFloat { ThinkingRunView.columnSpacing }
+
+    var body: some View {
+        let shouldBoundLiveStream = isStreamingSegment && text.utf8.count > 520
         let reasoningInk = Theme.inkSoft
 
         return HStack(alignment: .top, spacing: columnSpacing) {
@@ -345,7 +464,7 @@ struct ThinkingRunView: View {
             Group {
                 if shouldBoundLiveStream {
                     ScrollView(.vertical) {
-                        formattedReasoningText(text, isStreaming: true)
+                        formattedReasoningText(liveTail, isStreaming: true)
                             .font(.system(size: traceFontSize, weight: .regular))
                             .lineSpacing(5.5)
                             .foregroundStyle(reasoningInk)
@@ -355,7 +474,7 @@ struct ThinkingRunView: View {
                     .defaultScrollAnchor(.bottom, for: .sizeChanges)
                     .scrollEdgeEffectStyle(.soft, for: .vertical)
                     .scrollIndicators(.hidden)
-                    .frame(maxHeight: 220)
+                    .frame(minHeight: text.utf8.count > 2_400 ? 220 : nil, maxHeight: 220)
                 } else {
                     formattedReasoningText(text, isStreaming: isStreamingSegment)
                         .font(.system(size: traceFontSize, weight: .regular))
@@ -366,6 +485,17 @@ struct ThinkingRunView: View {
                 }
             }
         }
+    }
+
+    /// The end of a long thought. Laying out all of it for every token gets slower as the thought grows, and
+    /// the box shows about ten lines. The start moves in steps, so the text does not reflow on every update.
+    private var liveTail: String {
+        let bytes = text.utf8
+        guard bytes.count > 3_000 else { return text }
+        let cut = (bytes.count - 1_500) / 1_500 * 1_500
+        let start = bytes.index(bytes.startIndex, offsetBy: cut)
+        guard let lineBreak = bytes[start...].firstIndex(where: { $0 == 10 || $0 == 32 }) else { return text }
+        return "…" + text[lineBreak...]
     }
 
     /// Formats `**Heading**` markers inside completed reasoning traces cleanly without raw asterisks.
@@ -381,8 +511,24 @@ struct ThinkingRunView: View {
         }
         return Text(trimmed)
     }
+}
 
-    // MARK: - Elevated Obsidian Tool Card (Aligned to Main Timeline Rail)
+private struct ToolStepRow: View, Equatable {
+    let step: TraceStep
+    let traceFontSize: CGFloat
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(AgentRuntime.self) private var runtime: AgentRuntime?
+    @State private var folds = FoldMemory.shared
+    @State private var isHovered = false
+    @State private var inspectedDiffSnapshot: EditCheckpointStore.CheckpointDiffSnapshot?
+
+    nonisolated static func == (a: Self, b: Self) -> Bool {
+        a.step == b.step && a.traceFontSize == b.traceFontSize
+    }
+
+    private var gutterWidth: CGFloat { ThinkingRunView.gutterWidth }
+    private var columnSpacing: CGFloat { ThinkingRunView.columnSpacing }
 
     private func toolAccentColor(for step: TraceStep) -> Color {
         if step.status == .running { return Color.accentColor }
@@ -400,11 +546,11 @@ struct ThinkingRunView: View {
         return Color.secondary
     }
 
-    private func toolRailRow(_ step: TraceStep) -> some View {
+    var body: some View {
         let isRunning = step.status == .running
         let isDenied = step.status == .denied
-        let isDetailOpen = expandedToolIDs.contains(step.id)
-        let isStepHovered = hoveredToolID == step.id
+        let isDetailOpen = folds.opened.contains(step.id)
+        let isStepHovered = isHovered
         let hasInspectableData = (step.detail?.isEmpty == false && step.detail != "{}") || (step.outputPreview?.isEmpty == false)
         let accent = toolAccentColor(for: step)
 
@@ -425,9 +571,9 @@ struct ThinkingRunView: View {
                     guard hasInspectableData else { return }
                     withAnimation(.snappy(duration: 0.2)) {
                         if isDetailOpen {
-                            expandedToolIDs.remove(step.id)
+                            folds.opened.remove(step.id)
                         } else {
-                            expandedToolIDs.insert(step.id)
+                            folds.opened.insert(step.id)
                         }
                     }
                 } label: {
@@ -501,7 +647,7 @@ struct ThinkingRunView: View {
                 }
                 .buttonStyle(.plain)
                 .onHover { hovering in
-                    hoveredToolID = hovering ? step.id : nil
+                    isHovered = hovering
                 }
 
                 if isDetailOpen && hasInspectableData {
@@ -562,14 +708,13 @@ struct ThinkingRunView: View {
 
                                         Spacer(minLength: 4)
 
-                                        if canRevertSingle, let path = editPath, revertedToolIDs[step.id] == nil {
+                                        if canRevertSingle, let path = editPath, folds.reverted[step.id] == nil {
                                             Button {
                                                 Task {
                                                     let snap = await CodingWorkspaceEngine.runOffCooperativePool {
                                                         EditCheckpointStore.diffAgainstCheckpoint(for: path)
                                                     }
                                                     if let snap {
-                                                        inspectedDiffStepID = step.id
                                                         inspectedDiffSnapshot = snap
                                                     }
                                                 }
@@ -588,7 +733,7 @@ struct ThinkingRunView: View {
                                             .help("Open full per-hunk Histogram diff against pre-edit checkpoint")
                                         }
 
-                                        if let revertStatus = revertedToolIDs[step.id] {
+                                        if let revertStatus = folds.reverted[step.id] {
                                             Label(revertStatus, systemImage: "arrow.uturn.backward.circle.fill")
                                                 .font(.system(size: 10.5, weight: .medium))
                                                 .foregroundStyle(.green)
@@ -600,7 +745,7 @@ struct ThinkingRunView: View {
                                                         EditCheckpointStore.revertLastBatch()
                                                     }
                                                     withAnimation(.snappy(duration: 0.18)) {
-                                                        revertedToolIDs[step.id] = result
+                                                        folds.reverted[step.id] = result
                                                     }
                                                 }
                                             } label: {
@@ -623,7 +768,7 @@ struct ThinkingRunView: View {
                                                         EditCheckpointStore.revertFile(at: path)
                                                     }
                                                     withAnimation(.snappy(duration: 0.18)) {
-                                                        revertedToolIDs[step.id] = result
+                                                        folds.reverted[step.id] = result
                                                     }
                                                 }
                                             } label: {
@@ -658,6 +803,13 @@ struct ThinkingRunView: View {
                         .padding(.vertical, 4)
                     }
                     .transition(.opacity)
+                }
+            }
+        }
+        .sheet(item: $inspectedDiffSnapshot) { snapshot in
+            DiffInspectorSheet(snapshot: snapshot) { statusMessage in
+                withAnimation(.snappy(duration: 0.18)) {
+                    folds.reverted[step.id] = statusMessage
                 }
             }
         }
@@ -758,55 +910,6 @@ struct ThinkingRunView: View {
             return Color.accentColor.opacity(colorScheme == .dark ? 0.12 : 0.08)
         }
         return .clear
-    }
-
-    // MARK: - Quiet Inline Telemetry Tail (Inside Expanded Rail Only)
-
-    private var quietTelemetryLine: String? {
-        var parts: [String] = []
-        if let net = networkCalls.last {
-            if net.isOnDevice {
-                if let ttfb = net.ttfbMs {
-                    parts.append("On-Device · \(ttfb) ms")
-                } else {
-                    parts.append("On-Device")
-                }
-            } else {
-                var netBits: [String] = []
-                if let status = net.httpStatus { netBits.append("HTTP \(status)") }
-                if let proto = net.networkProtocol, !proto.isEmpty { netBits.append(proto) }
-                if let ttfb = net.ttfbMs { netBits.append("\(ttfb) ms TTFB") }
-                if !netBits.isEmpty {
-                    parts.append(netBits.joined(separator: " "))
-                }
-            }
-        }
-        if let usage {
-            if usage.inputTokens > 0 || usage.outputTokens > 0 {
-                parts.append("\(usage.inputTokens) in / \(usage.outputTokens) out")
-            }
-            if let tps = usage.tokensPerSecond, tps >= 1 {
-                parts.append(String(format: "%.0f tok/s", tps))
-            }
-        }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
-
-    private func quietTelemetryRailRow(_ summary: String) -> some View {
-        HStack(alignment: .center, spacing: columnSpacing) {
-            ZStack {
-                Circle()
-                    .fill(Color.secondary.opacity(0.35))
-                    .frame(width: 4.5, height: 4.5)
-            }
-            .frame(width: gutterWidth, height: 14)
-
-            Text(summary)
-                .font(.system(size: 11, design: .monospaced).monospacedDigit())
-                .foregroundStyle(.tertiary)
-                .lineLimit(1)
-        }
-        .padding(.top, 2)
     }
 }
 

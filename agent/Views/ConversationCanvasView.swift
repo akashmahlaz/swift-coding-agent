@@ -8,39 +8,63 @@ import Foundation
 import SwiftData
 import SwiftUI
 
+/// Chat list. Deliberately not a `LazyVStack`: that guesses the height of rows it has not built, and every
+/// correction while pinned to the bottom could leave the viewport on empty space (a blank chat after sending).
+/// Here every height is real. Old messages load a page at a time, and `ParkedOffscreen` keeps long chats
+/// as light as a lazy list.
 struct ConversationCanvasView: View {
     let thread: AgentThread
     let runtime: AgentRuntime
     var bottomInset: CGFloat = 124
+    var topInset: CGFloat = 24
     var onForkThread: ((AgentThread) -> Void)? = nil
 
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @State private var isNearBottom: Bool = true
     @State private var isScrollable: Bool = false
     @State private var previewAttachment: StoredAttachment?
-    /// Unsent message edits. Kept here because lazy rows lose their own state when scrolled away.
+    /// Unsent message edits. Kept here because off-screen rows lose their own state.
     @State private var editDrafts: [UUID: String] = [:]
+    /// Index of the oldest loaded message, valid only for the thread it was set for.
+    @State private var loaded: (threadID: UUID, start: Int)?
+    @State private var heights = RowHeights()
+
+    private static let pageSize = 8
+    private static let rowSpacing: CGFloat = 28
+
+    private func firstLoadedIndex(count: Int) -> Int {
+        if let loaded, loaded.threadID == thread.id, loaded.start < count { return loaded.start }
+        return max(0, count - Self.pageSize)
+    }
 
     var body: some View {
+        let messages = thread.sortedMessages
+        let start = firstLoadedIndex(count: messages.count)
+
         ZStack(alignment: .bottom) {
             ScrollView {
-                // Lazy: off-screen answers cost ~5 MB each once laid out, so only build visible rows.
-                LazyVStack(alignment: .leading, spacing: 28) {
-                    ForEach(thread.sortedMessages) { message in
-                        MessageRowContainer(
-                            message: message,
-                            thread: thread,
-                            runtime: runtime,
-                            pendingEdit: $editDrafts[message.id],
-                            onPreviewAttachment: { previewAttachment = $0 },
-                            onForkThread: onForkThread
-                        )
-                        .id(message.id)
+                VStack(alignment: .leading, spacing: Self.rowSpacing) {
+                    ForEach(messages[start...]) { message in
+                        let isNewest = message.id == messages.last?.id
+                        ParkedOffscreen(keepsAlive: isNewest || editDrafts[message.id] != nil) {
+                            MessageRowContainer(
+                                message: message,
+                                thread: thread,
+                                runtime: runtime,
+                                pendingEdit: $editDrafts[message.id],
+                                onPreviewAttachment: { previewAttachment = $0 },
+                                onForkThread: onForkThread
+                            )
+                        }
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
+                            heights.values[message.id] = $0
+                            holdPositionAfterLoading()
+                        }
                     }
                 }
                 .frame(maxWidth: 720, alignment: .leading)
                 .padding(.horizontal, 36)
-                .padding(.top, 24)
+                .padding(.top, topInset)
                 .padding(.bottom, 28)
                 .frame(maxWidth: .infinity)
             }
@@ -48,21 +72,44 @@ struct ConversationCanvasView: View {
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .defaultScrollAnchor(.top, for: .alignment)
             .defaultScrollAnchor(.bottom, for: .sizeChanges)
+            .environment(\.holdScroll, { delta in
+                guard !isNearBottom, heights.firstBeforeLoading == nil else { return }
+                heights.offset += delta
+                scrollPosition.scrollTo(y: heights.offset)
+            })
             .scrollPosition($scrollPosition)
             .scrollEdgeEffectStyle(.soft, for: .vertical)
-            .onScrollGeometryChange(for: ScrollBottomState.self) { geo in
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top } action: { _, offset in
+                heights.offset = offset
+                guard let shift = heights.pendingShift else { return }
+                if offset < shift.target - heights.viewport / 2, shift.retries > 0 {
+                    // A scroll in progress overrode the move; do it again from where the scroll is now
+                    heights.pendingShift = (shift.amount, offset + shift.amount, shift.retries - 1)
+                    scrollPosition.scrollTo(y: offset + shift.amount)
+                } else {
+                    heights.pendingShift = nil
+                }
+            }
+            .onScrollGeometryChange(for: CGFloat.self) { $0.containerSize.height } action: { heights.viewport = $1 }
+            .onScrollGeometryChange(for: ChatScrollState.self) { geo in
                 let totalHeight = geo.contentSize.height + geo.contentInsets.bottom
                 let scrollable = totalHeight > geo.containerSize.height + 24
                 let distanceFromBottom = max(0, totalHeight - geo.visibleRect.maxY)
-                return ScrollBottomState(
+                return ChatScrollState(
                     isNearBottom: !scrollable || distanceFromBottom <= 80,
-                    isScrollable: scrollable
+                    isScrollable: scrollable,
+                    isNearTop: geo.visibleRect.minY < geo.containerSize.height
                 )
             } action: { _, newState in
                 isScrollable = newState.isScrollable
                 isNearBottom = newState.isNearBottom
+                if newState.isNearTop { loadOlderMessages() }
             }
-            .onChange(of: thread.id) { _, _ in
+            .onChange(of: thread.id, initial: true) { _, _ in
+                loaded = (thread.id, max(0, thread.messages.count - Self.pageSize))
+                heights.values = [:]
+                heights.firstBeforeLoading = nil
+                heights.pendingShift = nil
                 isNearBottom = true
                 if isScrollable {
                     scrollPosition.scrollTo(edge: .bottom)
@@ -77,7 +124,7 @@ struct ConversationCanvasView: View {
                 }
             }
 
-            if isScrollable && !isNearBottom && !thread.sortedMessages.isEmpty {
+            if isScrollable && !isNearBottom && !messages.isEmpty {
                 Button {
                     isNearBottom = true
                     withAnimation(.snappy(duration: 0.25)) {
@@ -101,11 +148,50 @@ struct ConversationCanvasView: View {
             AttachmentPreviewSheet(attachment: attachment)
         }
     }
+
+    /// Older messages are inserted above the viewport; move down by their height so the text being read stays put.
+    private func holdPositionAfterLoading() {
+        guard let first = heights.firstBeforeLoading else { return }
+        let messages = thread.sortedMessages
+        var added: CGFloat = 0
+        for message in messages[firstLoadedIndex(count: messages.count)...] {
+            if message.id == first { break }
+            guard let height = heights.values[message.id] else { return }
+            added += height + Self.rowSpacing
+        }
+        guard added > 0 else { return }
+        heights.firstBeforeLoading = nil
+        if !isNearBottom {
+            heights.pendingShift = (added, heights.offset + added, 3)
+            scrollPosition.scrollTo(y: heights.offset + added)
+        }
+        // Very short messages may not fill the screen yet
+        if heights.offset + added < heights.viewport { loadOlderMessages() }
+    }
+
+    private func loadOlderMessages() {
+        let messages = thread.sortedMessages
+        let start = firstLoadedIndex(count: messages.count)
+        guard start > 0, heights.firstBeforeLoading == nil else { return }
+        heights.firstBeforeLoading = messages[start].id
+        loaded = (thread.id, max(0, start - Self.pageSize))
+    }
 }
 
-private nonisolated struct ScrollBottomState: Equatable, Sendable {
+/// Measured layout. A plain class so that recording a value never redraws the list.
+private final class RowHeights {
+    var values: [UUID: CGFloat] = [:]
+    var offset: CGFloat = 0
+    var viewport: CGFloat = 0
+    var firstBeforeLoading: UUID?
+    /// A move for newly loaded messages that has not shown up in the scroll offset yet.
+    var pendingShift: (amount: CGFloat, target: CGFloat, retries: Int)?
+}
+
+private nonisolated struct ChatScrollState: Equatable, Sendable {
     let isNearBottom: Bool
     let isScrollable: Bool
+    let isNearTop: Bool
 }
 
 // MARK: - Attachment Quick Preview Lightbox
@@ -239,7 +325,9 @@ private struct MessageRowView: View {
 
     @State private var isHovered: Bool = false
     @State private var copied: Bool = false
-    @State private var isExpanded: Bool = false
+    @State private var folds = FoldMemory.shared
+
+    private var isExpanded: Bool { folds.opened.contains(message.id.uuidString) }
 
     private var isEditing: Bool {
         get { pendingEdit != nil }
@@ -298,7 +386,7 @@ private struct MessageRowView: View {
                                 if isLongUserPrompt {
                                     Button {
                                         withAnimation(.snappy(duration: 0.22)) {
-                                            isExpanded.toggle()
+                                            if folds.opened.remove(message.id.uuidString) == nil { folds.opened.insert(message.id.uuidString) }
                                         }
                                     } label: {
                                         Image(systemName: isExpanded ? "chevron.up" : "chevron.down")

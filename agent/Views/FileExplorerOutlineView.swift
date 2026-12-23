@@ -511,7 +511,7 @@ private final class FileTreeCellView: NSTableCellView {
             iconView.contentTintColor = NSColor.controlAccentColor
             titleField.font = .systemFont(ofSize: 11.5, weight: .semibold)
             titleField.stringValue = node.name.uppercased()
-            titleField.textColor = NSColor.labelColor.withAlphaComponent(0.88)
+            titleField.textColor = NSColor.labelColor
             badgeField.stringValue = ""
             badgeField.isHidden = true
             return
@@ -522,13 +522,13 @@ private final class FileTreeCellView: NSTableCellView {
             iconView.image = NSImage(systemSymbolName: "folder.fill", accessibilityDescription: nil)?
                 .withSymbolConfiguration(symbolConfig)
             iconView.contentTintColor = node.isDimmed
-                ? NSColor.secondaryLabelColor.withAlphaComponent(0.55)
+                ? NSColor.tertiaryLabelColor
                 : Theme.nsFolder
         } else {
             iconView.image = NSImage(systemSymbolName: node.language.symbolName, accessibilityDescription: nil)?
                 .withSymbolConfiguration(symbolConfig)
             iconView.contentTintColor = node.isDimmed
-                ? NSColor.secondaryLabelColor.withAlphaComponent(0.55)
+                ? NSColor.tertiaryLabelColor
                 : node.language.iconColor
         }
 
@@ -538,14 +538,14 @@ private final class FileTreeCellView: NSTableCellView {
             badgeField.textColor = gitStatus.badgeColor
             badgeField.isHidden = false
             titleField.textColor = gitStatus == .modified
-                ? NSColor(red: 0.96, green: 0.84, blue: 0.56, alpha: 1.0)
+                ? gitStatus.badgeColor
                 : (node.isDimmed ? NSColor.secondaryLabelColor : NSColor.labelColor)
         } else {
             badgeField.stringValue = ""
             badgeField.isHidden = true
             titleField.textColor = node.isDimmed
-                ? NSColor.secondaryLabelColor.withAlphaComponent(0.65)
-                : NSColor.labelColor.withAlphaComponent(0.92)
+                ? NSColor.tertiaryLabelColor
+                : NSColor.labelColor
         }
     }
 }

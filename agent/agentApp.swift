@@ -15,6 +15,12 @@ final class AgentAppDelegate: NSObject, NSApplicationDelegate {
         MemoryPressureRelief.start()
     }
 
+    weak var editorStore: WorkspaceEditorStore?
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        editorStore?.confirmUnsavedChanges() == false ? .terminateCancel : .terminateNow
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         ManagedBackgroundProcessManager.shared.stopAll()
         NativeTerminalSession.stopAllActiveSessions()
@@ -98,6 +104,7 @@ struct agentApp: App {
                 .environment(editorStore)
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
                 .onAppear {
+                    appDelegate.editorStore = editorStore
                     AgentAppBridge.shared.configure(
                         modelContainer: sharedModelContainer,
                         runtime: runtime
@@ -115,6 +122,16 @@ struct agentApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1280, height: 820)
         .commands {
+            CommandGroup(replacing: .textEditing) {
+                ForEach(EditorCommand.find) { command in
+                    Button(command.title) { command.perform() }.keyboardShortcut(command.shortcut)
+                }
+                Divider()
+                ForEach(EditorCommand.lines) { command in
+                    Button(command.title) { command.perform() }.keyboardShortcut(command.shortcut)
+                }
+            }
+
             CommandGroup(replacing: .newItem) {
                 Button("Open Folder…") {
                     editorStore.presentOpenFolderPanel()
@@ -144,6 +161,24 @@ struct agentApp: App {
                 }
                 .keyboardShortcut("w", modifiers: .command)
                 .disabled(editorStore.activeTab == nil)
+
+                Button("Next Tab") { editorStore.selectAdjacentTab(offset: 1) }
+                    .keyboardShortcut("]", modifiers: [.command, .shift])
+                    .disabled(editorStore.openTabs.count < 2)
+
+                Button("Previous Tab") { editorStore.selectAdjacentTab(offset: -1) }
+                    .keyboardShortcut("[", modifiers: [.command, .shift])
+                    .disabled(editorStore.openTabs.count < 2)
+
+                Divider()
+
+                ForEach(Array(WorkspaceSidebarMode.allCases.prefix(9).enumerated()), id: \.element) { index, mode in
+                    Button("Show \(mode.title)") { editorStore.showSidebar(mode) }
+                        .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+                }
+
+                Button("Find in Files…") { editorStore.showSidebar(.search) }
+                    .keyboardShortcut("f", modifiers: [.command, .shift])
 
                 Divider()
 

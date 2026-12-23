@@ -1,13 +1,51 @@
-# Swift Coding Agent (Silicon)
+# Silicon — Native AI Coding Agent for macOS
 
-A standalone, native macOS coding agent and workspace editor built in Swift and SwiftUI, designed for Apple Silicon with local-first intelligence algorithms, APFS copy-on-write shadow verification, and multi-provider LLM support (including on-device Apple FoundationModels).
+Silicon is an open-source, native macOS coding agent and workspace editor built with Swift and SwiftUI. Work with your code, terminal, and AI models in one app—with multi-provider support, on-device model support where available, and tools for safer code edits.
 
-> **Part of the [AgenticOS](https://github.com/akashmahlaz/AgenticOS) ecosystem — separate repository & standalone coding agent.**
-> This project belongs to the broader [AgenticOS](https://github.com/akashmahlaz/AgenticOS) collection by [@akashmahlaz](https://github.com/akashmahlaz), but it is intentionally maintained as a **separate coding agent** rather than part of the low-level hardware-control OS layer. It focuses on native macOS software engineering workflows, code intelligence, and safe speculative execution.
+![Silicon provider settings, with model providers available to connect](docs/screenshots/provider-settings.png)
 
----
+*Browse and connect model providers from Silicon’s native settings.*
 
-## Core Algorithms & Power
+> Part of the [AgenticOS ecosystem](https://github.com/akashmahlaz/AgenticOS), maintained as a separate, standalone coding-agent project.
+
+## Highlights
+
+- Native workspace with code editor, file browser, conversations, and integrated terminal.
+- Connect external/custom model providers; Apple Foundation Models support is available on compatible Apple software and hardware.
+- Built-in code search and analysis, workspace tools, MCP integration, and edit checkpoints.
+- APFS copy-on-write shadow verification can test proposed changes in an isolated workspace before promoting them.
+
+## Try it
+
+**Requirements:** Apple Silicon Mac, Xcode 27.3 or later, and macOS 27.3 or later (the project deployment target). Some model and system integrations have additional Apple platform or provider requirements. Provider credentials are needed only for providers that require them.
+
+```sh
+git clone https://github.com/akashmahlaz/swift-coding-agent.git
+cd swift-coding-agent
+open agent.xcodeproj
+```
+
+In Xcode, select the `agent` scheme and run with **⌘R**. Build from Terminal with:
+
+```sh
+xcodebuild build -project agent.xcodeproj -target agent CODE_SIGNING_ALLOWED=NO
+```
+
+The repository includes an `agentTests` target, but its test action is not currently configured for `xcodebuild test`; CI currently verifies that the app builds. Contributions that repair and enable the test workflow are welcome.
+
+## Contributing
+
+Contributions are welcome, including bug reports, tests, docs, accessibility improvements, and provider integrations. Start with [CONTRIBUTING.md](CONTRIBUTING.md), browse issues labeled [`good first issue`](https://github.com/akashmahlaz/swift-coding-agent/labels/good%20first%20issue), or open an issue to discuss a larger change. Please report security concerns privately rather than posting exploit details publicly.
+
+## Project map
+
+`agent/Runtime/` contains the agent runtime and model adapters; `agent/Services/` contains workspace and macOS integrations; `agent/Models/` defines persistence and domain types; `agent/Views/` contains SwiftUI UI; and `agentTests/` contains unit tests.
+
+## Architecture details
+
+The following sections document the project’s implementation and algorithms for contributors who want to dig deeper.
+
+### Core Algorithms & Power
 
 Every retrieval, verification, diffing, and safety algorithm below runs **natively in-process on macOS** with zero external index databases or hidden files written to your repository.
 

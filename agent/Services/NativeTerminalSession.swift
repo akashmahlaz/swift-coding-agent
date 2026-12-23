@@ -131,6 +131,8 @@ nonisolated struct TerminalCellStyle: Equatable, Hashable, Sendable {
     static let italicBit: UInt8 = 1 << 2
     static let underlineBit: UInt8 = 1 << 3
     static let inverseBit: UInt8 = 1 << 4
+    static let hiddenBit: UInt8 = 1 << 5
+    static let strikeBit: UInt8 = 1 << 6
 
     var fg: TerminalColor = .defaultFG
     var bg: TerminalColor = .defaultBG
@@ -143,6 +145,8 @@ nonisolated struct TerminalCellStyle: Equatable, Hashable, Sendable {
     var isItalic: Bool { (flags & Self.italicBit) != 0 }
     var isUnderline: Bool { (flags & Self.underlineBit) != 0 }
     var isInverse: Bool { (flags & Self.inverseBit) != 0 }
+    var isHidden: Bool { (flags & Self.hiddenBit) != 0 }
+    var isStruck: Bool { (flags & Self.strikeBit) != 0 }
 }
 
 nonisolated struct TerminalCell: Equatable, Sendable {
@@ -151,10 +155,39 @@ nonisolated struct TerminalCell: Equatable, Sendable {
 
     static let blank = TerminalCell(char: " ", style: .default)
 
+    /// Fills the columns after the first one of a wide character.
+    static let spacerCharacter: Character = "\0"
+    var isSpacer: Bool { char == Self.spacerCharacter }
+
     static func blank(style: TerminalCellStyle) -> TerminalCell {
         var s = TerminalCellStyle.default
         s.bg = style.bg
         return TerminalCell(char: " ", style: s)
+    }
+}
+
+// MARK: - Character Width
+
+/// Columns a character takes in a terminal. Programs on the other end count the same way, so a wrong
+/// answer here shifts everything after the character.
+nonisolated enum TerminalWidth {
+    /// 0 for marks that attach to the previous character, 2 for East Asian wide characters, else 1.
+    static func columns(_ scalar: UnicodeScalar) -> Int {
+        let v = scalar.value
+        if v < 0x300 { return v == 0xAD ? 0 : 1 }
+        switch scalar.properties.generalCategory {
+        case .nonspacingMark, .enclosingMark, .format: return 0
+        default: break
+        }
+        switch v {
+        case 0x1160...0x11FF: return 0
+        case 0x1100...0x115F, 0x2E80...0x303E, 0x3041...0x33FF, 0x3400...0x4DBF, 0x4E00...0xA4CF,
+             0xA960...0xA97F, 0xAC00...0xD7A3, 0xF900...0xFAFF, 0xFE30...0xFE6F, 0xFF00...0xFF60,
+             0xFFE0...0xFFE6, 0x20000...0x3FFFD:
+            return 2
+        default:
+            return scalar.properties.isEmojiPresentation ? 2 : 1
+        }
     }
 }
 
@@ -165,7 +198,8 @@ nonisolated struct TerminalCell: Equatable, Sendable {
 /// - Alternate screen buffer (`\e[?1049h` / `\e[?1049l` for `vim`, `htop`, `lazygit`, `less`, `fzf`)
 /// - Full CSI cursor movement, erase, insert/delete lines/chars, scroll margins (`DECSTBM`), reverse index
 /// - SGR 16-color, 256-color, 24-bit TrueColor, bold/dim/italic/underline/inverse
-/// - DEC Private Modes (`?1` application cursor keys, `?25` cursor visibility, `?2004` bracketed paste)
+/// - DEC Private Modes (cursor keys, autowrap, cursor visibility, mouse and focus reporting, bracketed paste)
+/// - Wide characters, DEC line drawing, tab stops, and replies to the queries programs send at startup
 /// - OSC 0/1/2 window title and OSC 7 current working directory tracking
 nonisolated final class TerminalScreenGrid {
     private static let maxScrollbackLines = 4_000
@@ -196,6 +230,8 @@ nonisolated final class TerminalScreenGrid {
         var pendingWrap: Bool = false
     }
     private var savedPrimaryCursor = SavedCursor()
+    /// Where the shell was when a full-screen program took over. Kept apart from ESC 7, which that program also uses.
+    private var cursorBeforeAlternate = SavedCursor()
     private var savedAltCursor = SavedCursor()
 
     // Active SGR style & terminal modes
@@ -203,6 +239,19 @@ nonisolated final class TerminalScreenGrid {
     private(set) var cursorVisible: Bool = true
     private(set) var applicationCursorKeys: Bool = false
     private(set) var bracketedPasteMode: Bool = false
+    /// 0 when off, otherwise the xterm mode number: 1000 clicks, 1002 drags, 1003 all motion.
+    private(set) var mouseMode: Int = 0
+    private(set) var mouseUsesSGR: Bool = false
+    private(set) var reportsFocus: Bool = false
+    private var autowrap = true
+    private var insertMode = false
+    private var lineDrawing = [false, false]
+    private var activeCharset = 0
+    private var designatingCharset: Int?
+    private var tabStops: Set<Int> = []
+    private var lastPrinted: Character = " "
+    /// Answers to queries (cursor position, device attributes), waiting to be sent to the program.
+    private var replies: [UInt8] = []
     private(set) var windowTitle: String? = nil
     private(set) var reportedWorkingDirectory: String? = nil
 
@@ -230,6 +279,14 @@ nonisolated final class TerminalScreenGrid {
         self.scrollBottom = r - 1
         self.primaryLines = Self.makeBlankGrid(rows: r, cols: c)
         self.altLines = Self.makeBlankGrid(rows: r, cols: c)
+        self.tabStops = Self.defaultTabStops
+    }
+
+    private static let defaultTabStops = Set(stride(from: 8, to: 500, by: 8))
+
+    func takeReplies() -> [UInt8] {
+        defer { replies.removeAll() }
+        return replies
     }
 
     private static func makeBlankRow(cols: Int, style: TerminalCellStyle = .default) -> [TerminalCell] {
@@ -295,7 +352,7 @@ nonisolated final class TerminalScreenGrid {
             let cStart = (r == topRow) ? min(topCol, row.count) : 0
             let cEnd = (r == botRow) ? min(botCol, row.count - 1) : (row.count - 1)
             if cStart <= cEnd && cStart < row.count {
-                let raw = String(row[cStart...cEnd].map(\.char))
+                let raw = String(row[cStart...cEnd].lazy.map(\.char).filter { $0 != TerminalCell.spacerCharacter })
                 out.append(Self.trimTrailingSpaces(raw))
             } else {
                 out.append("")
@@ -313,7 +370,7 @@ nonisolated final class TerminalScreenGrid {
         lines.reserveCapacity(total - start)
         for r in start..<total {
             guard let row = line(at: r) else { continue }
-            lines.append(Self.trimTrailingSpaces(String(row.map(\.char))))
+            lines.append(Self.trimTrailingSpaces(String(row.lazy.map(\.char).filter { $0 != TerminalCell.spacerCharacter })))
         }
         while let last = lines.last, last.isEmpty {
             lines.removeLast()
@@ -341,8 +398,22 @@ nonisolated final class TerminalScreenGrid {
         let r = max(4, min(newRows, 200))
         guard c != cols || r != rows else { return }
 
-        primaryLines = Self.resizeGrid(primaryLines, newRows: r, newCols: c)
-        altLines = Self.resizeGrid(altLines, newRows: r, newCols: c)
+        // Rows leave through the scrollback and come back from it, so resizing never loses output.
+        if r < rows {
+            let blankBelow = isUsingAlternateScreen ? 0 : max(0, rows - 1 - max(cursorRow, lastUsedPrimaryRow))
+            let pushed = rows - r - min(blankBelow, rows - r)
+            for row in primaryLines.prefix(pushed) { appendToScrollback(row) }
+            primaryLines = Array(primaryLines.dropFirst(pushed).prefix(r))
+            shiftPrimaryCursor(by: -pushed, rows: r)
+            if isUsingAlternateScreen { cursorRow = min(cursorRow, r - 1) }
+        } else if r > rows {
+            let pulled = min(r - rows, scrollback.count)
+            primaryLines = scrollback.suffix(pulled) + primaryLines
+            scrollback.removeLast(pulled)
+            shiftPrimaryCursor(by: pulled, rows: r)
+        }
+        primaryLines = Self.fit(primaryLines, rows: r, cols: c)
+        altLines = Self.fit(altLines, rows: r, cols: c)
 
         cols = c
         rows = r
@@ -353,21 +424,35 @@ nonisolated final class TerminalScreenGrid {
         pendingWrap = false
     }
 
-    private static func resizeGrid(_ grid: [[TerminalCell]], newRows: Int, newCols: Int) -> [[TerminalCell]] {
-        var resized = grid.map { row -> [TerminalCell] in
-            if row.count == newCols { return row }
-            if row.count > newCols { return Array(row.prefix(newCols)) }
-            return row + Array(repeating: TerminalCell.blank, count: newCols - row.count)
+    private var lastUsedPrimaryRow: Int {
+        primaryLines.lastIndex { $0.contains { $0 != .blank } } ?? 0
+    }
+
+    private func shiftPrimaryCursor(by delta: Int, rows: Int) {
+        func moved(_ row: Int) -> Int { max(0, min(rows - 1, row + delta)) }
+        savedPrimaryCursor.row = moved(savedPrimaryCursor.row)
+        cursorBeforeAlternate.row = moved(cursorBeforeAlternate.row)
+        if !isUsingAlternateScreen { cursorRow = moved(cursorRow) }
+    }
+
+    private static func fit(_ grid: [[TerminalCell]], rows: Int, cols: Int) -> [[TerminalCell]] {
+        var fitted = grid.prefix(rows).map { row -> [TerminalCell] in
+            if row.count == cols { return row }
+            if row.count > cols { return Array(row.prefix(cols)) }
+            return row + Array(repeating: TerminalCell.blank, count: cols - row.count)
         }
-        if resized.count > newRows {
-            resized = Array(resized.suffix(newRows))
-        } else if resized.count < newRows {
-            let needed = newRows - resized.count
-            for _ in 0..<needed {
-                resized.append(makeBlankRow(cols: newCols))
-            }
-        }
-        return resized
+        while fitted.count < rows { fitted.append(makeBlankRow(cols: cols)) }
+        return fitted
+    }
+
+    /// Clears everything but the line being typed on, like ⌘K in Terminal.
+    func clearKeepingCurrentLine() {
+        scrollback.removeAll(keepingCapacity: true)
+        guard !isUsingAlternateScreen else { return }
+        let current = primaryLines[cursorRow]
+        primaryLines = Self.makeBlankGrid(rows: rows, cols: cols)
+        primaryLines[0] = current
+        cursorRow = 0
     }
 
     func clearAll() {
@@ -415,27 +500,76 @@ nonisolated final class TerminalScreenGrid {
             }
         }
 
-        let decoded = String(decoding: bytes[0..<validLength], as: UTF8.self)
-        for ch in decoded {
-            // Fast path for single-scalar characters (covers all ASCII & control codes)
-            if ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first {
-                processScalar(scalar, character: ch)
-            } else if ch == "\r\n" || (ch.unicodeScalars.first.map({ $0.value < 0x20 || $0.value == 0x1B }) == true) {
-                // Swift combines "\r\n" into a single grapheme cluster; always dispatch control scalars individually
-                for scalar in ch.unicodeScalars {
-                    processScalar(scalar, character: Character(scalar))
-                }
-            } else {
-                // Extended grapheme cluster (emoji, combining marks) in ground state
-                if parserState == .ground {
-                    putCharacter(ch)
-                }
+        var index = 0
+        while index < validLength {
+            let byte = bytes[index]
+            if byte < 0x80 {
+                processScalar(UnicodeScalar(byte), character: Self.asciiCharacters[Int(byte)])
+                index += 1
+                continue
             }
+            var end = index + 1
+            while end < validLength, bytes[end] >= 0x80 { end += 1 }
+            let run = String(decoding: bytes[index..<end], as: UTF8.self)
+            index = end
+            guard parserState == .ground else {
+                for scalar in run.unicodeScalars { processScalar(scalar, character: Character(scalar)) }
+                continue
+            }
+            // By scalar, not by Character: shells count columns this way, also inside joined Hindi letters and emoji
+            for scalar in run.unicodeScalars { putNonASCII(scalar) }
         }
+    }
+
+    private static let asciiCharacters: [Character] = (0..<128).map { Character(UnicodeScalar(UInt8($0))) }
+
+    private func putNonASCII(_ scalar: UnicodeScalar) {
+        guard !(0x80..<0xA0).contains(scalar.value) else { return }
+        let columns = TerminalWidth.columns(scalar)
+        if columns == 0 {
+            attachToPreviousCell(scalar)
+        } else {
+            putCharacter(Character(scalar), columns: columns)
+        }
+    }
+
+    private func attachToPreviousCell(_ mark: UnicodeScalar) {
+        let r = cursorRow
+        var c = pendingWrap ? cursorCol : cursorCol - 1
+        withActiveGrid { grid in
+            while c > 0, grid[r][c].isSpacer { c -= 1 }
+            guard c >= 0 else { return }
+            var joined = String(grid[r][c].char)
+            joined.unicodeScalars.append(mark)
+            if joined.count == 1, joined.unicodeScalars.count <= 8 { grid[r][c].char = Character(joined) }
+        }
+    }
+
+    /// DEC special graphics, which full-screen programs use for borders.
+    private static let lineDrawingCharacters: [Character: Character] = [
+        "`": "◆", "a": "▒", "f": "°", "g": "±", "h": "░", "j": "┘", "k": "┐", "l": "┌", "m": "└", "n": "┼",
+        "o": "⎺", "p": "⎻", "q": "─", "r": "⎼", "s": "⎽", "t": "├", "u": "┤", "v": "┴", "w": "┬", "x": "│",
+        "y": "≤", "z": "≥", "{": "π", "|": "≠", "}": "£", "~": "·",
+    ]
+
+    private func tabStop(after col: Int) -> Int {
+        var next = col + 1
+        while next < cols - 1, !tabStops.contains(next) { next += 1 }
+        return min(next, cols - 1)
+    }
+
+    private func tabStop(before col: Int) -> Int {
+        var previous = col - 1
+        while previous > 0, !tabStops.contains(previous) { previous -= 1 }
+        return max(previous, 0)
     }
 
     private func processScalar(_ scalar: UnicodeScalar, character: Character) {
         let val = scalar.value
+        if val == 0x18 || val == 0x1A { // CAN, SUB abort a sequence
+            parserState = .ground
+            return
+        }
         switch parserState {
         case .ground:
             switch val {
@@ -451,13 +585,13 @@ nonisolated final class TerminalScreenGrid {
                 if cursorCol > 0 { cursorCol -= 1 }
             case 0x09: // HT (8-column tab stops)
                 pendingWrap = false
-                let nextTab = ((cursorCol / 8) + 1) * 8
-                cursorCol = min(cols - 1, nextTab)
-            case 0x07, 0x00, 0x0E, 0x0F: // BEL, NUL, SO, SI
-                break
+                let nextTab = tabStop(after: cursorCol)
+                cursorCol = nextTab
+            case 0x0E, 0x0F: // SO, SI select a character set
+                activeCharset = val == 0x0E ? 1 : 0
             default:
-                if val >= 0x20 {
-                    putCharacter(character)
+                if val >= 0x20, val != 0x7F {
+                    putCharacter(lineDrawing[activeCharset] ? Self.lineDrawingCharacters[character] ?? character : character)
                 }
             }
 
@@ -469,10 +603,16 @@ nonisolated final class TerminalScreenGrid {
             case "]":
                 oscBuffer.removeAll(keepingCapacity: true)
                 parserState = .osc
-            case "P", "^", "_": // DCS / PM / APC
+            case "P", "^", "_", "X", "k": // DCS / PM / APC / SOS / screen title
                 parserState = .dcs
-            case "(", ")", "*", "+", "#", "%":
+            case "(", ")":
+                designatingCharset = scalar == "(" ? 0 : 1
                 parserState = .escapeIntermediate
+            case "*", "+", "#", "%", " ":
+                parserState = .escapeIntermediate
+            case "H": // HTS set a tab stop here
+                tabStops.insert(cursorCol)
+                parserState = .ground
             case "7": // DECSC save cursor
                 saveCursor()
                 parserState = .ground
@@ -497,7 +637,8 @@ nonisolated final class TerminalScreenGrid {
             }
 
         case .escapeIntermediate:
-            // Consume single charset/intermediate byte and return to ground
+            if let designatingCharset { lineDrawing[designatingCharset] = scalar == "0" }
+            designatingCharset = nil
             parserState = .ground
 
         case .csi:
@@ -552,24 +693,41 @@ nonisolated final class TerminalScreenGrid {
         }
     }
 
-    private func putCharacter(_ ch: Character) {
-        if pendingWrap {
+    private func putCharacter(_ ch: Character, columns: Int = 1) {
+        if pendingWrap || (columns > 1 && cursorCol + columns > cols && autowrap) {
             cursorCol = 0
             lineFeed()
             pendingWrap = false
         }
+        lastPrinted = ch
         let r = cursorRow
-        let c = cursorCol
-        let cell = TerminalCell(char: ch, style: currentStyle)
+        let c = max(0, min(cursorCol, cols - columns))
+        let end = min(cols, c + columns)
+        let style = currentStyle
+        let shifts = insertMode
         withActiveGrid { grid in
-            if r >= 0 && r < grid.count && c >= 0 && c < grid[r].count {
-                grid[r][c] = cell
+            if shifts {
+                grid[r].insert(contentsOf: repeatElement(.blank, count: end - c), at: c)
+                grid[r].removeLast(end - c)
+            }
+            // Overwriting half of a wide character erases the other half
+            if c > 0, grid[r][c].isSpacer {
+                var lead = c
+                while lead > 0, grid[r][lead].isSpacer { grid[r][lead].char = " "; lead -= 1 }
+                grid[r][lead].char = " "
+            }
+            var after = end
+            while after < grid[r].count, grid[r][after].isSpacer { grid[r][after].char = " "; after += 1 }
+            grid[r][c] = TerminalCell(char: ch, style: style)
+            for spacer in (c + 1)..<max(c + 1, end) {
+                grid[r][spacer] = TerminalCell(char: TerminalCell.spacerCharacter, style: style)
             }
         }
-        if cursorCol >= cols - 1 {
-            pendingWrap = true
+        if end >= cols {
+            cursorCol = cols - 1
+            pendingWrap = autowrap
         } else {
-            cursorCol += 1
+            cursorCol = end
         }
     }
 
@@ -591,6 +749,16 @@ nonisolated final class TerminalScreenGrid {
         }
     }
 
+    private func appendToScrollback(_ row: [TerminalCell]) {
+        // Blank cells to the right of the text are implied; storing them dominated memory.
+        let used = (row.lastIndex { $0 != .blank } ?? -1) + 1
+        scrollback.append(used == row.count ? row : Array(row[..<used]))
+        // Trimming in batches keeps a long build log from shifting 4,000 rows on every line
+        if scrollback.count > Self.maxScrollbackLines + 256 {
+            scrollback.removeFirst(scrollback.count - Self.maxScrollbackLines)
+        }
+    }
+
     private func scrollUp(lines count: Int, top: Int, bottom: Int) {
         let clampedTop = max(0, min(rows - 1, top))
         let clampedBottom = max(clampedTop, min(rows - 1, bottom))
@@ -600,18 +768,12 @@ nonisolated final class TerminalScreenGrid {
         let blankStyle = currentStyle
         if !isUsingAlternateScreen && clampedTop == 0 && clampedBottom == rows - 1 {
             for i in 0..<n {
-                // Blank cells to the right of the text are implied; storing them dominated memory.
-                let row = primaryLines[i]
-                let used = (row.lastIndex { $0 != .blank } ?? -1) + 1
-                scrollback.append(used == row.count ? row : Array(row[..<used]))
-            }
-            if scrollback.count > Self.maxScrollbackLines {
-                scrollback.removeFirst(scrollback.count - Self.maxScrollbackLines)
+                appendToScrollback(primaryLines[i])
             }
         }
 
         withActiveGrid { grid in
-            for r in clampedTop...(clampedBottom - n) {
+            for r in clampedTop..<(clampedBottom - n + 1) {
                 grid[r] = grid[r + n]
             }
             for r in (clampedBottom - n + 1)...clampedBottom {
@@ -655,10 +817,10 @@ nonisolated final class TerminalScreenGrid {
     }
 
     private func enterAlternateScreen(saveCursorFirst: Bool) {
-        if saveCursorFirst {
-            savedPrimaryCursor = SavedCursor(row: cursorRow, col: cursorCol, style: currentStyle, pendingWrap: pendingWrap)
-        }
         guard !isUsingAlternateScreen else { return }
+        if saveCursorFirst {
+            cursorBeforeAlternate = SavedCursor(row: cursorRow, col: cursorCol, style: currentStyle, pendingWrap: pendingWrap)
+        }
         isUsingAlternateScreen = true
         altLines = Self.makeBlankGrid(rows: rows, cols: cols)
         cursorRow = 0
@@ -674,10 +836,10 @@ nonisolated final class TerminalScreenGrid {
         scrollTop = 0
         scrollBottom = rows - 1
         if restoreCursorAfter {
-            cursorRow = max(0, min(rows - 1, savedPrimaryCursor.row))
-            cursorCol = max(0, min(cols - 1, savedPrimaryCursor.col))
-            currentStyle = savedPrimaryCursor.style
-            pendingWrap = savedPrimaryCursor.pendingWrap
+            cursorRow = max(0, min(rows - 1, cursorBeforeAlternate.row))
+            cursorCol = max(0, min(cols - 1, cursorBeforeAlternate.col))
+            currentStyle = cursorBeforeAlternate.style
+            pendingWrap = cursorBeforeAlternate.pendingWrap
         }
     }
 
@@ -694,6 +856,26 @@ nonisolated final class TerminalScreenGrid {
         cursorVisible = true
         applicationCursorKeys = false
         bracketedPasteMode = false
+        resetInputModes()
+        tabStops = Self.defaultTabStops
+    }
+
+    /// Turns off modes a program left on when it was killed, so the next shell isn't sent mouse codes.
+    func resetInputModes() {
+        applicationCursorKeys = false
+        bracketedPasteMode = false
+        mouseMode = 0
+        mouseUsesSGR = false
+        reportsFocus = false
+        cursorVisible = true
+        autowrap = true
+        insertMode = false
+        lineDrawing = [false, false]
+        activeCharset = 0
+    }
+
+    func leaveAlternateScreen() {
+        exitAlternateScreen(restoreCursorAfter: true)
     }
 
     // MARK: - OSC & CSI Dispatch
@@ -706,16 +888,34 @@ nonisolated final class TerminalScreenGrid {
             let clean = payload.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty { windowTitle = clean }
         } else if code == "7" {
-            // OSC 7: `file://hostname/Users/...`
-            if let url = URL(string: payload), url.isFileURL, !url.path.isEmpty {
+            // OSC 7: `file://hostname/Users/...`. A remote shell reports folders that don't exist here.
+            if let url = URL(string: payload), url.isFileURL, FileManager.default.fileExists(atPath: url.path) {
                 reportedWorkingDirectory = url.path
             }
+        } else if payload == "?", code == "10" || code == "11" {
+            // Editors ask for the colors to choose a light or dark theme
+            let color = code == "10" ? "eded/eded/eded" : "0e0e/0f0f/1212"
+            reply("\u{1B}]\(code);rgb:\(color)\u{1B}\\")
         }
+    }
+
+    private func reply(_ text: String) {
+        // A program can't make the queue grow without reading it
+        if replies.count < 4096 { replies.append(contentsOf: text.utf8) }
     }
 
     private func handleCSI(final: UnicodeScalar, params: String) {
         let isPrivate = params.hasPrefix("?")
-        let isSecondary = params.hasPrefix(">") || params.hasPrefix("=")
+        let isSecondary = params.hasPrefix(">") || params.hasPrefix("=") || params.hasPrefix("<")
+        if params.unicodeScalars.contains(where: { (0x20...0x2F).contains($0.value) }) {
+            if params == "!", final == "p" { // DECSTR soft reset
+                resetInputModes()
+                currentStyle = .default
+                scrollTop = 0
+                scrollBottom = rows - 1
+            }
+            return
+        }
         let stripped = (isPrivate || isSecondary) ? String(params.dropFirst()) : params
         let nums: [Int] = stripped.isEmpty
             ? []
@@ -733,7 +933,11 @@ nonisolated final class TerminalScreenGrid {
                 for mode in nums {
                     switch mode {
                     case 1: applicationCursorKeys = true
+                    case 7: autowrap = true
                     case 25: cursorVisible = true
+                    case 1000, 1002, 1003: mouseMode = mode
+                    case 1004: reportsFocus = true
+                    case 1006: mouseUsesSGR = true
                     case 47, 1047: enterAlternateScreen(saveCursorFirst: false)
                     case 1049: enterAlternateScreen(saveCursorFirst: true)
                     case 2004: bracketedPasteMode = true
@@ -744,7 +948,11 @@ nonisolated final class TerminalScreenGrid {
                 for mode in nums {
                     switch mode {
                     case 1: applicationCursorKeys = false
+                    case 7: autowrap = false
                     case 25: cursorVisible = false
+                    case 1000, 1002, 1003: mouseMode = 0
+                    case 1004: reportsFocus = false
+                    case 1006: mouseUsesSGR = false
                     case 47, 1047: exitAlternateScreen(restoreCursorAfter: false)
                     case 1049: exitAlternateScreen(restoreCursorAfter: true)
                     case 2004: bracketedPasteMode = false
@@ -757,11 +965,39 @@ nonisolated final class TerminalScreenGrid {
             return
         }
 
-        if isSecondary { return }
+        if isSecondary {
+            if final == "c", params.hasPrefix(">") { reply("\u{1B}[>0;276;0c") }
+            return
+        }
 
         switch final {
         case "m": // SGR
-            applySGR(nums.isEmpty ? [0] : nums)
+            applySGR(params)
+
+        case "c": // DA: a VT220 with color
+            reply("\u{1B}[?62;22c")
+
+        case "n": // DSR
+            if nums.first == 5 { reply("\u{1B}[0n") }
+            if nums.first == 6 { reply("\u{1B}[\(cursorRow + 1);\(cursorCol + 1)R") }
+
+        case "h", "l": // SM / RM
+            if nums.contains(4) { insertMode = final == "h" }
+
+        case "b": // REP repeat the last character
+            let columns = max(1, lastPrinted.unicodeScalars.first.map(TerminalWidth.columns) ?? 1)
+            for _ in 0..<min(param(0, default: 1), cols * rows) { putCharacter(lastPrinted, columns: columns) }
+
+        case "I": // CHT forward tabs
+            pendingWrap = false
+            for _ in 0..<min(param(0, default: 1), cols) { cursorCol = tabStop(after: cursorCol) }
+
+        case "Z": // CBT backward tabs
+            pendingWrap = false
+            for _ in 0..<min(param(0, default: 1), cols) { cursorCol = tabStop(before: cursorCol) }
+
+        case "g": // TBC clear tab stops
+            if nums.first == 3 { tabStops.removeAll() } else { tabStops.remove(cursorCol) }
 
         case "H", "f": // CUP / HVP (1-based row;col)
             pendingWrap = false
@@ -770,13 +1006,13 @@ nonisolated final class TerminalScreenGrid {
 
         case "A": // CUU Cursor Up
             pendingWrap = false
-            cursorRow = max(scrollTop, cursorRow - param(0, default: 1))
+            cursorRow = max(cursorRow >= scrollTop ? scrollTop : 0, cursorRow - param(0, default: 1))
 
-        case "B": // CUD Cursor Down
+        case "B", "e": // CUD Cursor Down
             pendingWrap = false
-            cursorRow = min(scrollBottom, cursorRow + param(0, default: 1))
+            cursorRow = min(cursorRow <= scrollBottom ? scrollBottom : rows - 1, cursorRow + param(0, default: 1))
 
-        case "C": // CUF Cursor Forward
+        case "C", "a": // CUF Cursor Forward
             pendingWrap = false
             cursorCol = min(cols - 1, cursorCol + param(0, default: 1))
 
@@ -803,6 +1039,7 @@ nonisolated final class TerminalScreenGrid {
             cursorRow = max(0, min(rows - 1, param(0, default: 1) - 1))
 
         case "J": // ED Erase in Display
+            pendingWrap = false
             let mode = nums.first ?? 0
             let blank = TerminalCell.blank(style: currentStyle)
             withActiveGrid { grid in
@@ -821,7 +1058,7 @@ nonisolated final class TerminalScreenGrid {
                         }
                     }
                     for c in 0...cursorCol { grid[cursorRow][c] = blank }
-                case 2, 3: // Entire screen (+ scrollback for 3)
+                case 2: // Entire screen
                     for r in 0..<rows {
                         grid[r] = Self.makeBlankRow(cols: cols, style: currentStyle)
                     }
@@ -834,6 +1071,7 @@ nonisolated final class TerminalScreenGrid {
             }
 
         case "K": // EL Erase in Line
+            pendingWrap = false
             let mode = nums.first ?? 0
             let blank = TerminalCell.blank(style: currentStyle)
             withActiveGrid { grid in
@@ -924,6 +1162,20 @@ nonisolated final class TerminalScreenGrid {
         }
     }
 
+    private func applySGR(_ params: String) {
+        if !params.contains(":") {
+            applySGR(params.isEmpty ? [0] : params.split(separator: ";", omittingEmptySubsequences: false).map { Int($0) ?? 0 })
+            return
+        }
+        // `4:3` (curly underline) and `38:2::r:g:b` (true color) group their arguments with colons
+        for group in params.split(separator: ";", omittingEmptySubsequences: false) {
+            var codes = group.split(separator: ":", omittingEmptySubsequences: false).map { Int($0) ?? 0 }
+            if codes.count > 5, codes[1] == 2 { codes.remove(at: 2) }
+            if codes.count > 1, codes[0] == 4 { codes = [codes[1] == 0 ? 24 : 4] }
+            applySGR(codes.isEmpty ? [0] : codes)
+        }
+    }
+
     private func applySGR(_ codes: [Int]) {
         var i = 0
         while i < codes.count {
@@ -941,6 +1193,10 @@ nonisolated final class TerminalScreenGrid {
                 currentStyle.flags |= TerminalCellStyle.underlineBit
             case 7:
                 currentStyle.flags |= TerminalCellStyle.inverseBit
+            case 8:
+                currentStyle.flags |= TerminalCellStyle.hiddenBit
+            case 9:
+                currentStyle.flags |= TerminalCellStyle.strikeBit
             case 22:
                 currentStyle.flags &= ~(TerminalCellStyle.boldBit | TerminalCellStyle.dimBit)
             case 23:
@@ -949,6 +1205,10 @@ nonisolated final class TerminalScreenGrid {
                 currentStyle.flags &= ~TerminalCellStyle.underlineBit
             case 27:
                 currentStyle.flags &= ~TerminalCellStyle.inverseBit
+            case 28:
+                currentStyle.flags &= ~TerminalCellStyle.hiddenBit
+            case 29:
+                currentStyle.flags &= ~TerminalCellStyle.strikeBit
             case 30...37:
                 currentStyle.fg = .ansi16(UInt8(c - 30))
             case 39:
@@ -980,6 +1240,79 @@ nonisolated final class TerminalScreenGrid {
             }
             i += 1
         }
+    }
+}
+
+// MARK: - Writing to the Shell
+
+/// Sends input to the shell. A terminal takes only about 1 KB at a time, so whatever doesn't fit waits here
+/// instead of being dropped. Used only on the session's I/O queue.
+private nonisolated final class PTYWriter: @unchecked Sendable {
+    let fd: Int32
+    private let queue: DispatchQueue
+    private var pending: [UInt8] = []
+    private var sent = 0
+    private var retryDelay = 2
+    private var retryScheduled = false
+    private var isClosed = false
+
+    init(fd: Int32, queue: DispatchQueue) {
+        self.fd = fd
+        self.queue = queue
+    }
+
+    func send(_ bytes: [UInt8]) {
+        guard !isClosed else { return }
+        pending.append(contentsOf: bytes)
+        flush()
+    }
+
+    /// Ctrl+C must not wait behind a paste the program isn't reading.
+    func interrupt() {
+        guard !isClosed else { return }
+        if pending.isEmpty {
+            send([0x03])
+        } else {
+            pending.removeAll()
+            sent = 0
+            let group = tcgetpgrp(fd)
+            if group > 0 { _ = kill(-group, SIGINT) }
+        }
+    }
+
+    func flush() {
+        while !isClosed, sent < pending.count {
+            let n = pending.withUnsafeBytes { Darwin.write(fd, $0.baseAddress! + sent, $0.count - sent) }
+            if n > 0 {
+                sent += n
+                retryDelay = 2
+            } else if n < 0, errno == EINTR {
+                continue
+            } else if n < 0, errno == EAGAIN {
+                retryLater()
+                return
+            } else {
+                break
+            }
+        }
+        pending.removeAll()
+        sent = 0
+    }
+
+    private func retryLater() {
+        guard !retryScheduled else { return }
+        retryScheduled = true
+        queue.asyncAfter(deadline: .now() + .milliseconds(retryDelay)) { [self] in
+            retryScheduled = false
+            flush()
+        }
+        retryDelay = min(retryDelay * 2, 100)
+    }
+
+    func close() {
+        isClosed = true
+        pending.removeAll()
+        Darwin.close(fd)
     }
 }
 
@@ -1032,7 +1365,8 @@ final class NativeTerminalSession {
     var isRunning: Bool = false
     var currentDirectory: String
     var outputVersion: Int = 0
-    var statusTitle: String = "zsh"
+    var statusTitle: String = NativeTerminalSession.userShellName
+    var shellName: String { Self.userShellName }
 
     /// Lock-protected 2D VT100/xterm-256color cell-grid parsed off-MainActor on `ioQueue` and
     /// snapshotted briefly during CoreText rendering (zero MainActor stalls under 1 MB PTY bursts).
@@ -1044,12 +1378,39 @@ final class NativeTerminalSession {
 
     private let ioQueue = DispatchQueue(label: "akash.silicon.pty.io", qos: .userInteractive)
 
-    private var masterFD: Int32 = -1
+    private var writer: PTYWriter?
     private var childPID: pid_t = 0
     private var readSource: (any DispatchSourceRead)?
     private var processSource: (any DispatchSourceProcess)?
     private var lastCols: UInt16 = 100
     private var lastRows: UInt16 = 24
+
+    /// The user's own login shell, as set in their account.
+    nonisolated static let userShell: String = {
+        if let entry = getpwuid(getuid()), let shell = entry.pointee.pw_shell {
+            let path = String(cString: shell)
+            if Darwin.access(path, X_OK) == 0 { return path }
+        }
+        return "/bin/zsh"
+    }()
+
+    nonisolated static let userShellName = (userShell as NSString).lastPathComponent
+
+    /// The app's environment without what Xcode's debugger adds to it. The login shell adds the rest itself.
+    private nonisolated static func shellEnvironment(directory: String) -> [String: String] {
+        let debuggerPrefixes = ["DYLD_", "__XCODE", "__XPC_DYLD", "OS_ACTIVITY_", "Malloc", "NSUnbuffered", "MTL_", "SWIFTUI_"]
+        var env = ProcessInfo.processInfo.environment.filter { key, _ in
+            !debuggerPrefixes.contains { key.hasPrefix($0) }
+        }
+        env["TERM"] = "xterm-256color"
+        env["COLORTERM"] = "truecolor"
+        env["TERM_PROGRAM"] = "Silicon"
+        env["CLICOLOR"] = "1"
+        env["LANG"] = env["LANG"] ?? "en_US.UTF-8"
+        env["SHELL"] = userShell
+        env["PWD"] = directory
+        return env
+    }
 
     init(initialDirectory: String? = nil) {
         let dir = initialDirectory ?? WorkspaceContextBridge.shared.activeWorkspacePath ?? NSHomeDirectory()
@@ -1097,7 +1458,7 @@ final class NativeTerminalSession {
 
     func restart(in directory: String? = nil) {
         stop()
-        clearScreen()
+        gridBox.withLockUnchecked { $0.clearAll() }
         let target = directory ?? WorkspaceContextBridge.shared.activeWorkspacePath ?? currentDirectory
         currentDirectory = target
         cwdBox.withLock { $0 = target }
@@ -1135,17 +1496,14 @@ final class NativeTerminalSession {
             _ = fcntl(mFD, F_SETFL, currentFlags | O_NONBLOCK)
         }
 
-        // Build real macOS login environment with full ANSI 256-color / truecolor support
-        var env = CodingWorkspaceEngine.shared.resolvedLoginEnvironment()
-        env["TERM"] = "xterm-256color"
-        env["COLORTERM"] = "truecolor"
-        env["CLICOLOR"] = "1"
-        env["CLICOLOR_FORCE"] = "1"
-        env["LANG"] = env["LANG"] ?? "en_US.UTF-8"
-        env["LC_ALL"] = env["LC_ALL"] ?? "en_US.UTF-8"
-        env["PWD"] = directory
-        env.removeValue(forKey: "PAGER")
-        env.removeValue(forKey: "GIT_PAGER")
+        // Lets the terminal erase a whole accented or emoji character when a password prompt handles Backspace
+        var modes = termios()
+        if tcgetattr(sFD, &modes) == 0 {
+            modes.c_iflag |= tcflag_t(IUTF8)
+            _ = tcsetattr(sFD, TCSANOW, &modes)
+        }
+        let slavePath = String(cString: ptsname(mFD))
+        let env = Self.shellEnvironment(directory: directory)
 
         // Configure Darwin posix_spawn (100% fork-safe in multithreaded Swift/AppKit GUI)
         var actions: posix_spawn_file_actions_t?
@@ -1161,19 +1519,27 @@ final class NativeTerminalSession {
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
 
-        let spawnFlags = Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF)
+        let spawnFlags = Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK)
         posix_spawnattr_setflags(&attr, spawnFlags)
 
         var defaultSigSet = sigset_t()
         sigemptyset(&defaultSigSet)
-        sigaddset(&defaultSigSet, SIGINT)
-        sigaddset(&defaultSigSet, SIGQUIT)
-        sigaddset(&defaultSigSet, SIGTERM)
-        sigaddset(&defaultSigSet, SIGPIPE)
+        for signal in [SIGHUP, SIGINT, SIGQUIT, SIGPIPE, SIGALRM, SIGTERM, SIGTSTP, SIGCONT, SIGCHLD, SIGTTIN, SIGTTOU, SIGWINCH] {
+            sigaddset(&defaultSigSet, signal)
+        }
         posix_spawnattr_setsigdefault(&attr, &defaultSigSet)
+        var noSignals = sigset_t()
+        sigemptyset(&noSignals)
+        posix_spawnattr_setsigmask(&attr, &noSignals)
 
-        let shellPath = "/bin/zsh"
-        let argvStrings = [shellPath, "-i", "-l"]
+        let shellPath = Self.userShell
+        let shellName = Self.userShellName
+        // A session gets its controlling terminal when its leader opens one, and zsh avoids doing that. Without
+        // it /dev/tty fails: ssh and sudo can't ask for a password, and Ctrl+C and Ctrl+Z don't reach the
+        // running program. So bash opens the terminal, then turns into the user's shell (same process).
+        // `-l` marks it as a login shell; `-p` keeps bash from reading startup files of its own.
+        let launcher = "/bin/bash"
+        let argvStrings = [launcher, "-p", "-c", #"exec <>"$0" >&0 2>&0; exec -l -a "$2" "$1""#, slavePath, shellPath, shellName]
         let envStrings = env.map { "\($0.key)=\($0.value)" }
 
         let cArgv: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) } + [nil]
@@ -1184,30 +1550,31 @@ final class NativeTerminalSession {
         }
 
         var pid: pid_t = 0
-        let spawnStatus = posix_spawn(&pid, shellPath, &actions, &attr, cArgv, cEnvp)
+        let spawnStatus = posix_spawn(&pid, launcher, &actions, &attr, cArgv, cEnvp)
 
         // Close slave FD in parent immediately so EOF is delivered cleanly when child exits
         Darwin.close(sFD)
 
         guard spawnStatus == 0, pid > 0 else {
             Darwin.close(mFD)
-            appendSystemNotice("Failed to spawn /bin/zsh (posix_spawn error \(spawnStatus)).\n")
+            appendSystemNotice("Failed to start \(shellPath) (posix_spawn error \(spawnStatus)).\n")
             return
         }
 
-        self.masterFD = mFD
+        let writer = PTYWriter(fd: mFD, queue: ioQueue)
+        self.writer = writer
         self.childPID = pid
         Self.registerActiveChildPID(pid)
         self.isRunning = true
-        self.statusTitle = "zsh"
+        self.statusTitle = shellName
 
         // Monitor master FD via non-blocking kqueue DispatchSourceRead
         let source = DispatchSource.makeReadSource(fileDescriptor: mFD, queue: ioQueue)
         source.setEventHandler { [weak self] in
-            self?.drainMasterFD(mFD)
+            self?.drainMasterFD(writer)
         }
         source.setCancelHandler {
-            Darwin.close(mFD)
+            writer.close()
         }
         self.readSource = source
         source.resume()
@@ -1221,7 +1588,11 @@ final class NativeTerminalSession {
             Task { @MainActor [weak self] in
                 guard let self, self.childPID == pid else { return }
                 self.isRunning = false
-                self.appendSystemNotice("\n[Process exited — click Trash or + to start a fresh shell]\n")
+                self.gridBox.withLockUnchecked { grid in
+                    grid.leaveAlternateScreen()
+                    grid.resetInputModes()
+                }
+                self.appendSystemNotice("\n[Shell ended. Press Return to start a new one.]\n")
             }
         }
         self.processSource = procSource
@@ -1259,15 +1630,9 @@ final class NativeTerminalSession {
             }
         }
 
-        if let source = readSource {
-            readSource = nil
-            masterFD = -1
-            source.cancel() // Closes masterFD inside cancelHandler
-        } else if masterFD >= 0 {
-            let fd = masterFD
-            masterFD = -1
-            Darwin.close(fd)
-        }
+        writer = nil
+        readSource?.cancel() // Closes the terminal in its cancel handler
+        readSource = nil
     }
 
     // MARK: - PTY I/O, Signals, Resize & Directory Sync
@@ -1278,38 +1643,24 @@ final class NativeTerminalSession {
     }
 
     func writeBytes(_ bytes: [UInt8]) {
-        guard !bytes.isEmpty else { return }
-        let fd = masterFD
-        guard fd >= 0 else { return }
-        ioQueue.async {
-            bytes.withUnsafeBytes { rawBuf in
-                guard let base = rawBuf.baseAddress else { return }
-                var written = 0
-                while written < rawBuf.count {
-                    let n = Darwin.write(fd, base.advanced(by: written), rawBuf.count - written)
-                    if n > 0 {
-                        written += n
-                    } else if errno == EINTR {
-                        continue
-                    } else {
-                        break
-                    }
-                }
-            }
+        guard !bytes.isEmpty, let writer else { return }
+        ioQueue.async { writer.send(bytes) }
+    }
+
+    /// Pasted text arrives as typed text: line ends become Return, and it can't close the paste early.
+    func paste(_ text: String) {
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\r").replacingOccurrences(of: "\n", with: "\r")
+        if withGrid({ $0.bracketedPasteMode }) {
+            write("\u{1B}[200~" + lines.replacingOccurrences(of: "\u{1B}", with: "") + "\u{1B}[201~")
+        } else {
+            write(lines)
         }
     }
 
+    /// Ctrl+C. The terminal itself signals the program that is running in front.
     func sendInterrupt() {
-        writeBytes([0x03]) // ETX (Ctrl+C)
-        let pid = childPID
-        if pid > 0 {
-            let fgPgid = tcgetpgrp(masterFD)
-            if fgPgid > 0 {
-                _ = kill(-fgPgid, SIGINT)
-            } else {
-                _ = kill(-pid, SIGINT)
-            }
-        }
+        guard let writer else { return }
+        ioQueue.async { writer.interrupt() }
     }
 
     func resize(cols: Int, rows: Int) {
@@ -1321,15 +1672,12 @@ final class NativeTerminalSession {
         gridBox.withLockUnchecked { $0.resize(cols: Int(safeCols), rows: Int(safeRows)) }
         outputVersion &+= 1
 
-        let fd = masterFD
-        let pid = childPID
-        guard fd >= 0 else { return }
+        guard let fd = writer?.fd, let source = readSource else { return }
         ioQueue.async {
+            guard !source.isCancelled else { return }
+            // The kernel tells the running program about the new size
             var ws = winsize(ws_row: safeRows, ws_col: safeCols, ws_xpixel: 0, ws_ypixel: 0)
             _ = ioctl(fd, TIOCSWINSZ, &ws)
-            if pid > 0 {
-                _ = kill(-pid, SIGWINCH)
-            }
         }
     }
 
@@ -1344,7 +1692,7 @@ final class NativeTerminalSession {
     }
 
     func clearScreen() {
-        gridBox.withLockUnchecked { $0.clearAll() }
+        gridBox.withLockUnchecked { $0.clearKeepingCurrentLine() }
         TerminalBufferBridge.shared.update(cwd: currentDirectory, plainText: "")
         outputVersion &+= 1
     }
@@ -1353,16 +1701,18 @@ final class NativeTerminalSession {
 
     /// Feeds raw PTY bytes directly into the lock-protected `TerminalScreenGrid` off the MainActor,
     /// then coalesces UI redraw notifications at 60fps (16ms). Exposed internally for stress testing.
-    nonisolated func ingestPTYBytesOffMainActor(_ payload: Data) {
-        guard !payload.isEmpty else { return }
-        let meta: (title: String?, cwd: String?) = gridBox.withLockUnchecked { grid in
+    @discardableResult
+    nonisolated func ingestPTYBytesOffMainActor(_ payload: Data) -> [UInt8] {
+        guard !payload.isEmpty else { return [] }
+        let (meta, replies): ((title: String?, cwd: String?), [UInt8]) = gridBox.withLockUnchecked { grid in
             grid.feed(payload)
-            return (grid.windowTitle, grid.reportedWorkingDirectory)
+            return ((grid.windowTitle, grid.reportedWorkingDirectory), grid.takeReplies())
         }
         if let cwd = meta.cwd, !cwd.isEmpty {
             cwdBox.withLock { $0 = cwd }
         }
         scheduleCoalescedFlush(title: meta.title, cwd: meta.cwd)
+        return replies
     }
 
     private nonisolated func scheduleCoalescedFlush(title: String?, cwd: String?) {
@@ -1390,7 +1740,8 @@ final class NativeTerminalSession {
         }
     }
 
-    private nonisolated func drainMasterFD(_ fd: Int32) {
+    private nonisolated func drainMasterFD(_ writer: PTYWriter) {
+        let fd = writer.fd
         var collected = Data()
         var chunk = [UInt8](repeating: 0, count: 16_384)
         var reachedEOF = false
@@ -1416,14 +1767,14 @@ final class NativeTerminalSession {
         }
 
         if !collected.isEmpty {
-            ingestPTYBytesOffMainActor(collected)
+            writer.send(ingestPTYBytesOffMainActor(collected))
         }
         if reachedEOF {
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.writer === writer else { return }
                 self.readSource?.cancel()
                 self.readSource = nil
-                self.masterFD = -1
+                self.writer = nil
                 self.isRunning = false
             }
         }

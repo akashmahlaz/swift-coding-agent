@@ -41,7 +41,11 @@ nonisolated enum ProviderStreamEvent: Sendable {
     case networkMetricsCompleted(NetworkCallMetrics)
     case reasoning(String)
     case text(String)
+    /// A finished sealed reasoning block as provider JSON, to be sent back with the next request.
+    case reasoningBlock(String)
     case toolCall(id: String, name: String, argumentsDelta: String)
+    /// The provider's output limit cut the answer short.
+    case truncated
     case usage(input: Int, cachedInput: Int, output: Int, reasoning: Int)
 }
 
@@ -52,6 +56,10 @@ nonisolated struct ChatTurn: Sendable {
     let toolCalls: [ChatToolCall]
     let toolCallID: String?
     let toolName: String?
+    /// Reasoning that led to this assistant turn, as plain text (DeepSeek requires it back).
+    var reasoningText = ""
+    /// The same reasoning in the provider's sealed form.
+    var replay: ReasoningReplay?
 
     init(
         role: String,
@@ -80,6 +88,8 @@ nonisolated enum ProviderClientError: LocalizedError {
     case invalidURL
     case missingAPIKey(String)
     case httpError(Int, String)
+    case refused
+    case outputLimit
 
     var errorDescription: String? {
         switch self {
@@ -89,6 +99,10 @@ nonisolated enum ProviderClientError: LocalizedError {
             return "Missing API key for \(name). Add it in Settings → Providers."
         case .httpError(let code, let detail):
             return "HTTP \(code): \(detail)"
+        case .refused:
+            return "Claude's safety system declined this request. Rephrase it or pick another model."
+        case .outputLimit:
+            return "The model reached its output limit before it could answer. Ask for a smaller step or pick another model."
         }
     }
 }
@@ -319,7 +333,7 @@ nonisolated enum ProviderClient {
     private static let streamingSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 180
-        config.timeoutIntervalForResource = 600
+        config.timeoutIntervalForResource = 3600
         config.waitsForConnectivity = false
         config.httpMaximumConnectionsPerHost = 6
         return URLSession(configuration: config)
@@ -327,12 +341,23 @@ nonisolated enum ProviderClient {
 
     // MARK: - Live Connection Test & Model Discovery
 
+    /// The part before the endpoint. Providers often document the full address (`…/v1/chat/completions`), so
+    /// that is what gets pasted; adding the endpoint to it again only gives 404.
+    static func cleanBaseURL(_ text: String) -> String {
+        var base = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        while true {
+            while base.hasSuffix("/") { base.removeLast() }
+            guard let endpoint = ["/chat/completions", "/messages", "/responses", "/models"].first(where: { base.lowercased().hasSuffix($0) }) else { return base }
+            base.removeLast(endpoint.count)
+        }
+    }
+
     static func testAndFetchModels(
         kind: ProviderKind,
         baseURL: String,
         apiKey: String?
     ) async -> ProviderConnectionResult {
-        let cleanBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let cleanBase = cleanBaseURL(baseURL)
         guard !cleanBase.isEmpty else {
             return ProviderConnectionResult(isConnected: false, message: "Enter a Base URL first.", models: [])
         }
@@ -417,7 +442,7 @@ nonisolated enum ProviderClient {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    let cleanBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    let cleanBase = cleanBaseURL(baseURL)
                     let trimmedKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
                     if kind.requiresAPIKey && trimmedKey.isEmpty {
@@ -532,7 +557,7 @@ nonisolated enum ProviderClient {
                 continue
             }
             if !turn.toolCalls.isEmpty {
-                var blocks: [[String: Any]] = []
+                var blocks = Self.replayObjects(turn)
                 if !turn.content.isEmpty {
                     blocks.append(["type": "text", "text": turn.content])
                 }
@@ -551,7 +576,13 @@ nonisolated enum ProviderClient {
                 continue
             }
             if turn.images.isEmpty {
-                messagesPayload.append(["role": turn.role, "content": turn.content])
+                let reasoning = Self.replayObjects(turn)
+                messagesPayload.append([
+                    "role": turn.role,
+                    "content": reasoning.isEmpty
+                        ? turn.content as Any
+                        : reasoning + [["type": "text", "text": turn.content]],
+                ])
                 continue
             }
             var blocks: [[String: Any]] = turn.images.map { img in
@@ -570,43 +601,40 @@ nonisolated enum ProviderClient {
             messagesPayload.append(["role": turn.role, "content": blocks])
         }
 
-        // Anthropic Prompt Caching: mark the last content block of the latest message turn
-        // with ephemeral cache_control so multi-turn coding histories reuse ~90% of input tokens.
-        var cachedMessagesPayload = messagesPayload
-        if let lastIndex = cachedMessagesPayload.indices.last {
-            var lastMsg = cachedMessagesPayload[lastIndex]
-            if let text = lastMsg["content"] as? String {
-                lastMsg["content"] = [
-                    [
-                        "type": "text",
-                        "text": text,
-                        "cache_control": ["type": "ephemeral"],
-                    ]
-                ]
-            } else if var blocks = lastMsg["content"] as? [[String: Any]], let lastBlockIdx = blocks.indices.last {
-                blocks[lastBlockIdx]["cache_control"] = ["type": "ephemeral"]
-                lastMsg["content"] = blocks
-            }
-            cachedMessagesPayload[lastIndex] = lastMsg
+        // Prompt caching: mark the newest message, and the previous request's newest message so a step
+        // with many parallel tool results still finds the cached prefix.
+        let userIndices = messagesPayload.indices.filter { messagesPayload[$0]["role"] as? String == "user" }
+        for index in userIndices.suffix(2) {
+            var blocks = (messagesPayload[index]["content"] as? [[String: Any]])
+                ?? [["type": "text", "text": messagesPayload[index]["content"] as? String ?? ""]]
+            guard !blocks.isEmpty else { continue }
+            blocks[blocks.count - 1]["cache_control"] = ["type": "ephemeral"]
+            messagesPayload[index]["content"] = blocks
         }
 
+        let thinkingMode = Self.claudeThinking(modelID: modelID)
         let maxTokens = Self.anthropicMaxTokens(for: modelID)
         var body: [String: Any] = [
             "model": modelID,
             "max_tokens": maxTokens,
             "stream": true,
-            "messages": cachedMessagesPayload,
+            "messages": messagesPayload,
         ]
-        if let effort = reasoningEffort, Self.supportsAnthropicThinking(modelID: modelID) {
-            let budget: Int = {
-                switch effort {
-                case .low: return 2048
-                case .medium: return 4096
-                case .high: return 8192
+        if let effort = reasoningEffort {
+            switch thinkingMode {
+            case .adaptive:
+                body["thinking"] = ["type": "adaptive", "display": "summarized"]
+                // Medium means "no preference" here: leave each model on its own default.
+                if effort != .medium { body["output_config"] = ["effort": effort.rawValue] }
+            case .budget where Self.canThink(after: history):
+                let budget = switch effort {
+                case .low: 2048
+                case .medium: 4096
+                case .high: 8192
                 }
-            }()
-            if maxTokens > budget {
                 body["thinking"] = ["type": "enabled", "budget_tokens": budget]
+            case .budget, .none:
+                break
             }
         }
         if !tools.isEmpty && toolCallingMode != .disallowed {
@@ -624,7 +652,8 @@ nonisolated enum ProviderClient {
             }
             body["tools"] = mappedTools
             body["tool_choice"] = [
-                "type": toolCallingMode == .required ? "any" : "auto"
+                // Models with adaptive thinking reject a forced tool choice.
+                "type": toolCallingMode == .required && thinkingMode != .adaptive ? "any" : "auto"
             ]
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
@@ -668,6 +697,8 @@ nonisolated enum ProviderClient {
         var cachedInputTokens = 0
         var outputTokens = 0
         var reasoningChars = 0
+        var openThinking: [Int: (type: String, text: String, signature: String)] = [:]
+        var reachedEnd = false
 
         let decoder = JSONDecoder()
         for try await line in bytes.lines {
@@ -685,11 +716,26 @@ nonisolated enum ProviderClient {
                     continuation.yield(.usage(input: inputTokens, cachedInput: cachedInputTokens, output: outputTokens, reasoning: reasoningChars / 4))
                 }
             case "message_delta":
+                switch event.delta?.stop_reason {
+                case "max_tokens", "model_context_window_exceeded":
+                    continuation.yield(.truncated)
+                case "refusal":
+                    throw ProviderClientError.refused
+                default:
+                    break
+                }
                 if let usage = event.usage {
                     outputTokens = usage.output_tokens ?? outputTokens
                     continuation.yield(.usage(input: inputTokens, cachedInput: cachedInputTokens, output: outputTokens, reasoning: reasoningChars / 4))
                 }
             case "content_block_start":
+                if let index = event.index, let block = event.content_block {
+                    if block.type == "thinking" {
+                        openThinking[index] = ("thinking", block.thinking ?? "", block.signature ?? "")
+                    } else if block.type == "redacted_thinking" {
+                        openThinking[index] = ("redacted_thinking", "", block.data ?? "")
+                    }
+                }
                 if let index = event.index,
                    let block = event.content_block,
                    block.type == "tool_use",
@@ -699,7 +745,10 @@ nonisolated enum ProviderClient {
                 }
             case "content_block_delta":
                 guard let delta = event.delta else { continue }
-                if delta.type == "thinking_delta", let thinking = delta.thinking, !thinking.isEmpty {
+                if delta.type == "signature_delta", let index = event.index {
+                    openThinking[index]?.signature += delta.signature ?? ""
+                } else if delta.type == "thinking_delta", let thinking = delta.thinking, !thinking.isEmpty {
+                    if let index = event.index { openThinking[index]?.text += thinking }
                     reasoningChars += thinking.count
                     continuation.yield(.reasoning(thinking))
                 } else if let text = delta.text {
@@ -713,18 +762,36 @@ nonisolated enum ProviderClient {
                     continuation.yield(.toolCall(id: active.id, name: active.name, argumentsDelta: partialJSON))
                 }
             case "content_block_stop":
+                if let index = event.index, let block = openThinking.removeValue(forKey: index), !block.signature.isEmpty {
+                    let json = block.type == "thinking"
+                        ? ["type": "thinking", "thinking": block.text, "signature": block.signature]
+                        : ["type": "redacted_thinking", "data": block.signature]
+                    Self.yieldReasoningBlock(json, to: continuation)
+                }
                 if let index = event.index,
                    let active = activeToolByBlockIndex.removeValue(forKey: index),
                    !emittedArgsForBlockIndex.contains(index) {
                     continuation.yield(.toolCall(id: active.id, name: active.name, argumentsDelta: "{}"))
                 }
             case "message_stop":
-                break
+                reachedEnd = true
+            case "error":
+                // Overload and server errors can arrive inside a stream that started with HTTP 200.
+                let code = switch event.error?.type {
+                case "overloaded_error": 529
+                case "rate_limit_error": 429
+                case "invalid_request_error": 400
+                default: 500
+                }
+                throw ProviderClientError.httpError(code, event.error?.message ?? "Claude stopped the stream.")
             default:
                 break
             }
-            if event.type == "message_stop" { break }
+            if reachedEnd { break }
         }
+        try Task.checkCancellation()
+        // A connection that closes early is a dropped answer, not a finished one.
+        if !reachedEnd { throw URLError(.networkConnectionLost) }
     }
 
     // MARK: - Google Gemini SSE (Text + Thoughts + Vision + Native Function Calling + Usage)
@@ -782,7 +849,8 @@ nonisolated enum ProviderClient {
                 continue
             }
             if !turn.toolCalls.isEmpty {
-                let parts: [[String: Any]] = turn.toolCalls.map { call in
+                let text: [[String: Any]] = turn.content.isEmpty ? [] : [["text": turn.content]]
+                let parts: [[String: Any]] = text + turn.toolCalls.map { call in
                     let argsObj = (try? JSONSerialization.jsonObject(
                         with: Data(call.argumentsJSON.utf8)
                     ) as? [String: Any]) ?? [:]
@@ -894,8 +962,9 @@ nonisolated enum ProviderClient {
                 }
             }
 
-            guard let candidates = obj["candidates"] as? [[String: Any]],
-                  let content = candidates.first?["content"] as? [String: Any],
+            guard let candidates = obj["candidates"] as? [[String: Any]] else { continue }
+            if candidates.first?["finishReason"] as? String == "MAX_TOKENS" { continuation.yield(.truncated) }
+            guard let content = candidates.first?["content"] as? [String: Any],
                   let parts = content["parts"] as? [[String: Any]] else { continue }
 
             for part in parts {
@@ -943,6 +1012,8 @@ nonisolated enum ProviderClient {
             req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
 
+        // DeepSeek rejects tool conversations that leave out its earlier reasoning.
+        let returnsReasoning = !tools.isEmpty && (baseURL + modelID).lowercased().contains("deepseek")
         let messagesPayload: [[String: Any]] = history.map { turn in
             if turn.role == "tool" {
                 return [
@@ -966,9 +1037,13 @@ nonisolated enum ProviderClient {
                     },
                 ]
                 msg["content"] = turn.content.isEmpty ? NSNull() : turn.content
+                if returnsReasoning { msg["reasoning_content"] = turn.reasoningText }
                 return msg
             }
             if turn.images.isEmpty {
+                if returnsReasoning, turn.role == "assistant" {
+                    return ["role": turn.role, "content": turn.content, "reasoning_content": turn.reasoningText]
+                }
                 return ["role": turn.role, "content": turn.content]
             }
             var parts: [[String: Any]] = []
@@ -1068,6 +1143,7 @@ nonisolated enum ProviderClient {
                 }
             }
 
+            if chunk.choices?.first?.finish_reason == "length" { continuation.yield(.truncated) }
             guard let delta = chunk.choices?.first?.delta else { continue }
 
             // Native reasoning_content / reasoning / reasoning_details fields (DeepSeek, OpenRouter, Kilo, Ollama, Qwen, xAI)
@@ -1182,6 +1258,7 @@ nonisolated enum ProviderClient {
                 ])
                 continue
             }
+            inputItems.append(contentsOf: Self.replayObjects(turn))
             if !turn.toolCalls.isEmpty {
                 let trimmedText = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmedText.isEmpty {
@@ -1256,6 +1333,7 @@ nonisolated enum ProviderClient {
                 "effort": effort.rawValue,
                 "summary": "auto",
             ]
+            body["include"] = ["reasoning.encrypted_content"]
         }
         if !tools.isEmpty && toolCallingMode != .disallowed {
             let sortedTools = tools.sorted { $0.name < $1.name }
@@ -1307,6 +1385,7 @@ nonisolated enum ProviderClient {
         var activeToolByItemID: [String: (callID: String, name: String)] = [:]
         var emittedArgsForItemID = Set<String>()
         var receivedAnyOutput = false
+        var reachedEnd = false
 
         let decoder = JSONDecoder()
         for try await line in bytes.lines {
@@ -1345,6 +1424,15 @@ nonisolated enum ProviderClient {
                     continuation.yield(.toolCall(id: active.callID, name: active.name, argumentsDelta: delta))
                 }
             case "response.output_item.done":
+                if let item = event.item, item.type == "reasoning",
+                   let sealed = item.encrypted_content, !sealed.isEmpty {
+                    // The item id is left out: with `store: false` the server has nothing to look up.
+                    let summary = (item.summary ?? []).map { ["type": "summary_text", "text": $0.text ?? ""] }
+                    Self.yieldReasoningBlock(
+                        ["type": "reasoning", "summary": summary, "encrypted_content": sealed],
+                        to: continuation
+                    )
+                }
                 if let item = event.item,
                    item.type == "function_call",
                    let itemID = item.id ?? item.call_id,
@@ -1356,6 +1444,7 @@ nonisolated enum ProviderClient {
                     continuation.yield(.toolCall(id: active.callID, name: active.name, argumentsDelta: finalArgs))
                 }
             case "response.completed":
+                reachedEnd = true
                 if let usage = event.response?.usage {
                     let input = usage.input_tokens ?? 0
                     let cached = usage.input_tokens_details?.cached_tokens ?? 0
@@ -1370,8 +1459,11 @@ nonisolated enum ProviderClient {
                 let message = event.response?.error?.message ?? "OpenAI Responses stream failed."
                 throw ProviderClientError.httpError(400, "\(code): \(message)")
             case "response.incomplete":
-                if !receivedAnyOutput {
-                    let reason = event.response?.incomplete_details?.reason ?? "incomplete"
+                reachedEnd = true
+                let reason = event.response?.incomplete_details?.reason ?? "incomplete"
+                if reason == "max_output_tokens" {
+                    continuation.yield(.truncated)
+                } else if !receivedAnyOutput {
                     throw ProviderClientError.httpError(400, "Response incomplete: \(reason)")
                 }
             case "error":
@@ -1382,6 +1474,8 @@ nonisolated enum ProviderClient {
                 break
             }
         }
+        try Task.checkCancellation()
+        if !reachedEnd { throw URLError(.networkConnectionLost) }
 
         for (itemID, tool) in activeToolByItemID {
             if !tool.name.isEmpty && !emittedArgsForItemID.contains(itemID) {
@@ -1402,23 +1496,54 @@ nonisolated enum ProviderClient {
         }
     }
 
-    /// Returns an appropriate `max_tokens` ceiling for Anthropic Claude models (8,192 for legacy
-    /// Claude 3.0/3.5 models; 16,384 for Claude 3.7/4/4.5/4.6 so large diffs never truncate).
-    static func anthropicMaxTokens(for modelID: String) -> Int {
+    /// How a Claude model accepts a request to think.
+    enum ClaudeThinking { case none, budget, adaptive }
+
+    /// Major and minor version in a Claude model ID: `claude-opus-4-8` is (4, 8), `claude-sonnet-4-20250514` is (4, 0).
+    static func claudeVersion(of modelID: String) -> (major: Int, minor: Int)? {
         let lower = modelID.lowercased()
-        if lower.contains("claude-3-5") || lower.contains("claude-3.5")
-            || lower.contains("claude-3-opus") || lower.contains("claude-3-sonnet")
-            || lower.contains("claude-3-haiku") || lower.contains("claude-2") {
-            return 8192
-        }
-        return 16384
+        guard let start = lower.range(of: "claude")?.upperBound else { return nil }
+        let parts = lower[start...].split(whereSeparator: { "-.@:_".contains($0) })
+        guard let first = parts.firstIndex(where: { $0.count <= 2 && Int($0) != nil }), let major = Int(parts[first]) else { return nil }
+        let next = parts.index(after: first)
+        let minor = next < parts.endIndex && parts[next].count <= 2 ? Int(parts[next]) ?? 0 : 0
+        return (major, minor)
     }
 
-    private static func supportsAnthropicThinking(modelID: String) -> Bool {
-        let lower = modelID.lowercased()
-        return lower.contains("claude-3-7") || lower.contains("claude-3.7")
-            || lower.contains("claude-sonnet-4") || lower.contains("claude-opus-4")
-            || lower.contains("claude-haiku-4") || lower.contains("claude-4")
+    /// Claude 4.6 and later take adaptive thinking (4.7 and later refuse a token budget); 3.7 to 4.5 take a budget.
+    static func claudeThinking(modelID: String) -> ClaudeThinking {
+        guard let version = claudeVersion(of: modelID) else { return .none }
+        if version >= (4, 6) { return .adaptive }
+        return version >= (3, 7) ? .budget : .none
+    }
+
+    /// Output limit per answer, high enough that a large file write is not cut off.
+    static func anthropicMaxTokens(for modelID: String) -> Int {
+        switch claudeThinking(modelID: modelID) {
+        case .adaptive: 64_000
+        case .budget: 16_384
+        case .none: 8_192
+        }
+    }
+
+    /// Models with a thinking budget need the reasoning behind an unfinished tool call sent back with its results.
+    private static func canThink(after history: [ChatTurn]) -> Bool {
+        guard history.last?.role == "tool", let caller = history.last(where: { $0.role == "assistant" }) else { return true }
+        return caller.replay != nil
+    }
+
+    private static func replayObjects(_ turn: ChatTurn) -> [[String: Any]] {
+        (turn.replay?.blocks ?? []).compactMap {
+            (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any]
+        }
+    }
+
+    private static func yieldReasoningBlock(
+        _ object: [String: Any],
+        to continuation: AsyncThrowingStream<ProviderStreamEvent, Error>.Continuation
+    ) {
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
+        continuation.yield(.reasoningBlock(String(decoding: data, as: UTF8.self)))
     }
 
     private static func supportsGeminiThinking(modelID: String) -> Bool {
@@ -1532,6 +1657,9 @@ private nonisolated struct OpenAIResponsesSSEEventDTO: Decodable {
         let incomplete_details: IncompleteDetails?
     }
     struct OutputItem: Decodable {
+        struct Summary: Decodable { let text: String? }
+        let summary: [Summary]?
+        let encrypted_content: String?
         let id: String?
         let type: String?
         let call_id: String?
@@ -1567,17 +1695,27 @@ private nonisolated struct AnthropicSSEEventDTO: Decodable {
         let type: String?
         let id: String?
         let name: String?
+        let thinking: String?
+        let signature: String?
+        let data: String?
+    }
+    struct StreamError: Decodable {
+        let type: String?
+        let message: String?
     }
     struct Delta: Decodable {
         let type: String?
         let text: String?
         let thinking: String?
         let partial_json: String?
+        let signature: String?
+        let stop_reason: String?
     }
     let type: String
     let index: Int?
     let message: Message?
     let usage: Usage?
+    let error: StreamError?
     let content_block: ContentBlock?
     let delta: Delta?
 }
@@ -1614,6 +1752,7 @@ private nonisolated struct OpenAISSEChunkDTO: Decodable {
             let tool_calls: [ToolCall]?
         }
         let delta: Delta?
+        let finish_reason: String?
     }
     let usage: Usage?
     let choices: [Choice]?

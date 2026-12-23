@@ -20,6 +20,14 @@ struct PendingToolApproval: Identifiable {
     let resolve: @MainActor (Bool) -> Void
 }
 
+/// A message typed while the agent was still working.
+struct QueuedMessage: Identifiable {
+    let id = UUID()
+    let threadID: UUID
+    let text: String
+    let attachments: [DraftAttachment]
+}
+
 // MARK: - Unified macOS 27 FoundationModels DynamicProfile Agent Runtime (Zero System Prompt)
 
 @Observable
@@ -29,6 +37,8 @@ final class AgentRuntime {
     var activeProfileLabel: String = "On-Device"
     var pendingApproval: PendingToolApproval?
     var lastErrorMessage: String?
+    /// Sent one by one as each turn finishes. Stop and errors leave them waiting for the user.
+    private(set) var queuedMessages: [QueuedMessage] = []
 
     /// In-memory live streaming state (zero SwiftData JSON encode/decode per token).
     var streamingMessageID: UUID? = nil
@@ -67,6 +77,8 @@ final class AgentRuntime {
     private var liveSessions: [UUID: LiveThreadSession] = [:]
     private var liveSessionOrder: [UUID] = []
     private var lastInjectedWorkspaceByThread: [UUID: String] = [:]
+    /// Transcript entries of the running turn, kept so an interrupted turn is not forgotten.
+    private var activeTurnEntries: ArraySlice<Transcript.Entry> = []
     private var activeAssistantMessage: AgentMessage?
     private var activeToolEventsByCallID: [String: ToolExecutionEvent] = [:]
     private var activeToolStartDates: [String: Date] = [:]
@@ -84,8 +96,8 @@ final class AgentRuntime {
     private var lastLiveTracePublishUptime: UInt64 = 0
     /// Live UI flush interval. Adapts to measured render cost so streaming never takes more than
     /// about a quarter of the main thread, however long the answer gets.
-    private static let liveTraceIntervalRangeNs: ClosedRange<UInt64> = 40_000_000...300_000_000
-    private var liveTraceIntervalNs: UInt64 = 40_000_000
+    private static let liveTraceIntervalRangeNs: ClosedRange<UInt64> = 60_000_000...300_000_000
+    private var liveTraceIntervalNs: UInt64 = 60_000_000
     private var renderCostProbe: Task<Void, Never>?
 
     func isGenerating(in threadID: UUID) -> Bool {
@@ -251,7 +263,7 @@ final class AgentRuntime {
         }
 
         if let threadID = activeThreadID {
-            resetSession(for: threadID)
+            suspendSession(for: threadID, after: activeAssistantMessage?.id)
         }
 
         isGenerating = false
@@ -274,8 +286,72 @@ final class AgentRuntime {
         firstOutputTokenAt = nil
     }
 
-    /// Tears down a thread's live session (used only when deleting a thread).
+    /// Closes an interrupted session but keeps everything the agent did in it, so the next message
+    /// continues from there.
+    private func suspendSession(for threadID: UUID, after messageID: UUID?) {
+        guard let live = liveSessions.removeValue(forKey: threadID) else { return }
+        liveSessionOrder.removeAll { $0 == threadID }
+        saveTranscript(of: live.session, for: threadID, after: messageID)
+        lastInjectedWorkspaceByThread.removeValue(forKey: threadID)
+        activeTurnEntries = []
+    }
+
+    private func saveTranscript(of session: LanguageModelSession, for threadID: UUID, after messageID: UUID?) {
+        guard let messageID else { return }
+        var entries = Array(session.transcript)
+        let known = Set(entries.map(\.id))
+        entries += activeTurnEntries.filter { !known.contains($0.id) }
+        entries = TranscriptStore.repaired(entries)
+        let workspace = lastInjectedWorkspaceByThread[threadID]
+        TranscriptStore.save(
+            .init(
+                lastMessageID: messageID,
+                workspacePath: TranscriptStore.describes(workspace: workspace, in: entries) ? workspace : nil,
+                transcript: Transcript(entries: entries)
+            ),
+            for: threadID
+        )
+    }
+
+    /// History for a thread without a live session: the saved transcript, plus any newer chat messages.
+    private func restoredHistory(for threadID: UUID, messages: [AgentMessage]) -> [Transcript.Entry] {
+        guard let saved = TranscriptStore.load(for: threadID),
+              let covered = messages.lastIndex(where: { $0.id == saved.lastMessageID }) else {
+            return buildHistoryEntries(from: messages)
+        }
+        lastInjectedWorkspaceByThread[threadID] = saved.workspacePath
+        return Array(saved.transcript) + buildHistoryEntries(from: Array(messages[(covered + 1)...]))
+    }
+
+    // MARK: Queued messages
+
+    func queuedMessages(in threadID: UUID) -> [QueuedMessage] {
+        queuedMessages.filter { $0.threadID == threadID }
+    }
+
+    /// Takes a waiting message back, for editing or to drop it.
+    @discardableResult
+    func removeQueuedMessage(id: UUID) -> QueuedMessage? {
+        guard let index = queuedMessages.firstIndex(where: { $0.id == id }) else { return nil }
+        return queuedMessages.remove(at: index)
+    }
+
+    /// Interrupts the running turn and sends a waiting message right away.
+    func sendQueuedMessageNow(id: UUID, in thread: AgentThread, modelContext: ModelContext) {
+        guard !isGenerating || activeThreadID == thread.id, let message = removeQueuedMessage(id: id) else { return }
+        if isGenerating { stopGenerating() }
+        send(prompt: message.text, attachments: message.attachments, in: thread, modelContext: modelContext)
+    }
+
+    private func sendNextQueuedMessage(in thread: AgentThread, modelContext: ModelContext) {
+        guard !isGenerating, let next = queuedMessages.first(where: { $0.threadID == thread.id }) else { return }
+        removeQueuedMessage(id: next.id)
+        send(prompt: next.text, attachments: next.attachments, in: thread, modelContext: modelContext)
+    }
+
+    /// Forgets a thread's session and saved transcript (thread deleted, or an earlier message edited).
     func resetSession(for threadID: UUID) {
+        TranscriptStore.remove(for: threadID)
         liveSessions.removeValue(forKey: threadID)
         liveSessionOrder.removeAll { $0 == threadID }
         lastInjectedWorkspaceByThread.removeValue(forKey: threadID)
@@ -311,7 +387,7 @@ final class AgentRuntime {
             return
         }
         let initialHistory = liveSessions[thread.id] == nil
-            ? buildHistoryEntries(from: thread.sortedMessages)
+            ? restoredHistory(for: thread.id, messages: thread.sortedMessages)
             : []
         let session = dynamicSession(for: thread.id, route: route, initialHistory: initialHistory)
         prewarmIfLocal(session: session, route: route)
@@ -334,7 +410,13 @@ final class AgentRuntime {
         modelContext: ModelContext
     ) {
         let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard (!trimmed.isEmpty || !attachments.isEmpty), !isGenerating else { return }
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        guard !isGenerating else {
+            if activeThreadID == thread.id {
+                queuedMessages.append(QueuedMessage(threadID: thread.id, text: trimmed, attachments: attachments))
+            }
+            return
+        }
 
         if thread.messages.isEmpty || thread.title == "New Conversation" {
             updateAutoTitle(for: thread, prompt: trimmed, firstAttachmentName: attachments.first?.filename)
@@ -677,7 +759,7 @@ final class AgentRuntime {
 
         // Capture prior history only when cold-starting a session for a persisted thread
         let priorHistory = liveSessions[thread.id] == nil
-            ? buildHistoryEntries(from: priorMessages)
+            ? restoredHistory(for: thread.id, messages: priorMessages)
             : []
 
         let selectedModelID = thread.selectedModelID
@@ -773,8 +855,10 @@ final class AgentRuntime {
         }
         let workspacePathToInject = shouldInjectWorkspaceContext ? activeWorkspacePath : nil
 
+        activeTurnEntries = []
         activeTask = Task { [weak self] in
             guard let self else { return }
+            var finished = false
             defer {
                 let totalMs = max(1, Int((Date().timeIntervalSince(startTime) * 1000).rounded()))
                 // Guard runtime-level teardown by streamingMessageID so a late-finishing cancelled
@@ -808,6 +892,13 @@ final class AgentRuntime {
                     ExecutionTraceBus.shared.setObserver(nil)
                     SubagentProgressBus.shared.setObserver(nil)
                     self.isGenerating = false
+                    if finished, let session = self.liveSessions[threadID]?.session {
+                        self.saveTranscript(of: session, for: threadID, after: assistantMessage.id)
+                        DispatchQueue.main.async { [weak self] in
+                            self?.sendNextQueuedMessage(in: thread, modelContext: modelContext)
+                        }
+                    }
+                    self.activeTurnEntries = []
                     self.activeStatusText = ""
                     self.activeAssistantMessage = nil
                     self.activeToolEventsByCallID = [:]
@@ -951,6 +1042,7 @@ final class AgentRuntime {
 
                 for try await partial in stream {
                     if Task.isCancelled { break }
+                    self.activeTurnEntries = partial.transcriptEntries
                     let now = Date()
 
                     // 1. Sync orderedParts directly from macOS 27 Transcript.Entry in true chronological order
@@ -1022,15 +1114,19 @@ final class AgentRuntime {
                         self.publishLiveTrace(trace)
                     }
                 }
+                finished = !Task.isCancelled
             } catch is CancellationError {
-                self.resetSession(for: threadID)
+                // After Stop, `stopGenerating` has already closed this session; a newer turn may own the thread.
+                if self.streamingMessageID == assistantMessage.id {
+                    self.suspendSession(for: threadID, after: assistantMessage.id)
+                }
                 if assistantMessage.content.isEmpty && self.streamingDisplayText.isEmpty {
                     assistantMessage.content = Self.interruptedTurnSummary(from: self.activeTrace ?? assistantMessage.executionTrace)
                 }
             } catch {
-                // Reset the live LanguageModelSession so a failed offline or HTTP turn never
-                // leaves a dangling prompt/tool state in the session transcript on retry.
-                self.resetSession(for: threadID)
+                guard self.streamingMessageID == assistantMessage.id else { return }
+                // Close the session without losing the work done before the failure.
+                self.suspendSession(for: threadID, after: assistantMessage.id)
                 self.lastErrorMessage = error.localizedDescription
                 if let urlError = error as? URLError {
                     switch urlError.code {

@@ -128,30 +128,52 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
             }
         }()
 
+        let replayKey = "\(config.kind)|\(config.baseURL)|\(config.modelID)"
+        let replayIsBound = config.kind == .anthropic && ProviderClient.claudeThinking(modelID: config.modelID) == .adaptive
+        var fingerprintSeed = HistoryFingerprint()
+        for tool in tools.sorted(by: { $0.name < $1.name }) {
+            fingerprintSeed.add(tool.name)
+            fingerprintSeed.add(tool.description)
+            let schema = (try? JSONSerialization.data(withJSONObject: tool.parametersJSON, options: [.sortedKeys])) ?? Data()
+            fingerprintSeed.add(String(decoding: schema, as: UTF8.self))
+        }
+
         var activeHistory = history
         var activeReasoningEffort = initialReasoningEffort
         var didRetry401 = false
+        var didRetryWithoutReplay = false
+        var didRetrySmaller = false
         var didRetryWithoutReasoning = false
         var didRetry400Clean = false
         var transientAttempt = 0
-        let maxTransientRetries = 3
+        var continuations = 0
+
+        // One response entry for the whole answer, however many requests it takes to finish it.
+        let responseEntryID = "resp-\(UUID().uuidString)"
+        var finishedText = ""
 
         while true {
-            var emittedAnyOutput = false
-            var emittedResponseText = false
-            var emittedToolCalls = false
+            var text = ""
+            var toolCalls: [(id: String, name: String, arguments: String)] = []
+            var toolBytes = 0
+            var announcedToolBytes = 0
+            var wasTruncated = false
             var emittedReasoning = false
+            var receivedAnything = false
             var currentCallID = UUID()
-            let responseEntryID = "resp-\(UUID().uuidString)"
+            var sealedBlocks: [String] = []
             var latestUsage: (input: Int, cachedInput: Int, output: Int, reasoning: Int)? = nil
 
+            let (sendable, fingerprint) = ReasoningReplay.filter(
+                activeHistory, model: replayKey, boundToHistory: replayIsBound, seed: fingerprintSeed
+            )
             let stream = ProviderClient.stream(
                 kind: config.kind,
                 providerName: config.providerName,
                 baseURL: config.baseURL,
                 modelID: config.modelID,
                 apiKey: apiKey,
-                history: activeHistory,
+                history: sendable,
                 tools: tools,
                 toolCallingMode: toolCallingMode,
                 reasoningEffort: activeReasoningEffort
@@ -173,54 +195,96 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
 
                     case .reasoning(let delta):
                         guard !delta.isEmpty else { continue }
-                        emittedAnyOutput = true
+                        receivedAnything = true
                         emittedReasoning = true
                         ExecutionTraceBus.shared.emit(.reasoningDelta(callID: currentCallID, delta: delta))
-                        let estimatedTokens = max(1, delta.count / 4)
-                        let reasoningEntryID = "\(ExecutionTrace.provisionalReasoningPrefix)\(currentCallID.uuidString)"
                         await channel.send(
                             .reasoning(
-                                entryID: reasoningEntryID,
-                                action: .appendText(delta, tokenCount: estimatedTokens)
+                                entryID: Self.reasoningEntryID(currentCallID),
+                                action: .appendText(delta, tokenCount: max(1, delta.count / 4))
                             )
                         )
 
+                    case .reasoningBlock(let json):
+                        receivedAnything = true
+                        emittedReasoning = true
+                        sealedBlocks.append(json)
+                        let replay = ReasoningReplay(model: replayKey, fingerprint: fingerprint, blocks: sealedBlocks)
+                        if let data = try? JSONEncoder().encode(replay) {
+                            await channel.send(
+                                .reasoning(
+                                    entryID: Self.reasoningEntryID(currentCallID),
+                                    action: .updateSignature(data, tokenCount: 0)
+                                )
+                            )
+                        }
+
                     case .text(let delta):
                         guard !delta.isEmpty else { continue }
-                        // Never emit a `.response` entry after `.toolCalls` in the same turn —
-                        // doing so places a Response entry between `.toolCalls` and `.toolOutput`
-                        // in Apple's Transcript and breaks tool-call/output pairing.
-                        guard !emittedToolCalls else { continue }
-                        emittedAnyOutput = true
-                        emittedResponseText = true
-                        let estimatedTokens = max(1, delta.count / 4)
+                        receivedAnything = true
+                        text += delta
                         await channel.send(
                             .response(
                                 entryID: responseEntryID,
-                                action: .appendText(delta, tokenCount: estimatedTokens)
+                                action: .appendText(delta, tokenCount: max(1, delta.count / 4))
                             )
                         )
 
                     case .toolCall(let id, let name, let argsDelta):
-                        emittedAnyOutput = true
-                        emittedToolCalls = true
-                        let estimatedTokens = max(1, argsDelta.count / 4)
-                        await channel.send(
-                            .toolCalls(
-                                action: .toolCall(
-                                    id: id,
-                                    name: name,
-                                    action: .appendArguments(argsDelta, tokenCount: estimatedTokens)
-                                )
+                        // Held back until the answer is complete, so a dropped connection can be retried
+                        // and a half-written call never runs.
+                        receivedAnything = true
+                        if let last = toolCalls.lastIndex(where: { $0.id == id }) {
+                            toolCalls[last].arguments += argsDelta
+                        } else {
+                            toolCalls.append((id, name, argsDelta))
+                            announcedToolBytes = -2_048
+                        }
+                        toolBytes += argsDelta.utf8.count
+                        if toolBytes - announcedToolBytes >= 2_048 {
+                            announcedToolBytes = toolBytes
+                            let size = toolBytes >= 1_024 ? " · \(toolBytes / 1_024) KB" : ""
+                            ExecutionTraceBus.shared.emit(
+                                .toolProgress(toolName: "", target: "", statusLine: "Preparing \(name)\(size)…")
                             )
-                        )
+                        }
+
+                    case .truncated:
+                        wasTruncated = true
 
                     case .usage(let input, let cachedInput, let output, let reasoning):
-                        // Defer `.updateUsage` until stream completion: Apple's `LanguageModelExecutorGenerationChannel`
-                        // is an unbuffered rendezvous channel, so mid-stream `.updateUsage` stalls/coalesces
-                        // `ResponseStream` snapshots and can materialize phantom empty Response entries on tool turns.
+                        // Sent once at the end: the channel hands events over one at a time, so usage in the
+                        // middle of a stream stalls it and can create empty response entries.
                         latestUsage = (input, cachedInput, output, reasoning)
                     }
+                }
+                try Task.checkCancellation()
+
+                if wasTruncated {
+                    toolCalls.removeAll { !Self.isJSONObject($0.arguments) }
+                    if toolCalls.isEmpty, receivedAnything, continuations < 4 {
+                        continuations += 1
+                        finishedText += text
+                        if !text.isEmpty { activeHistory.append(ChatTurn(role: "assistant", content: text)) }
+                        activeHistory.append(ChatTurn(role: "user", content: toolBytes > 0
+                            ? "[The output limit cut off your tool call before it was complete, so it did not run. Send it again in smaller parts.]"
+                            : "[The output limit cut off your answer. Continue exactly where it stopped.]"))
+                        activeHistory = Self.sanitizeChatTurns(activeHistory)
+                        continue
+                    }
+                    if toolCalls.isEmpty, (finishedText + text).isEmpty { throw ProviderClientError.outputLimit }
+                }
+
+                for call in toolCalls {
+                    await channel.send(
+                        .toolCalls(
+                            action: .toolCall(
+                                id: call.id,
+                                name: call.name,
+                                action: .appendArguments(call.arguments, tokenCount: max(1, call.arguments.count / 4))
+                            )
+                        )
+                    )
                 }
 
                 if let u = latestUsage {
@@ -232,46 +296,54 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                         totalTokenCount: u.output,
                         reasoningTokenCount: u.reasoning
                     )
-                    // Check `emittedToolCalls` FIRST: if this turn invoked tools, `.toolCalls` is
-                    // the final entry of the turn. Sending `.response(.updateUsage)` after `.toolCalls`
-                    // would re-open a Response entry between `.toolCalls` and `.toolOutput`.
-                    if emittedToolCalls {
+                    // Tool calls come last in a step; a response event after them would open a new entry
+                    // between the calls and their results.
+                    if !toolCalls.isEmpty {
+                        await channel.send(.toolCalls(action: .updateUsage(input: inputUsage, output: outputUsage)))
+                    } else if !(finishedText + text).isEmpty {
                         await channel.send(
-                            .toolCalls(
-                                action: .updateUsage(input: inputUsage, output: outputUsage)
-                            )
-                        )
-                    } else if emittedResponseText {
-                        await channel.send(
-                            .response(
-                                entryID: responseEntryID,
-                                action: .updateUsage(input: inputUsage, output: outputUsage)
-                            )
+                            .response(entryID: responseEntryID, action: .updateUsage(input: inputUsage, output: outputUsage))
                         )
                     } else if emittedReasoning {
-                        let reasoningEntryID = "\(ExecutionTrace.provisionalReasoningPrefix)\(currentCallID.uuidString)"
                         await channel.send(
                             .reasoning(
-                                entryID: reasoningEntryID,
+                                entryID: Self.reasoningEntryID(currentCallID),
                                 action: .updateUsage(input: inputUsage, output: outputUsage)
                             )
                         )
                     }
                 }
                 return
-            } catch let ProviderClientError.httpError(code, detail) where code == 401 && isChatGPTPlan && !didRetry401 && !emittedAnyOutput {
-                didRetry401 = true
-                if let refreshed = await ChatGPTAuthService.shared.ensureFreshAccessToken(
-                    forProviderAccount: config.keychainAccount,
-                    forceRefresh: true
-                ), !refreshed.isEmpty {
-                    apiKey = refreshed
+            } catch let ProviderClientError.httpError(code, detail) where !Self.isTransientHTTPStatus(code) && !receivedAnything {
+                if code == 401, isChatGPTPlan, !didRetry401 {
+                    didRetry401 = true
+                    if let refreshed = await ChatGPTAuthService.shared.ensureFreshAccessToken(
+                        forProviderAccount: config.keychainAccount,
+                        forceRefresh: true
+                    ), !refreshed.isEmpty {
+                        apiKey = refreshed
+                        continue
+                    }
+                }
+                guard code == 400 || code == 413 else { throw ProviderClientError.httpError(code, detail) }
+                // Give up as little context as possible, one step at a time.
+                let lower = detail.lowercased()
+                let isTooLong = code == 413 || Self.contextOverflowPhrases.contains { lower.contains($0) }
+                if isTooLong, !didRetrySmaller {
+                    didRetrySmaller = true
+                    activeHistory = Self.sanitizeChatTurns(
+                        Self.compactTurnsUnderPressure(activeHistory, softTokenCeiling: max(4_000, stats.estimatedTokens / 2)).turns
+                    )
                     continue
                 }
-                throw ProviderClientError.httpError(code, detail)
-            } catch let ProviderClientError.httpError(code, detail) where code == 400 && activeReasoningEffort != nil && !didRetryWithoutReasoning && !emittedAnyOutput {
-                let lower = detail.lowercased()
-                if lower.contains("reasoning") || lower.contains("thinking") || lower.contains("include_reasoning") || lower.contains("summary") || lower.contains("effort") || lower.contains("budget_tokens") {
+                let mentionsReasoning = ["reasoning", "thinking", "signature", "encrypted", "summary", "effort", "budget_tokens"]
+                    .contains { lower.contains($0) }
+                if mentionsReasoning, !didRetryWithoutReplay, sendable.contains(where: { $0.replay != nil }) {
+                    didRetryWithoutReplay = true
+                    for i in activeHistory.indices { activeHistory[i].replay = nil }
+                    continue
+                }
+                if mentionsReasoning, !didRetryWithoutReasoning, activeReasoningEffort != nil {
                     didRetryWithoutReasoning = true
                     activeReasoningEffort = nil
                     continue
@@ -284,28 +356,56 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                     continue
                 }
                 throw ProviderClientError.httpError(code, detail)
-            } catch let ProviderClientError.httpError(code, detail) where code == 400 && !didRetry400Clean && !emittedAnyOutput {
-                let hadRichArtifacts = activeHistory.contains { !$0.toolCalls.isEmpty || $0.role == "tool" || !$0.images.isEmpty }
-                let flattened = Self.flattenToCleanTextHistory(activeHistory)
-                if hadRichArtifacts && !flattened.isEmpty {
-                    didRetry400Clean = true
-                    activeHistory = flattened
-                    continue
+            } catch {
+                // Nothing from a dropped answer has run yet, so it is always safe to ask again.
+                let isNetworkDrop = (error as? URLError).map(Self.isTransientURLError) ?? false
+                var isBusy = false
+                if case ProviderClientError.httpError(let code, _) = error { isBusy = Self.isTransientHTTPStatus(code) }
+                guard !Task.isCancelled,
+                      (isNetworkDrop && transientAttempt < 8) || (isBusy && transientAttempt < 5) else { throw error }
+                transientAttempt += 1
+                if emittedReasoning {
+                    await channel.send(
+                        .reasoning(entryID: Self.reasoningEntryID(currentCallID), action: .updateSignature(Data(), tokenCount: 0))
+                    )
                 }
-                throw ProviderClientError.httpError(code, detail)
-            } catch let ProviderClientError.httpError(code, _) where Self.isTransientHTTPStatus(code) && !emittedAnyOutput && transientAttempt < maxTransientRetries {
-                transientAttempt += 1
-                let retryAfter = ProviderRetryHintStore.shared.consumeRetryAfter()
+                if !text.isEmpty {
+                    await channel.send(
+                        .response(entryID: responseEntryID, action: .replaceTextSegment(finishedText, tokenCount: 0))
+                    )
+                }
+                let retryAfter = isBusy ? ProviderRetryHintStore.shared.consumeRetryAfter() : nil
                 let delay = Self.transientBackoffSeconds(attempt: transientAttempt, retryAfter: retryAfter)
+                ExecutionTraceBus.shared.emit(
+                    .toolProgress(
+                        toolName: "",
+                        target: "",
+                        statusLine: isNetworkDrop ? "Connection lost. Reconnecting…" : "\(config.providerName) is busy. Retrying…"
+                    )
+                )
                 try await Task.sleep(for: .seconds(delay))
-                continue
-            } catch let urlError as URLError where Self.isTransientURLError(urlError) && !emittedAnyOutput && transientAttempt < maxTransientRetries {
-                transientAttempt += 1
-                let delay = Self.transientBackoffSeconds(attempt: transientAttempt, retryAfter: nil)
-                try await Task.sleep(for: .seconds(delay))
-                continue
             }
         }
+    }
+
+    private static let contextOverflowPhrases = [
+        "too long", "context length", "context_length", "context window", "maximum context", "too many tokens", "token limit",
+    ]
+
+    private static func reasoningEntryID(_ callID: UUID) -> String {
+        "\(ExecutionTrace.provisionalReasoningPrefix)\(callID.uuidString)"
+    }
+
+    /// Sorted keys, because a transcript loaded from disk returns them in another order. The same bytes
+    /// every time keep the prompt cache and the sealed reasoning valid.
+    static func canonicalJSON(_ text: String) -> String {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)),
+              let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]) else { return text }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func isJSONObject(_ text: String) -> Bool {
+        (try? JSONSerialization.jsonObject(with: Data(text.utf8))) is [String: Any]
     }
 
     static func isTransientHTTPStatus(_ code: Int) -> Bool {
@@ -354,6 +454,8 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         case .googleGemini:
             return 180_000
         case .anthropic:
+            // Claude 5 models read up to 1M tokens, and re-reading a cached history costs little.
+            if let version = ProviderClient.claudeVersion(of: modelID), version.major >= 5 { return 400_000 }
             return 140_000
         case .openAI:
             if lowerModel.contains("8k") { return 6_000 }
@@ -391,7 +493,11 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         let minVerbatimOutputs = 10
         let batchQuantum = 8
         let rawCompactCount = max(0, toolOutputIndices.count - minVerbatimOutputs)
-        let quantizedCompactCount = (rawCompactCount / batchQuantum) * batchQuantum
+        // Rewriting old outputs costs the prompt cache and the model's sealed reasoning, so it waits
+        // until the history has used half of its budget.
+        let ceiling = softTokenCeiling(for: kind, baseURL: baseURL, modelID: modelID)
+        let needsMasking = estimateTokens(for: entries) > ceiling / 2
+        let quantizedCompactCount = needsMasking ? (rawCompactCount / batchQuantum) * batchQuantum : 0
         let fullOutputCutoffIndex: Int = quantizedCompactCount > 0
             ? toolOutputIndices[quantizedCompactCount]
             : 0
@@ -408,9 +514,19 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
 
         var turns: [ChatTurn] = []
         var maskedCount = 0
+        // Reasoning belongs to the assistant turn that follows it.
+        var pendingReasoning = ""
+        var pendingReplay: ReasoningReplay?
+        func attachReasoning(to index: Int?) {
+            defer { pendingReasoning = ""; pendingReplay = nil }
+            guard let index, turns.indices.contains(index), turns[index].role == "assistant" else { return }
+            turns[index].reasoningText += pendingReasoning
+            if let pendingReplay { turns[index].replay = pendingReplay }
+        }
         for (idx, entry) in entries.enumerated() {
             switch entry {
             case .prompt(let prompt):
+                attachReasoning(to: turns.indices.last)
                 let (text, images) = extractContent(from: prompt.segments)
                 if !text.isEmpty || !images.isEmpty {
                     turns.append(ChatTurn(role: "user", content: text, images: images))
@@ -419,17 +535,19 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                 let (text, images) = extractContent(from: response.segments)
                 if !text.isEmpty || !images.isEmpty {
                     turns.append(ChatTurn(role: "assistant", content: text, images: images))
+                    attachReasoning(to: turns.indices.last)
                 }
             case .toolCalls(let calls):
                 let mapped: [ChatToolCall] = calls.map { call in
                     ChatToolCall(
                         id: call.id,
                         name: call.toolName,
-                        argumentsJSON: call.arguments.jsonString
+                        argumentsJSON: canonicalJSON(call.arguments.jsonString)
                     )
                 }
                 if !mapped.isEmpty {
                     turns.append(ChatTurn(role: "assistant", content: "", toolCalls: mapped))
+                    attachReasoning(to: turns.indices.last)
                 }
             case .toolOutput(let output):
                 let (rawText, _) = extractContent(from: output.segments)
@@ -457,15 +575,22 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                         toolName: output.toolName
                     )
                 )
-            case .instructions, .reasoning, .data:
+            case .reasoning(let reasoning):
+                if let signature = reasoning.signature {
+                    // An empty signature marks reasoning from an attempt that was dropped and retried.
+                    guard !signature.isEmpty else { continue }
+                    pendingReplay = try? JSONDecoder().decode(ReasoningReplay.self, from: signature)
+                }
+                pendingReasoning += extractContent(from: reasoning.segments).0
+            case .instructions, .data:
                 continue
             @unknown default:
                 continue
             }
         }
+        attachReasoning(to: turns.indices.last)
 
         // Tier-2 Deterministic Adaptive Marathon-Session Compaction (0 system prompt, 0 extra LLM call)
-        let ceiling = softTokenCeiling(for: kind, baseURL: baseURL, modelID: modelID)
         let (finalTurns, compactedCount, estTokens) = compactTurnsUnderPressure(turns, softTokenCeiling: ceiling)
         return (finalTurns, CompactionStats(estimatedTokens: estTokens, maskedOutputs: maskedCount, compactedTurns: compactedCount))
     }
@@ -477,20 +602,40 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
     static func compactTurnsUnderPressure(
         _ turns: [ChatTurn],
         softTokenCeiling: Int = 110_000,
-        keepRecentTail: Int = 14
+        keepRecentTail: Int = 4
     ) -> (turns: [ChatTurn], compactedCount: Int, estimatedTokens: Int) {
         let initialTokens = estimateTokens(for: turns)
-        guard initialTokens > softTokenCeiling, turns.count > keepRecentTail + 4 else {
+        guard initialTokens > softTokenCeiling, turns.count > keepRecentTail + 2 else {
             return (turns, 0, initialTokens)
         }
 
-        // Find safe split point that starts on a `user` turn (never orphans a `tool` output),
-        // quantized in 4-turn strides so the compacted prefix stays byte-stable across turns.
-        let rawTailStart = max(1, turns.count - keepRecentTail)
-        let quantizedStart = max(1, (rawTailStart / 4) * 4)
-        var tailStart = quantizedStart
-        while tailStart > 1 && turns[tailStart].role != "user" {
-            tailStart -= 1
+        // Walk the history the way it grew. Each time it passes the ceiling, move the cut so that half the
+        // ceiling stays verbatim. The cut then holds still until the next overflow, which keeps the prompt
+        // cache warm, and it can fall inside one long turn between two tool steps.
+        let sizes = turns.map { estimateTokens(for: [$0]) }
+        let summaryAllowance = 900
+        var tailStart = 1
+        var running = sizes[0]
+        for i in turns.indices.dropFirst() {
+            running += sizes[i]
+            guard running > softTokenCeiling else { continue }
+            var kept = 0
+            var cut = i + 1
+            while cut - 1 > tailStart {
+                let next = kept + sizes[cut - 1]
+                if next > softTokenCeiling / 2, i + 1 - cut >= keepRecentTail { break }
+                cut -= 1
+                kept = next
+            }
+            if cut > i { continue }
+            while cut > tailStart, turns[cut].role == "tool" {
+                cut -= 1
+                kept += sizes[cut]
+            }
+            if cut > tailStart {
+                tailStart = cut
+                running = sizes[0] + summaryAllowance + kept
+            }
         }
         guard tailStart > 2 else {
             return (turns, 0, initialTokens)
@@ -499,12 +644,17 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         let headTurn = turns[0]
         let middleSlice = turns[1..<tailStart]
         let tailSlice = turns[tailStart...]
+        // The request being worked on stays word for word, even when its first steps are condensed.
+        let currentRequest = middleSlice.last(where: { $0.role == "user" }).flatMap { request in
+            tailSlice.contains { $0.role == "user" } ? nil : request
+        }
 
         var userNotes: [String] = []
         var assistantNotes: [String] = []
         var touchedFiles: [String] = []
         var seenFiles = Set<String>()
         var recentCommands: [String] = []
+        var editedFiles: [String] = []
 
         for t in middleSlice {
             let cleanText = t.content
@@ -523,6 +673,9 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                    let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                     if let p = obj["path"] as? String, !p.isEmpty, seenFiles.insert(p).inserted {
                         touchedFiles.append(p)
+                    }
+                    if let p = obj["path"] as? String, call.name.contains("edit") || call.name.contains("write"), !editedFiles.contains(p) {
+                        editedFiles.append(p)
                     }
                     if let cmd = obj["command"] as? String, !cmd.isEmpty {
                         recentCommands.append(String(cmd.prefix(64)))
@@ -543,6 +696,9 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         if !touchedFiles.isEmpty {
             summaryLines.append("Touched/inspected files: \(touchedFiles.prefix(20).joined(separator: ", "))")
         }
+        if !editedFiles.isEmpty {
+            summaryLines.append("Files you already edited: \(editedFiles.suffix(20).joined(separator: ", "))")
+        }
         if !recentCommands.isEmpty {
             summaryLines.append("Recent shell commands: \(recentCommands.suffix(6).joined(separator: " ; "))")
         }
@@ -553,8 +709,30 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
         }
         let summaryTurn = ChatTurn(role: "assistant", content: summaryBody)
         var result: [ChatTurn] = [headTurn, summaryTurn]
+        if let currentRequest { result.append(currentRequest) }
         result.append(contentsOf: tailSlice)
         return (result, middleSlice.count, estimateTokens(for: result))
+    }
+
+    /// Same estimate straight from the transcript, without re-encoding attached images.
+    private static func estimateTokens(for entries: [Transcript.Entry]) -> Int {
+        func length(_ segments: [Transcript.Segment]) -> Int {
+            segments.reduce(0) { sum, segment in
+                if case .text(let text) = segment { return sum + text.content.utf8.count }
+                return sum
+            }
+        }
+        var chars = 0
+        for entry in entries {
+            switch entry {
+            case .prompt(let prompt): chars += length(prompt.segments)
+            case .response(let response): chars += length(response.segments)
+            case .toolOutput(let output): chars += length(output.segments)
+            case .toolCalls(let calls): for call in calls { chars += call.arguments.jsonString.utf8.count }
+            default: break
+            }
+        }
+        return chars / 4
     }
 
     private static func estimateTokens(for turns: [ChatTurn]) -> Int {
@@ -625,8 +803,12 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                 // so OpenAI-compatible / DeepSeek / Anthropic / Gemini endpoints receive a single
                 // canonical `assistant` message with both `content` and `tool_calls`.
                 var combinedContent = turn.content
+                var reasoningText = turn.reasoningText
+                var replay = turn.replay
                 if let prev = paired.last, prev.role == "assistant", prev.toolCalls.isEmpty, prev.images.isEmpty {
                     paired.removeLast()
+                    reasoningText = prev.reasoningText + reasoningText
+                    replay = replay ?? prev.replay
                     combinedContent = combinedContent.isEmpty ? prev.content : prev.content + "\n\n" + combinedContent
                 }
                 if !trailingAssistantParts.isEmpty {
@@ -663,7 +845,10 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                 }
 
                 if !validCalls.isEmpty {
-                    paired.append(ChatTurn(role: "assistant", content: combinedContent, toolCalls: validCalls))
+                    var caller = ChatTurn(role: "assistant", content: combinedContent, toolCalls: validCalls)
+                    caller.reasoningText = reasoningText
+                    caller.replay = replay
+                    paired.append(caller)
                     paired.append(contentsOf: validOutputs)
                 } else {
                     let trimmed = combinedContent.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -679,7 +864,10 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                 // Never attach images to assistant turns (rejected with HTTP 400 on Responses API).
                 let trimmed = turn.content.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
-                    paired.append(ChatTurn(role: "assistant", content: turn.content))
+                    var answer = ChatTurn(role: "assistant", content: turn.content)
+                    answer.reasoningText = turn.reasoningText
+                    answer.replay = turn.replay
+                    paired.append(answer)
                 }
                 i += 1
                 continue
@@ -712,11 +900,10 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
                     if turn.content.isEmpty { return last.content }
                     return last.content + "\n\n" + turn.content
                 }()
-                normalized[normalized.count - 1] = ChatTurn(
-                    role: last.role,
-                    content: mergedText,
-                    images: last.images + turn.images
-                )
+                var merged = ChatTurn(role: last.role, content: mergedText, images: last.images + turn.images)
+                merged.reasoningText = last.reasoningText + turn.reasoningText
+                merged.replay = turn.replay ?? last.replay
+                normalized[normalized.count - 1] = merged
             } else {
                 normalized.append(turn)
             }
@@ -737,6 +924,8 @@ nonisolated struct ExternalLanguageModelExecutor: LanguageModelExecutor {
     }
 
     private static func makeProviderSafeCallID(rawID: String, sequence: Int) -> String {
+        // Already cleaned once: keep it, so repeated cleaning never changes the history.
+        if rawID.hasPrefix("call_\(sequence)_"), rawID.count <= 48 { return rawID }
         let filtered = rawID.unicodeScalars.filter { scalar in
             CharacterSet.alphanumerics.contains(scalar) || scalar == "_" || scalar == "-"
         }
